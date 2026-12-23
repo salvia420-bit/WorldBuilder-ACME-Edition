@@ -19048,8 +19048,10 @@ test("seeing a portal past a wall never waives appraisal, contact, safety or rea
       assert.ok(!c.goal?.enter,mode);
       if (["inactive","new","unresolved","quest"].includes(mode)) assert.ok(!m.discovery.openings[key],mode);
       if (mode==="restricted") assert.equal(m.discovery.openings[key].min,80);
-      if (mode==="sealed" || mode==="window")
-        assert.ok(f.events.some(e=>e.type==="outcome" && e.key===key && e.reason==="no street route"));
+      if (mode==="sealed" || mode==="window") {
+        const blocked=f.events.filter(e=>e.type==="outcome" && e.key===key && e.reason==="no street route");
+        assert.deepEqual(blocked.map(e=>e.streetFailure),[mode==="sealed"?"polygon":"height"]);
+      }
     }
     assert.ok(!m.portals[key],mode);
     if (mode!=="click") assert.equal(calls.length,0,mode);
@@ -27696,5 +27698,517 @@ test("an estimated recovery match can justify one passing recheck without borrow
       assert.deepEqual(ids,[actor.guid,actor.guid]);
     }
     c.detach();
+  }
+});
+
+test("a blocked paid return can try a shorter positive step inside its existing search",async()=>{
+  const {fieldRoutes}=await import("../rynth/cybernetic/terrain.js");
+  for (const mode of ["open","missing","moved","stale","other","ordinary","free","untried","used",
+      "unresolved","early","late","close","lost ground","transfer","allowance","recovery","no angle",
+      "wall","slope","crowd","refused","danger","behind","long","hill","cooldown"]) {
+    const {c,h,now,pose,key,track,memory:m,events}=moderateReturn(), v=c.voyages, a=interruptedApproaches();
+    h.TryGetVitae=()=>1-c.lastPenalty/100;
+    const aim=()=>v.direction(pose,track,c.interactions.model.eligibleOpening);
+    const start={...pose}, task=aim();
+    assert.equal(task?.key,key,mode);
+    c.goal={kind:"scout",frontier:{entrance:key}};
+    for (let i=1;i<=25;i++) {
+      c.now=now+i*1000;
+      Object.assign(pose,testOpeningOffset(start,48));
+      v.observe(pose,1,1,true);
+    }
+    const lead=aim(), [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    assert.equal(lead.circuitSince,now+1000,mode);
+    const first={...testOpeningOffset(pose,54),kind:"scout",distance:54,bearing:Math.PI};
+    const foe={...testOpeningOffset(pose,56),guid:91,wcid:27,kind:"creature"};
+    if (mode!=="missing") {
+      const token=mode==="other"?"different":mode==="ordinary"?true:mode==="free"?false:key;
+      assert.equal(a.mark(c.now-(mode==="stale"?60000:4000),pose,first,[foe],undefined,token),1);
+    }
+    if (mode==="moved") a.observe(c.now,pose,[{...foe,y:foe.y+14}],[foe]);
+    if (mode==="untried") lead.repeat=false;
+    if (mode==="used") first.frontier={entrance:key};
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="early") lead.circuitSince=c.now-11999;
+    if (mode==="late") lead.circuitSince=c.now-70001;
+    if (mode==="close") lead.bestGap=lead.d=144;
+    if (mode==="lost ground") lead.bestGap=lead.d-73;
+    if (mode==="hill") lead.d+=5;
+    if (mode==="transfer") lead.transfer=true;
+    if (mode==="allowance") lead.allowance=32;
+    if (mode==="recovery") lead.continuing=true;
+    if (mode==="no angle") delete first.bearing;
+    let calls=0;
+    const refine=points=>{
+      calls++;
+      assert.ok(points.length>0 && points.length<=12);
+      const options=points.map(p=>({...p,kind:"scout",score:5,distance:24}));
+      if (mode==="behind") return [{...first,...testOpeningOffset(pose,-19)}];
+      if (mode==="long") return [first];
+      if (mode==="danger") for (const p of options) m.danger[tile(p)]=c.now+30000;
+      if (mode==="crowd") for (const p of options) p.crowded=true;
+      const walls=mode==="wall"?[[[x-3,y-100],[x-3,y+100]]]:[];
+      const height=mode==="slope"?(_,b)=>3*b:()=>4;
+      return fieldRoutes(options,pose,height,walls,null,null,undefined,{strict:true});
+    };
+    const check=t=>a.returnSteps(t,pose,first,lead,refine);
+    const steps=check(c.now);
+    const tried=["wall","slope","crowd","refused","danger","behind","long","open","hill","cooldown"].includes(mode);
+    assert.equal(calls,+tried,mode);
+    const choice=steps && frontierChoice(first,steps,m,pose,c.now,
+      q=>mode!=="refused" && !a.crosses(c.now,pose,q),lead,undefined,[foe],{track});
+    if (["open","hill","cooldown"].includes(mode)) {
+      assert.equal(choice.frontier?.entrance,key,mode);
+      assert.ok(choice.frontier.gain>0);
+      assert.equal(choice.distance,24);
+      if (mode==="cooldown") {
+        assert.equal(check(c.now+14999),undefined);
+        assert.equal(calls,1);
+        assert.ok(check(c.now+15000)?.length);
+        assert.equal(calls,2);
+      }
+    } else assert.ok(!choice || choice===first,mode);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+    assert.equal(events.some(e=>e.type==="entrance-search-end"),false);
+    c.detach();
+  }
+});
+
+function unpaidSurvey(penalty=9) {
+  const f=constrainedField(penalty,-23), {memory:m,now,summary,field}=f;
+  const db=m.economy, last=db.productive=m.strategy.lastPaid=now-2*REVIEW_MS-60000;
+  Object.assign(summary,{rate:100,paid:0,linked:0,projectedLossMs:2000000});
+  Object.assign(db.window,{paid:0,linked:0,ms:80000,travel:80000});
+  Object.assign(field,{paid:0,newMs:30000});
+  db.lossMs=140000;
+  const d={at:last-300000,first:last-150000,reduced:2*REVIEW_MS+120000,earned:3000,
+    reference:72000,saw:true,prior:4};
+  Object.assign(db.losses,{open:d,last:{complete:true},observed:6,censored:3,lower:0,extra:180000});
+  m.recentDeaths=[d.at];
+  return {...f,d,db};
+}
+
+test("empty travel during a long recovery is counted once when reserving a future survey loss",async()=>{
+  const {surveyBudget,familiarBudget}=await import("../rynth/cybernetic/player_strategy.js");
+  const {projectedLoss}=await import("../rynth/cybernetic/player_costs.js");
+  for (const mode of ["open","stock","extra","covered","small","severe","cleared","early","mismatch","win",
+      "prior win","current win","building","exposure","missing","unpaid","unmeasured","no first","stale",
+      "recent","busy","weak evidence","censored","incomplete","lower","slow","costly","replacement",
+      "older debt","repeat","fewer","retreat","new death","young"]) {
+    const {memory:m,now,summary,field,d,db,block,c}=unpaidSurvey(mode==="severe"?15:9);
+    if (mode==="stock" || mode==="covered") d.inventory={ms:20000};
+    if (mode==="covered") d.covered=8000;
+    if (mode==="extra") {d.earned=100;d.first-=90000;d.at-=90000;}
+    if (mode==="small") m.vitae=5;
+    if (mode==="cleared") d.prior=m.vitae;
+    if (mode==="early") db.productive=m.strategy.lastPaid=now-2*REVIEW_MS+1;
+    if (mode==="mismatch") m.strategy.lastPaid-=400;
+    if (mode==="win") db.window.paid=1;
+    if (mode==="prior win") summary.paid=1;
+    if (mode==="current win") m.strategy.window.paid=1;
+    if (mode==="building") field.paid=1;
+    if (mode==="exposure") d.reduced=2*REVIEW_MS-1;
+    if (mode==="missing") delete db.losses.open;
+    if (mode==="unpaid") d.earned=0;
+    if (mode==="unmeasured") d.saw=false;
+    if (mode==="no first") delete d.first;
+    if (mode==="stale") summary.projectedLossMs=9000000;
+    if (mode==="recent") m.recentDeaths=[now-90000];
+    if (mode==="busy") m.recoveringSince=now-2000;
+    if (mode==="weak evidence") db.losses.observed=3;
+    if (mode==="censored") db.losses.censored=6;
+    if (mode==="incomplete") db.losses.last.complete=false;
+    if (mode==="lower") db.losses.lower=4000;
+    if (mode==="slow") db.lossMs=510000;
+    if (mode==="costly") db.losses.extra=500000;
+    if (mode==="replacement") d.inventory={ms:300000};
+    if (mode==="older debt") {d.earned=20;d.first-=400000;d.at-=400000;}
+    if (mode==="repeat") d.first=db.productive+1;
+    if (mode==="fewer") delete m.strategy.blocks[block+1];
+    if (mode==="retreat") m.strategy.window.retreats=1;
+    if (mode==="new death") field.deaths=1;
+    if (mode==="young") summary.ms=40000;
+    const full=projectedLoss(m), old=JSON.stringify(db);
+    const expected={open:315000,stock:295000,covered:303000,extra:260000}[mode];
+    assert.equal(surveyBudget(m,now),expected,mode);
+    assert.equal(familiarBudget(m,now),expected,mode);
+    assert.equal(projectedLoss(m),full);
+    assert.equal(JSON.stringify(db),old);
+    c.detach();
+  }
+});
+
+test("a survey during a long drought still needs the live trigger, reserves and unused trial",()=>{
+  for (const mode of ["visible","restricted","injured","tired","lost","cooldown","unknown","stock","threat"]) {
+    const f=unpaidSurvey(), {step,c,now,h,rows,memory:m,key,calls}=f;
+    f.visible();
+    if (mode==="restricted") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{MinLevel:100}}});
+    if (mode==="injured") c.stats.vitals[1].current=93;
+    if (mode==="tired") c.stats.vitals[3].current=53;
+    if (mode==="lost") delete h.TryGetVitae;
+    if (mode==="cooldown") m.cooldown.fieldSurvey=now+1;
+    if (mode==="unknown") h.TryGetObjectState=()=>null;
+    if (mode==="stock") c.pack=()=>({free:10,kitUses:11});
+    if (mode==="threat") rows[9]={flags:20,wcid:120,level:8,distance:39};
+    step(now);
+    assert.equal(!!c.goal?.fieldSurvey,mode==="visible",mode);
+    if (mode==="visible") {
+      assert.equal(c.goal.key,key);
+      assert.equal(m.cooldown.fieldSurvey,now+REVIEW_MS);
+      assert.equal(c.voyages.surveyReady(),false);
+      assert.deepEqual(m.portals,{});
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+test("a prolonged empty search can use older repeated wins only on the far side from a confirmed loss",()=>{
+  for (const mode of ["go","cached","widen","current","mixed","same side","revisited","new home","distant",
+      "indoor","close","cloudy","missing","multiple","next level","wrong time","paid","retreated","stale",
+      "active","no drought","unresolved","weak","once","short","trigger","fresh victory","fresh retreat"]) {
+    const {m,pose,north,south,now}=openMargins(), block=pose.objCellId>>>16;
+    const died=now-3*REVIEW_MS, last=died+120000, at=died-300000;
+    const typed=(n)=>({...pose,objCellId:pose.objCellId+65536*n});
+    m.vitae=9;
+    m.recentDeaths=[died];
+    m.deathSite=typed(-8);
+    const db=m.strategy={blocks:{},lastPaid:last,
+      last:{paid:0,ms:REVIEW_MS,retreats:0,deaths:0},window:{paid:0,retreats:0,deaths:0}};
+    m.economy={productive:last,last:{closed:now-100000,paid:0,deaths:0}};
+    const record=db.blocks[block-8]={lossAt:died,level:m.level,retreats:1,deaths:1};
+    const intent={mode:"explore",overmatched:true,reference:24000,expansion:.25};
+    const track=[0,1,2].map(i=>({at:now-20000+i*10000,xy:[i*51,0]}));
+    for(let i=0;i<3;i++) {
+      const p=typed(i+7);
+      occupyLandblock(m,p,at-60000);
+      db.blocks[block+7+i]={level:m.level,paid:3,ms:120000,xp:3300,at:at+1000,
+        last:at,p,retreats:0,deaths:0,dry:0};
+    }
+    const r=db.blocks[block+7];
+    if (mode==="widen") intent.widenMs=300000;
+    if (mode==="current") for (let i=0;i<3;i++) Object.assign(db.blocks[block+7+i],{at:last+1000,last});
+    if (mode==="mixed") Object.assign(r,{at:last+1000,last});
+    if (mode==="same side" || mode==="close") {
+      delete db.blocks[block-8];
+      const distance=mode==="close"?-4:10;
+      m.deathSite=typed(distance);
+      db.blocks[block+distance]=record;
+    }
+    if (mode==="revisited") r.at=died+1;
+    if (mode==="new home") m.sanctuary={...pose,at:at+500};
+    if (mode==="distant") r.last=now-21600000;
+    if (mode==="indoor") m.deathSite.objCellId+=999;
+    if (mode==="cloudy") m.deathSite.cellResolved=false;
+    if (mode==="missing") delete m.deathSite;
+    if (mode==="multiple") m.recentDeaths.unshift(died-1000);
+    if (mode==="next level") record.level++;
+    if (mode==="wrong time") record.lossAt+=1;
+    if (mode==="paid") m.economy.last.paid=1;
+    if (mode==="retreated") db.last.retreats=1;
+    if (mode==="stale") m.economy.last.closed=now-REVIEW_MS;
+    if (mode==="active") db.window.deaths++;
+    if (mode==="no drought") m.economy.productive=db.lastPaid=now-2*REVIEW_MS+1;
+    if (mode==="unresolved") m.lossAt=now-5000;
+    if (mode==="weak") r.xp=450;
+    if (mode==="once") r.paid=1;
+    if (mode==="short") r.ms=59000;
+    if (mode==="trigger") intent.overmatched=false;
+    const choose=t=>frontierChoice({...south},[{...south},{...north}],m,pose,t,()=>true,
+      undefined,p=>p.level,[],{intent,track});
+    const before=structuredClone(db), q=choose(now);
+    if (["go","cached","widen","fresh victory","fresh retreat"].includes(mode)) {
+      assert.equal(q.frontier?.earlierBlocks,3,mode);
+      assert.ok(q.y>pose.y,mode);
+      assert.ok((q.frontier.pressureShift ?? q.frontier.earningShift)<=88);
+    } else assert.equal(q.frontier?.earlierBlocks,undefined,mode);
+    if (mode==="current") assert.equal(q.frontier.rateBlocks,3);
+    assert.deepEqual(db,before);
+    if (mode==="cached") assert.equal(choose(now+2000).frontier.earlierBlocks,3);
+    if (mode==="fresh victory" || mode==="fresh retreat") {
+      if (mode==="fresh victory") db.lastPaid=now+500;
+      else db.window.retreats++;
+      assert.equal(choose(now+2000).frontier?.earlierBlocks,undefined,mode);
+    }
+  }
+});
+
+test("a stalled paid approach remembers repeated interrupted walking only for the matching return",()=>{
+  for (const mode of ["open","once","different","early","new progress","loss","payment","contact","health",
+      "unresolved","quiet","short","danger","other key","prior binding","changed landing","old","spent"]) {
+    const {c,pose,now,memory:m,track,events,key,record,prior}=revisitableField(), v=c.voyages;
+    const source={...pose}, aim=()=>v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(aim()?.key,key,mode);
+    c.goal={kind:"scout",frontier:{entrance:key}};
+    for (let i=1;i<=91;i++) {
+      c.now=now+i*1000;
+      Object.assign(pose,testOpeningOffset(source,mode==="new progress" && i>30?144:96));
+      if (mode==="unresolved") pose.cellResolved=false;
+      v.observe(pose,mode==="health"?.8:1,1,mode!=="quiet" && (mode!=="short" || i<18));
+      if (i===8 || i===(mode==="early"?10:16) && mode!=="once")
+        v.obstruct(mode==="different" && i===16?testOpeningOffset(pose,114):pose,
+          mode==="other key"?"unrelated":key);
+      if (i===22 && mode==="payment") v.paid({gain:300,wcid:21,pose});
+      if (i===23 && mode==="contact") v.checkOpening({...record,kind:"portal",guid:1,at:c.now,distance:45},key);
+    }
+    if (mode==="danger") v.caution();
+    c.now=now+125000;
+    assert.equal(aim(),undefined,mode);
+    const s=m.expeditions[key].stopped;
+    const recorded=["open","loss","prior binding","changed landing","old","spent"].includes(mode);
+    assert.equal(!!s?.detour,recorded,mode);
+    assert.equal(!!events.find(e=>e.type==="entrance-search-end")?.detourMs,recorded,mode);
+    if (recorded) {
+      assert.ok(s.detour.ms>=15000 && s.detour.ms<s.ms);
+      const original=structuredClone(s);
+      Object.assign(pose,source);
+      c.now+=mode==="old"?12*REVIEW_MS:910000;
+      if (mode==="loss") m.recentDeaths=[s.at+1000];
+      if (mode==="prior binding") m.sanctuary={...pose,at:s.at+1000};
+      if (mode==="changed landing") prior.cell++;
+      if (mode==="spent") s.detour.visit++;
+      for (const p of track) p.at+=c.now-now;
+      const retry=aim();
+      assert.equal(retry?.detour,undefined);
+      c.now+=1000;
+      v.observe(pose,1,1,true);
+      const later=aim();
+      assert.equal(!!later?.detour,mode==="open",mode);
+      if (mode==="open") {
+        assert.ok(later.detour.weight>0 && later.detour.weight<1);
+        assert.deepEqual(s,original);
+      }
+    }
+    c.detach();
+  }
+});
+
+test("a previous stalled walk can bias a clear forward step but never certify a detour",()=>{
+  for (const mode of ["open","untried","transfer","allowance","continuing","target","side","faint","behind",
+      "veto","crowd","narrow","warning","danger","recent","too far","back","expired","malformed","later"]) {
+    const {m,pose,now,north}=openMargins(), [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const first={...north,y:pose.y+52}, around={...north,y:pose.y+42,x:pose.x+30};
+    const detour={x,y:y+110,weight:.8}, lead={x,y:y+600,d:600,key:"test",repeat:true,detour};
+    if (mode==="untried") lead.repeat=false;
+    if (mode==="transfer") lead.transfer=true;
+    if (mode==="allowance") lead.allowance=60000;
+    if (mode==="continuing") lead.continuing=true;
+    if (mode==="target") lead.d=144;
+    if (mode==="side") detour.x=x+118;
+    if (mode==="faint") detour.weight=.08;
+    if (mode==="behind") detour.y=y-40;
+    if (mode==="crowd") around.crowded=true;
+    if (mode==="narrow") around.narrow=true;
+    if (mode==="danger") m.danger[tile(around)]=now+30000;
+    if (mode==="recent") m.visits[tile(around)]=now-500;
+    if (mode==="too far") detour.y=y+193;
+    if (mode==="back") around.y=pose.y-1;
+    if (mode==="expired") detour.weight=0;
+    if (mode==="malformed") detour.x=NaN;
+    if (mode==="later") around.y=pose.y+52;
+    const threats=mode==="warning"?[{...around,x:around.x+35}]:[];
+    const q=frontierChoice(first,[first,around],m,pose,now,p=>mode!=="veto" || p!==around,lead,undefined,threats);
+    const use=mode==="open";
+    assert.equal(q===around,use,mode);
+    assert.equal(!!q.frontier?.pastStop,use,mode);
+    if (use) {
+      assert.equal(q.frontier.entrance,lead.key);
+      assert.ok(q.frontier.pastStop<=36 && q.frontier.gain>0);
+    }
+  }
+});
+
+test("partial recovery can sustain practice in a proven school without unlocking another one",async()=>{
+  for (const mode of ["go","earned again","unverified","changed","old rank","slow growth","malformed",
+      "different life","single","no change","unpaid","early","future","weak","cost","reserved","missing",
+      "old","wrong level","unsettled","new bonus","unconfirmed","failed","unhealthy","relapse"]) {
+    const {cast,id,row,skill,memory:m,c,stats,policy,attach}=await recoveringStudent();
+    const key="skills:"+id, start=mode==="weak"?18:9, end=mode==="weak"?15:7;
+    const prior={n:6,gain:5,training:skill.training};
+    m.training.returns={[key]:prior};
+    for (let i=0;i<6;i++) cast(mode==="no change"?end:start,{},true,-1);
+    m.economy={productive:c.now};
+    if (mode==="different life") m.metrics.deaths++;
+    if (mode==="old") c.now+=3600000;
+    if (mode==="old rank") skill.ranks++;
+    if (mode==="wrong level") m.level=++stats.level;
+    if (mode==="missing") delete m.training.returns;
+    if (mode==="changed") prior.training++;
+    if (mode==="slow growth") prior.gain=2;
+    if (mode==="malformed") prior.gain=Infinity;
+    if (mode==="early") m.economy.productive=0;
+    if (mode==="unpaid") delete m.economy.productive;
+    if (mode==="cost") skill.nextCost=1001;
+    if (mode==="relapse") cast(end-1,{},true,0);
+    if (mode==="unconfirmed") cast(end,{},false,0);
+    else if (mode==="failed") cast(end,{refused:true,code:0x0402},false,0);
+    else cast(end,{},true,0);
+    if (mode!=="single") cast(end,{},true,mode==="new bonus"?1:0);
+    if (mode==="earned again") m.economy.productive=c.now;
+    if (mode==="unverified") delete m.vitae;
+    if (mode==="future") m.economy.productive=c.now+1;
+    if (mode==="unsettled") m.lossAt=c.now;
+    if (mode==="unhealthy") m.recoveringSince=c.now;
+    const demand=policy.needs(mode==="reserved"?{[key]:1}:undefined);
+    if (mode==="go" || mode==="earned again") {
+      assert.deepEqual(demand,{[key]:1.25},mode);
+      assert.equal(row().live.n,2);
+      assert.equal(row().before,undefined);
+      assert.deepEqual(attach().needs(),demand);
+      const order={kind:"raise",...advance(stats,null,()=>false,demand)};
+      assert.equal(order.id,id);
+      policy.beforeRaise(order);
+      assert.equal(order.schoolTrial,"active");
+      assert.equal(order.practicePenalty,end);
+      assert.equal(order.recoveredPractice,true);
+      assert.equal(m.training.schoolFunds.active.spent,skill.nextCost);
+      assert.equal(m.training.schoolFunds.trial,undefined);
+      assert.deepEqual(c.investment.values(),{});
+    } else assert.equal(demand,undefined,mode);
+  }
+});
+
+test("new appraisals near an ongoing approach cannot evict its still valid bearing",()=>{
+  for (const mode of ["walking","unmarked","stalled","ended","denied","inactive","unmatched","changed",
+      "stale","restricted","late","already near"]) {
+    const {c,h,memory:m,step,now,pose,record,key,calls}=searchField(1,450);
+    const v=c.voyages, model=c.interactions.model;
+    if (mode!=="unmarked") record.triggerAt=record.at;
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key,mode);
+    const saved=structuredClone([record,m.portalFacts[key]]);
+    Object.assign(pose,testOpeningOffset(pose,mode==="already near"?420:355));
+    c.now=now+(mode==="stalled"?91000:60000);
+    v.observe(pose,1,1,true);
+    if (mode==="ended") v.caution();
+    if (mode==="denied") c.portalBook.deny(key,"quest-required");
+    if (mode==="inactive") record.inactiveAt=c.now;
+    if (mode==="unmatched") m.portalFacts[key].wcid++;
+    if (mode==="changed") record.x+=50;
+    if (mode==="stale") m.portalFacts[key].at=c.now-86400000;
+    if (mode==="restricted") m.portalFacts[key].min=m.level+1;
+    if (mode==="late") c.now=now+610000;
+    const base={...pose,kind:"portal",distance:28,x:pose.x+28};
+    h.TryGetObjectState=()=>0x0c;
+    h.CanUseObject=()=>false;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{}}});
+    const add=i=>{
+      c.now+=10;
+      const p={...base,guid:750+i,wcid:i===1?371:500+i}, other="portal:"+p.wcid+":"+tile(p);
+      assert.notEqual(other,key);
+      model.opening(p,other);
+    };
+    for (let i=1;i<=160;i++) add(i);
+    assert.equal(Object.keys(m.discovery.openings).length,32,mode);
+    assert.equal(Object.keys(m.portalFacts).length,128,mode);
+    assert.deepEqual(m.portals,{});
+    const kept=["walking","unmarked","already near"].includes(mode);
+    assert.equal(!!m.discovery.openings[key],kept,mode);
+    assert.equal(!!m.portalFacts[key],kept,mode);
+    if (kept) {
+      assert.deepEqual([m.discovery.openings[key],m.portalFacts[key]],saved);
+      const direction=v.direction(pose,[],model.eligibleOpening);
+      assert.equal(direction?.key,mode==="already near"?undefined:key);
+      assert.equal(v.searchKey(),key);
+      assert.equal(c.goal.guid,undefined);
+      v.caution();
+      assert.equal(v.searchKey(),undefined);
+      add(161);
+      assert.equal(m.discovery.openings[key],undefined);
+      assert.equal(m.portalFacts[key],undefined);
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("an expired lead reports the failed observation once without declaring a blocked entrance",()=>{
+  for (const cause of ["opening","viewpoint","danger","appraisal","match","age","cooldown","access","eligibility"]) {
+    const {c,memory:m,step,now,key,record,pose,events,calls}=searchField(1,450);
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key,cause);
+    c.finish("success");
+    c.now=now+4000;
+    if (cause==="opening") delete m.discovery.openings[key];
+    if (cause==="viewpoint") record.objCellId=0x22110101;
+    if (cause==="danger") m.danger[tile(record)]=c.now+10000;
+    if (cause==="appraisal") delete m.portalFacts[key];
+    if (cause==="match") m.portalFacts[key].wcid++;
+    if (cause==="age") m.portalFacts[key].at=c.now-86400001;
+    if (cause==="cooldown") m.cooldown[key]=c.now+10000;
+    if (cause==="access") record.min=m.level+1;
+    if (cause==="eligibility") record.inactiveAt=c.now;
+    for (let i=0;i<2;i++)
+      assert.equal(c.voyages.direction(pose,[],c.interactions.model.eligibleOpening),undefined,cause);
+    const ends=events.filter(e=>e.type==="entrance-search-end");
+    assert.equal(ends.length,1,cause);
+    assert.equal(ends[0].reason,"unavailable",cause);
+    assert.deepEqual(ends[0].review,{stop:cause});
+    assert.ok(!m.places[key] && !m.portals[key]);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a street miss describes a rejected exit without using it or changing the route",()=>{
+  const pose={objCellId:0x32120001,x:65,y:43,z:12};
+  const goal={objCellId:0x32120101,x:69,y:43,z:12,kind:"shop"};
+  const other=0x3212ffff;
+  for (const mode of ["room","exit","orientation","sill","unmeasured","landing","clear"]) {
+    const door={other,normal:{x:1,y:0,z:0},at:{x:9670,y:3499,z:13.25},height:2.5,bottom:12};
+    const room={pos:{x:9665,y:3499,z:12},exits:[other],neighbors:[],doors:[door]};
+    if (mode==="exit") room.exits=[];
+    if (mode==="orientation") door.normal.z=1;
+    if (mode==="sill") door.bottom+=.5;
+    if (mode==="unmeasured") delete door.height;
+    if (mode==="landing") door.normal.x=0;
+    const graph=new Map(mode==="room"?[]:[[goal.objCellId,room]]);
+    const issues=[];
+    const before=route(graph,pose,goal);
+    const after=route(graph,pose,goal,undefined,undefined,why=>issues.push(why));
+    assert.deepEqual(after,before,mode);
+    assert.equal(!!after?.length,mode==="clear",mode);
+    assert.deepEqual(issues,mode==="clear"?[]:[mode],mode);
+  }
+});
+
+test("later repeated free scouts can yield to a clear neighbouring step after two interruptions",()=>{
+  for (const mode of ["two","young","single","expired","paid","new ground","home","death","unresolved",
+      "portal","supplier","directed","cleared","away","danger","crowd","narrow","blocked","busy","hunt","glance"]) {
+    const {m,pose,south,now}=openMargins(), walks=interruptedApproaches();
+    m.metrics.lastXpMs=now-200000;
+    m.discovery.blocks.last=now-150000;
+    const other={...south,x:pose.x+30,y:pose.y-43};
+    const obstacle={...south,guid:11,wcid:45,kind:"creature"};
+    const add=dt=>walks.mark(now-dt,pose,south,[obstacle],
+      mode==="supplier"?undefined:()=>{},mode==="portal"?"way":false);
+    if (mode!=="single") add(mode==="expired"?110000:62000);
+    add(mode==="young"?10000:mode==="expired"?90000:19000);
+    if (mode==="new ground") m.discovery.blocks.last=now-40000;
+    if (mode==="paid") m.economy={productive:now-30000};
+    if (mode==="home") m.sanctuary={at:now-40000};
+    if (mode==="death") m.recentDeaths=[now-40000];
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="cleared") walks.clear();
+    if (mode==="crowd") other.crowded=true;
+    if (mode==="narrow") other.narrow=true;
+    if (mode==="danger") m.danger[tile(other)]=now+40000;
+    const retry=walks.retryCost(now,pose,m);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    if (mode==="two") {
+      assert.equal(retry(x,y-49),24);
+      assert.equal(retry(x,y+49),0);
+      assert.equal(retry(x,y-60),0);
+    }
+    const intent={mode:mode==="hunt"?"hunt":"explore",returning:mode==="busy"};
+    const glance=mode==="glance"?{...south,at:now,distance:49}:undefined;
+    const lead=mode==="directed"?{key:"existing",x,y:y-450,d:450}:undefined;
+    if (mode==="away") m.bearing=Math.PI/2;
+    const choices=mode==="away"?[{...south,y:pose.y+49},other]:[south,other];
+    const q=frontierChoice(choices[0],choices,m,pose,now,g=>mode!=="blocked" || g!==other,lead,
+      undefined,[],{intent,retry,glance});
+    assert.equal(q===other,mode==="two",mode);
+    assert.equal(q.frontier?.retryCost,mode==="two"?24:undefined,mode);
+    assert.equal(m.discovery.blocks.count,9);
   }
 });

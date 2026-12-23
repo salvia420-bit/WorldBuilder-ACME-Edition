@@ -692,6 +692,7 @@ export function portalVisits(c) {
       lead.defending=0;
       lead.scoutMs=0;
       delete lead.sidestepped;
+      delete lead.stop;
     }
   }
   function measureSearch(pose,hp,stamina,quiet,defender) {
@@ -794,6 +795,35 @@ export function portalVisits(c) {
     }
     return ms;
   }
+  // Keep just the player's own position when a paid walk repeatedly
+  // stops for danger. It is evidence of lost time, never a map of foes.
+  function obstruct(pose,key) {
+    const sample=lead?.reading;
+    if (!(lead?.repeat && !lead.transfer && !lead.fieldSurvey && lead.key===key &&
+        c.goal?.frontier?.entrance===key && sample?.at===c.now && sample.scouting &&
+        lead.closest>144 && !lead.checks && !lead.paid && !lead.combatMs &&
+        outdoors(pose) && pose.cellResolved!==false && !staleLead())) return;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y), old=lead.stop;
+    if (!old || Math.hypot(old.x-x,old.y-y)>96)
+      lead.stop={x,y,at:c.now,walk:lead.walkMs};
+    else if (c.now-old.at>=5000) old.repeated=true;
+  }
+  function stalledReturn() {
+    const s=lead.stop, ms=s && lead.walkMs-s.walk;
+    if (!(s?.repeated && ms>=15000 && !lead.checks && !lead.paid && !lead.combatMs &&
+        lead.closest>144 && c.now-lead.at>=90000)) return;
+    m.expeditions[lead.key].stopped.detour={x:s.x,y:s.y,ms,visit:lead.visit,cell:lead.cell};
+    return ms;
+  }
+  function previousStop(pose,lead,rec) {
+    const cost=m.expeditions[lead.key]?.stopped, r=cost?.detour;
+    if (!(r && r.cell===rec?.cell && r.visit===rec.visit?.at && r.ms>=15000 && r.ms<=cost.ms &&
+        r.visit<=cost.at && cost.at<lead.start && c.now-cost.at<12*REVIEW_MS &&
+        !(m.recentDeaths?.at(-1)>=cost.at) && !(m.sanctuary?.at>=cost.at))) return;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    if (Math.hypot(r.x-x,r.y-y)<=192)
+      return {x:r.x,y:r.y,weight:Math.min(1,r.ms/30000)*Math.pow(.5,(c.now-cost.at)/(3*REVIEW_MS))};
+  }
   function endSearch(reason,foe,review) {
     if (!lead) return;
     if (reason==="danger" || reason==="unconfirmed") spendInspection();
@@ -801,6 +831,7 @@ export function portalVisits(c) {
     m.cooldown[key]=Math.max(m.cooldown[key] || 0,c.now+900000);
     const cost=lead.repeat && !lead.transfer && searchCost(m.expeditions[lead.key],m.portals[lead.key],lead,c.now);
     const delay=reason==="stalled" && stalledWalk();
+    const detour=cost && reason==="stalled" && stalledReturn();
     if (cost && reason==="danger")
       withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
@@ -809,17 +840,31 @@ export function portalVisits(c) {
       ...(lead.checks && {checks:lead.checks}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
       ...(delay && {scoutDelayMs:delay}),
+      ...(detour && {detourMs:detour}),
       ...(cost && {approach:cost})});
     lead=undefined;
+  }
+  // A changed viewpoint or missing fact says nothing about the landing.
+  function accessStop(key,rec,p,a,view) {
+    if (!p) return "opening";
+    if (!view) return "viewpoint";
+    if (m.danger[tile(view)]>c.now || m.danger[tile(p)]>c.now) return "danger";
+    if (!a?.wcid) return "appraisal";
+    if (key!=="portal:"+a.wcid+":"+tile(p) || rec && rec.wcid!==a.wcid) return "match";
+    if (!(a.at<=c.now && c.now-a.at<=86400000)) return "age";
+    if (m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now) return "cooldown";
+    if (p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return "access";
   }
   function bearing(key,pose,track,eligible,review) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
     const view=portalView(p);
-    if (!view || m.danger[tile(view)]>c.now || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
-        rec && rec.wcid!==a.wcid || !(a.at<=c.now && c.now-a.at<=86400000) ||
-        m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
-        p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
+    const stop=accessStop(key,rec,p,a,view);
+    if (stop) {
+      if (review) review.stop=stop;
+      return;
+    }
     const d=distance(pose,view);
+    if (review) review.stop="range";
     if (!Number.isFinite(d) || !rec && d>openingRange) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
@@ -913,7 +958,7 @@ export function portalVisits(c) {
       if (lead.penalty!==c.lastPenalty) return endSearch("changed");
       if (staleLead()) return endSearch("stalled");
       if (lead.inspect && lead.near!=null && c.now-lead.near>=5000) return endSearch("unconfirmed");
-      if (!surveyAllowance(lead.key,lead.inspect)) return endSearch("unavailable");
+      if (!surveyAllowance(lead.key,lead.inspect)) return endSearch("unavailable",undefined,{stop:"recovery"});
     }
     if (continueOnly && !lead || !travelWindow(c.lastPenalty>=15 && surveyAllowance(lead?.key,lead?.inspect)) ||
         m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
@@ -922,10 +967,11 @@ export function portalVisits(c) {
       // A late reading cannot restore a lapsed price by reporting
       // movement after the observation window has already closed.
       if (lead.repeat && !lead.transfer && staleLead()) return endSearch("stalled");
-      const review=lead.repeat && !lead.transfer ? {stop:"access"} : undefined;
+      const review={};
       const r=bearing(lead.key,pose,track,eligible,review);
-      if (!r || !!r.transfer!==!!lead.transfer || lead.similar && !r.similar)
-        return endSearch("unavailable",undefined,r ? undefined : review);
+      if (!r) return endSearch("unavailable",undefined,review);
+      if (!!r.transfer!==!!lead.transfer) return endSearch("unavailable",undefined,{stop:"transfer"});
+      if (lead.similar && !r.similar) return endSearch("unavailable",undefined,{stop:"similarity"});
       approachDistance(r.d);
       if (staleLead()) return endSearch("stalled");
       if (lead.inspect) {
@@ -983,6 +1029,13 @@ export function portalVisits(c) {
           canTurn(returning,sample)) {
         r.circuitSince=since;
         r.bestGap=lead.best;
+      }
+      if (lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
+          lead.cell===rec.cell && lead.visit===rec.visit.at && !lead.checks && lead.closest>144 &&
+          !lead.paid && sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
+          !m.pending && c.now-lead.start+20000<lead.budget) {
+        const prior=previousStop(pose,lead,rec);
+        if (prior) r.detour=prior;
       }
       if (!lead.repeat && !lead.fieldSurvey && db.openings?.[r.key]?.foot && r.d>72 && r.d<=384)
         r.trailMs=lead.budget-(c.now-lead.start);
@@ -1203,8 +1256,9 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
+    searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
-    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,shopped:transfers.shopped,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,obstruct,shopped:transfers.shopped,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),

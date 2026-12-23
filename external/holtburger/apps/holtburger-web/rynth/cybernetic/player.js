@@ -233,7 +233,7 @@ export function drivePlayer(c) {
     if (router.state==="WALK" || router.state==="PORTAL") router.cancel();
     anchor=undefined;
   };
-  c.finish = (outcome,reason) => {
+  c.finish = (outcome,reason,streetFailure) => {
     stop();
     const g=c.goal;
     if (!g) return;
@@ -273,6 +273,7 @@ export function drivePlayer(c) {
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
+      ...(streetFailure && {streetFailure}),
       ...(g.obstructions && {obstructions:g.obstructions}),
       ...(g.frontierDelay && {frontierDelay:g.frontierDelay}),
       ...(deferred && {deferred:true}),
@@ -3459,6 +3460,11 @@ export function drivePlayer(c) {
     const skipped={};
     const choices=fieldRoutes(options,pose,terrain,solid,null,skipped,h.s).sort((a,b)=>b.score-a.score);
     const optional=!escape && !redirect && !indoor && !returns.length && !social.seeking();
+    function refine(turns) {
+      const pool=[];
+      for (const p of turns) add({...point(p,"scout"),bearing:p.bearing},priorities.frontier,pool);
+      return fieldRoutes(pool,pose,terrain,solid,null,null,h.s,{strict:true});
+    }
     // Legacy contact forecasts remain in the replay diagnostics. Only
     // measured rates can re-order free economic opportunities here.
     const freeChoice=optional && !combat.locked && !combat.underAttack() && !rest && !shop &&
@@ -3537,8 +3543,20 @@ export function drivePlayer(c) {
           !loading && !preparing && !provision.seeking() && !openings.length && !social.seeking() &&
           !intent?.returning && intent?.mode!=="hunt" && fieldWalk(g) && !g.relief && !g.emptySearch &&
           c.now-m.metrics.lastXpMs>=60000 && pose.cellResolved!==false && compassPeer;
+        const retry=!lead && !glance && freeChoice && !short && hp()>=.95 && supplied &&
+          !loading && !preparing && !provision.seeking() && !interested() && !returns.length &&
+          c.lastPenalty<=5 && m.vitae===c.lastPenalty && interruptedWalks.retryCost(c.now,pose,m);
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,glance,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+          {session:h.s,track,intent,glance,retry,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+        if (returning && entrance && !short && !g.frontier && fieldWalk(g)) {
+          const steps=interruptedWalks.returnSteps(c.now,pose,g,entrance,refine);
+          if (steps?.length) {
+            const forward=q=>fieldWalk(q) && !q.relief && !q.emptySearch &&
+              !crossings(pose,q,live,48) && clear(q);
+            g=frontierChoice(g,steps,m,pose,c.now,forward,entrance,undefined,hard,{session:h.s,track});
+            if (g.frontier?.entrance) g.frontier.short=true;
+          }
+        }
         if (screened && g.frontier?.entrance) g.frontier.screened=screened;
       }
       if (recovering && g.frontier) g.frontier.recovering=true;
@@ -3576,11 +3594,7 @@ export function drivePlayer(c) {
         g=interruptedWalks.departure(c.now,pose,g,ranked,m,track,h.s,q=>
           fieldWalk(q) && !crossings(pose,q,hazards,48) &&
           !crossings(pose,q,live.filter(p=>p.kind==="creature" && !levelOf(p)),24) &&
-          !crossesOpening(pose,q,openings),turns=>{
-            const pool=[];
-            for (const p of turns) add({...point(p,"scout"),bearing:p.bearing},priorities.frontier,pool);
-            return fieldRoutes(pool,pose,terrain,solid,null,null,h.s,{strict:true});
-          }) || g;
+          !crossesOpening(pose,q,openings),refine) || g;
     }
     if (g?.detourHeading?.stalls && freeChoice && !c.goal && !preparing && !returning &&
         ready() && c.now-quietSince>=5000 && !study.hitAfter(c.now-15000,15000) &&
@@ -3993,11 +4007,12 @@ export function drivePlayer(c) {
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
         if (clearance===48 && fieldWalk(g)) {
-          const entrance=!!g.frontier?.entrance;
+          const entrance=g.frontier?.entrance;
           const free=!entrance && isFreeWalk(g) && !g.relief && !g.frontier?.supplier &&
             !g.frontier?.fieldReturn && !g.frontier?.continuing;
           g.obstructions=interruptedWalks.mark(c.now,pose,step,hard,
             free ? p=>fieldPlan.obstruct(pose,p) : undefined,entrance);
+          if (g.obstructions && entrance) visits.obstruct(pose,entrance);
           if (g.obstructions && g.frontier?.block!=null)
             g.frontierDelay=deferFrontier(m,pose,g,c.now);
         }
@@ -4269,9 +4284,10 @@ export function drivePlayer(c) {
     const cell=isEnvCellId(pose.objCellId)?pose.objCellId:g.objCellId;
     if (needGeometry(cell)) return;
     const exclude=!escape && optionalWalk(g) ? crossingsSeen.excluded() : undefined;
-    const legs=route(passage.view(graph,doors),pose,g,exclude,terrain);
+    let streetFailure;
+    const legs=route(passage.view(graph,doors),pose,g,exclude,terrain,cause=>{streetFailure=cause;});
     if (!legs?.length) return c.finish("blocked",
-      entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined);
+      entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined,streetFailure);
     if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     if (entering) {
       const outside={...legs[0],objCellId:legs[0].lb};

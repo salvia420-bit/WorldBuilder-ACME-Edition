@@ -1,5 +1,6 @@
 import { worldXY } from "../nav_frame.js";
 import { distance, tile } from "./planner.js";
+import { projectedLoss, shortfall } from "./player_costs.js";
 import { ambition, curiosity, hourly, measureRate, rateEstimate, REVIEW_MS, walkingCost } from "./player_economy.js";
 
 // A strategy prices the next stretch of play. It can influence the
@@ -249,6 +250,30 @@ function overmatchedGround(m,now) {
   return false;
 }
 
+// A long, unpaid walk can add a second to the open shortfall every
+// second. Charging the same empty walk again for a future loss can
+// make the search its own permanent veto. Only for an outdoor trial
+// after two dry intervals, reserve the larger observed return time,
+// the larger extra cost up to the last payment and every replacement.
+// Leave the full cost on the books and in all combat decisions.
+function surveyLoss(m,now,e,f) {
+  const full=e.projectedLossMs;
+  if (full<REVIEW_MS/2 || !(m.vitae>5 && m.vitae<15 && e.paid===0 && e.linked===0 &&
+      f.paid===0 && m.strategy.window.paid===0 && m.economy.window?.paid===0 &&
+      m.lossAt==null && m.recoveringSince==null)) return full;
+  const db=m.economy, book=db.losses, d=book?.open, last=db.productive;
+  if (!(last>0 && m.strategy.lastPaid===last && now-last>=2*REVIEW_MS &&
+      d?.at>=0 && d.at<d.first && d.first<=last && d.saw && d.prior>=0 && d.prior<m.vitae &&
+      d.reduced>=2*REVIEW_MS && d.reduced<=now-d.first && d.earned>0 && d.reference>0 &&
+      db.lossMs>0 && book.observed>=4 && book.observed>(book.censored ?? 0) &&
+      book.last?.complete && book.lower===0 && book.extra>=0 && projectedLoss(m)>=full)) return full;
+  const retained=Math.min(d.reduced,last-d.first);
+  const replacement=Math.max(0,(d.inventory?.ms || 0)-(d.covered || 0));
+  const reserve=Math.max(db.lossMs,d.first-d.at)+replacement+
+    Math.max(book.extra,shortfall(retained,d.earned,d.reference));
+  return Math.ceil(reserve);
+}
+
 // Searching a constrained field has a measured cost of its own.
 // Allow one alternative only when a full loss and the approach fit
 // inside the recent shortfall, reserving half an interval for recovery.
@@ -258,9 +283,9 @@ export function surveyBudget(m,now) {
       e.deaths===0 && e.rate>=0 && 2*e.rate<e.target && e.travel>=.75*e.ms &&
       f?.ms>=.75*e.ms && f.retreats===0 && f.deaths===0 && live?.retreats===0 && live.deaths===0 &&
       Number.isFinite(m.strategy.slot) && m.strategy.slot===m.economy.slot &&
-      e.projectedLossMs>0 && e.projectedLossMs<REVIEW_MS/2) ||
+      e.projectedLossMs>0 && Number.isFinite(e.projectedLossMs)) ||
       m.recentDeaths?.some(t=>now-t<REVIEW_MS) || !overmatchedGround(m,now)) return;
-  const spare=Math.min(REVIEW_MS/2,e.travel*(1-e.rate/e.target))-e.projectedLossMs;
+  const spare=Math.min(REVIEW_MS/2,e.travel*(1-e.rate/e.target))-surveyLoss(m,now,e,f);
   if (spare>=MINUTE) return Math.round(spare);
 }
 

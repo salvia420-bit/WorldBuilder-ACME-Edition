@@ -102,10 +102,28 @@ function shopBarriers(graph, excluded) {
   return blocked;
 }
 
+// Only after the measured route failed, describe one reachable exit
+// from the original graph. A rejected opening never supplies route legs.
+function rejectedExit(graph,cell,excludeEdges) {
+  if (!graph?.has(cell)) return "room";
+  const raw=findExitPath(graph,cell,{bodySized:true,excludeEdges});
+  if (!raw) return "exit";
+  const door=raw.exitDoor;
+  if (!door) return "polygon";
+  if (!isUprightDoor(door)) return "orientation";
+  if (!walkableExitDoor(door)) return "height";
+  const room=graph.get(raw.exitCell), floor=room.floorZMin ?? room.pos.z;
+  if (![door.height,door.bottom,floor].every(Number.isFinite)) return "unmeasured";
+  return "sill";
+}
+
 // An indoor vendor can be visible from the street through a wall or a
 // low window. Only cross the boundary via a measured, walkable opening.
-function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
-  if (!graph) return null;
+function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt, onMiss) {
+  if (!graph) {
+    onMiss?.("room");
+    return null;
+  }
   // Sanamar has 1.83 m openings with 1.14 m sills. Filter these *before*
   // the search so it can walk through the next room to a real entrance.
   const grounded = new Map(graph);
@@ -118,7 +136,10 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
     grounded.set(id, { ...node, doors, exits });
   }
   const exit = findExitPath(grounded, cell, { bodySized: true, excludeEdges });
-  if (!exit?.exitDoor) return null;
+  if (!exit?.exitDoor) {
+    onMiss?.(rejectedExit(graph,cell,excludeEdges));
+    return null;
+  }
   let best;
   const sensed = [...grounded.values()].some(n => n.doors?.some(d => d.passage));
   const compare = sensed || !!avoid || approachFrom?.kind === "leave" || !!heightAt;
@@ -175,6 +196,7 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt) {
         best = { path, exitCell, exitDoor: door, outside: { ...outside, arriveM: 1 }, score };
     }
   }
+  if (!best) onMiss?.("landing");
   return best ?? null;
 }
 
@@ -387,7 +409,7 @@ function resumeStairs(graph,pose,path,exitDoor) {
     return toLegs(graph,match.ids,{doorways:true,lastCentre:false,exitDoor}).slice(match.skip);
 }
 
-export function route(graph, pose, goal, excludeEdges, heightAt) {
+export function route(graph, pose, goal, excludeEdges, heightAt, onStreetMiss) {
   const edgePenalty = (a,b) => doorCost(graph,a,b) + (goal.hub && goal.occupied?.includes(b) ? 24 : 0);
   if (goal.kind === "retrace") {
     return goal.trail.slice(0, -1).reverse().map(p =>
@@ -403,10 +425,13 @@ export function route(graph, pose, goal, excludeEdges, heightAt) {
     if (goal.kind !== "shop" && !goal.enter) return null;
     const window = goal.kind === "shop" && counter(graph, goal, pose);
     if (window) return window;
-    const entry = street(graph, goal.objCellId, excludeEdges, pose, goal.avoidEntrance, heightAt);
+    const entry = street(graph, goal.objCellId, excludeEdges, pose, goal.avoidEntrance, heightAt, onStreetMiss);
     if (!entry) return null;
     const path = findPath(graph, entry.exitCell, goal.objCellId, { bodySized: true, excludeEdges, edgePenalty });
-    if (!path) return null;
+    if (!path) {
+      onStreetMiss?.("inbound");
+      return null;
+    }
     // Build the doorway sequence together. Two faces of a thin vestibule
     // can be closer together than the router's usual approach distance.
     const inward = toLegs(graph, path.reverse(), { doorways: true, exitDoor: entry.exitDoor }).reverse();

@@ -61,6 +61,15 @@ export function portalAppraisals(c) {
     if (keys.length<=size) return;
     const fresh=at=>at>=0 && at<=c.now && c.now-at<86400000;
     const keep=new Set();
+    // A cluster can fill the book just before the sought entrance
+    // comes into view. Hold one matched sighting and appraisal only
+    // for the lifetime of the current walk. Never refresh either one.
+    const key=c.voyages?.searchKey?.(), a=m.portalFacts?.[key];
+    const record=m.portals?.[key], p=record?.from || m.discovery?.openings?.[key];
+    const held=key && rows[key] && fresh(rows[key].at) && fresh(a?.at) &&
+      fresh(record?.at ?? p?.at) && a.wcid && portalView(p) && key==="portal:"+a.wcid+":"+tile(p) &&
+      (!record || record.wcid===a.wcid) && p.inactiveAt==null && allows(key) ? key : undefined;
+    if (held) keep.add(held);
     const halls=Object.entries(m.transfers || {}).filter(([key,b])=>{
       const r=m.portals?.[key], v=r?.visit;
       return r && fresh(b.at) && r.at===b.entered && r.cell===b.cell && fresh(r.at) &&
@@ -106,7 +115,7 @@ export function portalAppraisals(c) {
     for (const [key] of pending.slice(0,4)) keep.add(key);
     const count=keys.length-size;
     const eligible=keys.filter(k=>k!==added && !(keep.has(k) && fresh(rows[k].at)));
-    const order=eligible.length>=count ? eligible : keys.filter(k=>k!==added);
+    const order=eligible.length>=count ? eligible : keys.filter(k=>k!==added && (size<2 || k!==held));
     if (count===1) {
       delete rows[order.reduce((a,b)=>rows[a].at<=rows[b].at?a:b)];
       return;

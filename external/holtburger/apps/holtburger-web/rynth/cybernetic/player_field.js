@@ -342,7 +342,8 @@ export function interruptedApproaches() {
       if (d<range) {range=d;nearest=p;}
       recent.delete(p.guid);
       if (recent.size===8) recent.delete(recent.keys().next().value);
-      recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now});
+      recent.set(p.guid,{x:a,y:b,wcid:p.wcid,at:now,seen:now,
+        ...(typeof approach==="string" && {entrance:approach})});
       count++;
     }
     // A disrupted walk to an entrance supplies no evidence that
@@ -350,7 +351,7 @@ export function interruptedApproaches() {
     if (!approach && count && turns.at(-1)?.at!==now) {
       if (nearest) notice?.(nearest);
       const d=Math.hypot(u-x,v-y);
-      turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now});
+      turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now,...(notice && {u,v})});
       if (turns.length>12) turns.shift();
       heading=undefined;
     }
@@ -391,6 +392,62 @@ export function interruptedApproaches() {
       const [u,v]=position(step);
       return !avoid.some(([a,b])=>closesOn(u-x,v-y,a-x,b-y,48));
     });
+  }
+  // Two interrupted free steps can discredit a later approach to the
+  // same patch from the same side. Leave a prompt correction alone.
+  // Use the actual stopped leg, including any detour, for at most 90 s.
+  function retryCost(now,pose,m) {
+    if (turns.length<2 || !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved===false) return;
+    const since=Math.max(m.discovery?.blocks?.last ?? now,m.economy?.productive ?? m.metrics?.lastXpMs ?? now,
+      m.sanctuary?.at || 0,m.recentDeaths?.at(-1) || 0);
+    const [x,y]=position(pose);
+    const near=turns.filter(p=>p.u!=null && p.at>=since && now>=p.at && now-p.at<90000 &&
+      Math.hypot(p.x-x,p.y-y)<=108);
+    if (near.length<2) return;
+    return (u,v)=>{
+      const dx=u-x,dy=v-y,d=Math.hypot(dx,dy);
+      if (!(d>=12 && d<=54.01)) return 0;
+      for (let i=near.length-1;i>=0;i--) {
+        const p=near[i], alignment=(dx*p.dx+dy*p.dy)/d;
+        const gap=Math.hypot(p.u-u,p.v-v);
+        if (alignment>.5 && gap<48) return now-p.at<15000 ? 0 : (48-gap)*unit(alignment)/2;
+      }
+      return 0;
+    };
+  }
+  function shortSteps(now,pose,first,refine) {
+    nextTurn=now+15000;
+    const [x,y]=position(pose), candidates=[];
+    for (let i=0;i<12;i++) {
+      const bearing=(first.bearing+(i+.5)*Math.PI/6)%(2*Math.PI);
+      const a=x+24*Math.cos(bearing), b=y+24*Math.sin(bearing);
+      if (Math.min(a,b)<0 || Math.max(a,b)>=outdoorSpan) continue;
+      const p=worldToOutdoorCell(a,b,pose.z);
+      if (p.lb!==pose.objCellId) candidates.push({objCellId:p.lb,x:p.x,y:p.y,z:p.z,bearing});
+    }
+    return refine(candidates);
+  }
+  // An interrupted paid return can run out of ordinary forward
+  // choices. Offer only shorter forward steps for normal screening.
+  // Share the same work limit with a free scout and never renew time.
+  function returnSteps(now,pose,first,lead,refine) {
+    if (!lead?.key || !lead.repeat || lead.transfer || lead.allowance || lead.continuing ||
+        !(lead.d>144 && lead.bestGap>144 && lead.circuitSince>=0 &&
+          now-lead.circuitSince>=12000 && now-lead.circuitSince<=70000) ||
+        first?.kind!=="scout" || first.frontier || first.relief || !Number.isFinite(first.bearing) ||
+        !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved===false ||
+        now<nextTurn || !refine) return;
+    for (const r of recent.values()) {
+      if (r.entrance!==lead.key || r.at>now || now-r.at>=60000) continue;
+      const [x,y]=position(pose), before=Math.hypot(lead.x-x,lead.y-y);
+      // The search records three-dimensional distance. Keep the same
+      // tolerances as the planar circuit check, including hillsides.
+      if (!(lead.bestGap<=before+18 && before<=lead.bestGap+72)) return;
+      return shortSteps(now,pose,first,refine).filter(q=>{
+        const [u,v]=position(q);
+        return Math.hypot(u-x,v-y)<=24.01 && Math.hypot(lead.x-u,lead.y-v)<before;
+      });
+    }
   }
   // Distinguish repeated movement around a small pocket from slow
   // progress on a winding route. A failed approach is evidence about
@@ -438,17 +495,8 @@ export function interruptedApproaches() {
       // without a good full step or a way back along the earlier walk.
       if (!refine || !circling || blocked.length<4 || now<nextTurn || back ||
           best && !repeating || !Number.isFinite(first.bearing)) return;
-      nextTurn=now+15000;
       extra=true;
-      const candidates=[];
-      for (let i=0;i<12;i++) {
-        const bearing=(first.bearing+(i+.5)*Math.PI/6)%(2*Math.PI);
-        const a=x+24*Math.cos(bearing), b=y+24*Math.sin(bearing);
-        if (Math.min(a,b)<0 || Math.max(a,b)>=outdoorSpan) continue;
-        const p=worldToOutdoorCell(a,b,pose.z);
-        if (p.lb!==pose.objCellId) candidates.push({objCellId:p.lb,x:p.x,y:p.y,z:p.z,bearing});
-      }
-      yield* refine(candidates);
+      yield* shortSteps(now,pose,first,refine);
     }
     for (const q of steps()) {
       if (q.kind!=="scout" || q.guid || q.objective || q.contact || q.interaction || q.refuge ||
@@ -526,7 +574,7 @@ export function interruptedApproaches() {
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
-  return {mark,observe,crosses,alternative,departure,leftBehind,clear:clearAll};
+  return {mark,observe,crosses,alternative,departure,returnSteps,retryCost,leftBehind,clear:clearAll};
 }
 
 // Only a confirmed binding can provide an alternative to an exhausted
@@ -649,6 +697,27 @@ function agreement(votes,reach) {
   }
 }
 
+// A death can discredit one side of the search without erasing every
+// experience in the opposite direction. Only use this distinction
+// after a subsequent payment and two full intervals without another.
+function lossBearing(m,x,y,now,intent) {
+  const db=m.strategy, e=m.economy, site=m.deathSite, cell=site?.objCellId;
+  const at=m.recentDeaths?.at(-1), row=db.blocks?.[cell>>>16];
+  if (!(intent.overmatched && !intent.returning && m.vitae>=0 && m.vitae<15 &&
+      m.lossAt==null && m.recoveringSince==null && m.recentDeaths?.length===1 &&
+      at>0 && at<db.lastPaid && db.lastPaid===e?.productive && now-db.lastPaid>=2*REVIEW_MS &&
+      db.last?.paid===0 && db.last.retreats===0 && db.last.deaths===0 && db.last.ms>=.75*REVIEW_MS &&
+      db.window?.paid===0 && db.window.retreats===0 && db.window.deaths===0 &&
+      e.last?.paid===0 && !e.last.skipped && e.last.deaths===0 &&
+      e.last.closed<=now && now-e.last.closed<REVIEW_MS &&
+      Number.isSafeInteger(cell) && cell>0 && cell<=0xffffffff && validBlock(cell>>>16) &&
+      (cell&65535)>=1 && (cell&65535)<=64 && site.cellResolved!==false &&
+      site.x>=0 && site.x<192 && site.y>=0 && site.y<192 &&
+      row?.level===m.level && row.deaths>0 && row.lossAt===at)) return;
+  const [u,v]=position(site);
+  if (Math.hypot(u-x,v-y)>768) return {x:u-x,y:v-y};
+}
+
 // Count whole paid blocks at the present level. The rate includes
 // fruitless visits and the cost of walking through the block. A single
 // great win cannot outvote the rest or become a destination.
@@ -668,11 +737,14 @@ function earningRegion(m,x,y,now,avoid,intent,walk) {
     if (!(reach>88)) return;
   } else if (!intent.overmatched || m.lossAt!=null ||
       !((m.vitae ?? 0)>=0 && (m.vitae ?? 0)<15)) return;
-  const votes=[], horizon=6*3600000;
+  const votes=[], older=[], horizon=6*3600000;
+  const loss=lossBearing(m,x,y,now,intent);
   for (const key in db.blocks) {
     const b=Number(key), r=db.blocks[key], p=r.p;
+    const before=r.last<=since;
+    if (before && (!loss || !(r.last>(m.sanctuary?.at ?? 0) && r.at<since))) continue;
     if (!(validBlock(b) && String(b)===key && knownBlock(m.discovery.blocks,b) && r.level===m.level &&
-        Number.isSafeInteger(r.paid) && r.paid>0 && r.ms>0 && r.xp>0 && r.last>since && r.last<=db.lastPaid &&
+        Number.isSafeInteger(r.paid) && r.paid>0 && r.ms>0 && r.xp>0 && r.last<=db.lastPaid &&
         now-r.last<horizon && r.last<=r.at && r.at<=now && !r.deaths && !r.retreats &&
         !(r.deferred>now) && !(r.overAt>now-REVIEW_MS) && r.dry>=0 && r.dry<2 &&
         Number.isSafeInteger(p?.objCellId) && p.objCellId>0 && p.objCellId<=0xffffffff &&
@@ -684,15 +756,18 @@ function earningRegion(m,x,y,now,avoid,intent,walk) {
     // A few costly encounters can yield an impressive single payment.
     // Require repeat wins and a full minute in each distant block
     // before the shorter preference can use its measured rate.
-    if (!wide && (r.paid<2 || r.ms<60000 || !(d>768) ||
+    if (before && !(dx*loss.x+dy*loss.y<0)) continue;
+    if ((!wide || before) && (r.paid<2 || r.ms<60000 || !(d>768) ||
         !Number.isSafeInteger(r.xp) || !Number.isSafeInteger(r.ms))) continue;
     if (!(d>192 && rate>ref && Number.isFinite(rate)) ||
         avoid.some(([u,v])=>Math.hypot(u-a,v-bY)<144)) continue;
     const support=unit(d/768)*unit(r.ms/60000)*unit(rate/(2*ref))/(1+r.dry);
     const w=support*(1-(now-r.last)/horizon)/(1+d/3840);
-    votes.push({w,x:dx/d,y:dy/d});
+    (before?older:votes).push({w,x:dx/d,y:dy/d});
   }
-  return agreement(votes,reach);
+  if (votes.length || !older.length) return agreement(votes,reach);
+  const prior=agreement(older,88);
+  if (prior) return {...prior,earlier:true};
 }
 
 function setAside(f,now,blocked=false) {
@@ -741,6 +816,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
     track?.length && walkingCost(track,now);
   const review=walk>0 ? m.economy?.last?.closed : undefined;
   if (f.wideAt===review && f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
+      (!f.earlierBlocks || mismatched && m.strategy?.lastPaid<f.start && f.start>=(m.sanctuary?.at ?? 0) &&
+        !m.strategy.window?.retreats && !m.strategy.window?.deaths) &&
       (!f.rateBlocks || !intent?.widenMs && f.start>=(m.sanctuary?.at ?? 0) &&
         f.start>=(m.strategy?.plan?.start ?? 0)) &&
       validBlock(f.block) && !knownBlock(map,f.block) && Number.isFinite(f.x) && Number.isFinite(f.y) &&
@@ -758,6 +835,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
   delete f.yieldShift;
   delete f.pressureShift;
   delete f.rateBlocks;
+  delete f.earlierBlocks;
   delete f.outward;
   delete f.sea;
   delete f.wet;
@@ -819,6 +897,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
     Object.assign(f,{block,x:u,y:v,best:d,start:now,at:now});
     if (margin) f.margin=Math.round(bias);
     if (reach) f.yieldShift=Math.round(shift);
+    if (regional?.earlier) f.earlierBlocks=regional.n;
     if (review!=null) f.wideAt=review;
     if (wider) {
       f.widenedAt=review;
@@ -998,6 +1077,22 @@ function retraced(track,now,start,x,y,u,v) {
   return false;
 }
 
+// Only compare the clearance of bearings through a previous stall.
+// A step must still pass the present walk's safety and progress tests.
+function pastStop(lead,x,y) {
+  const p=lead?.detour;
+  if (!p || !lead.repeat || !lead.key || lead.transfer || lead.allowance || lead.continuing ||
+      !(lead.d>144 && p.weight>0 && p.weight<=1 && Math.hypot(p.x-x,p.y-y)<=192)) return;
+  function clearance(a,b) {
+    const dx=lead.x-a, dy=lead.y-b;
+    const t=unit(((p.x-a)*dx+(p.y-b)*dy)/(dx*dx+dy*dy));
+    return Math.min(96,Math.hypot(p.x-a-t*dx,p.y-b-t*dy));
+  }
+  if (!closesOn(lead.x-x,lead.y-y,p.x-x,p.y-y,96)) return;
+  const initial=clearance(x,y);
+  return (u,v)=>Math.min(36,p.weight*Math.max(0,clearance(u,v)-initial));
+}
+
 // An actual step into unknown ground outranks another circuit of the
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
@@ -1024,12 +1119,15 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     lead.retraceSince>=0 && now-lead.retraceSince>=12000 && now-lead.retraceSince<=70000;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
+  const bypass=!bend && !line && before>144 && pastStop(lead,x,y);
   const circuit=lead?.key && !bend && !line && !lead.transfer && !lead.continuing &&
     !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
     lead.bestGap>144 && lead.bestGap<=before+18 && before<=lead.bestGap+72 &&
     lead.circuitSince>=0 && now-lead.circuitSince<=70000 &&
     walkedCircuit(track,now,Math.max(lead.circuitSince,m.metrics?.lastXpMs || 0),x,y);
   const glance=!lead && context.glance?.at===now && !threats.length && context.glance;
+  const retry=!lead && !glance && intent?.mode==="explore" && !intent.returning && context.retry;
+  let ordinary, top=-Infinity, price;
   let best=-Infinity,choice,detail,avoided=0;
   let alternate,sideScore=-Infinity;
   for (const g of options) {
@@ -1056,7 +1154,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     const gapToLine=line && Math.hypot(u-line.x,v-line.y);
     const along=line && gapToLine<24 && Math.hypot(u-x,v-y)<=54.01 ?
       Math.min(42,Math.max(0,line.d-gapToLine)) : 0;
-    const score=newGround+gain+along-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    const detour=bypass && gain>0 && !recent && !g.relief && !g.emptySearch &&
+      Math.hypot(u-x,v-y)<=54.01 ? bypass(u,v) : 0;
+    const score=newGround+gain+along+detour-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
@@ -1071,7 +1171,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       Math.hypot(u-x,v-y)<=54.01 && distance(g,glance);
     const closer=sight>=36 && sight<=55 && glance.distance-sight>=10 ?
       Math.min(24,glance.distance-sight) : 0;
-    if (score+closer<=best) continue;
+    const cost=retry && !crossing && !g.emptySearch && !g.relief ? retry(u,v) : 0;
+    if (retry && score+closer>top) {top=score+closer;ordinary=g;price=cost;}
+    if (score+closer-cost<=best) continue;
     choice=g;
     detail={...(lead?.supplier?{supplier:true}:lead?.fieldReturn?{fieldReturn:true}:
       lead?{entrance:lead.key}:{block:goal.block}),gain:Math.round(gain),
@@ -1080,6 +1182,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(goal.yieldShift && {yieldShift:goal.yieldShift}),
       ...(goal.pressureShift!=null && {pressureShift:goal.pressureShift}),
       ...(goal.rateBlocks && {rateBlocks:goal.rateBlocks}),
+      ...(goal.earlierBlocks && {earlierBlocks:goal.earlierBlocks}),
       ...(goal.earningShift!=null && {earningShift:goal.earningShift,earningBlocks:goal.earningBlocks}),
       ...(goal.outward!=null && {outward:goal.outward}),
       ...(harvest && {harvest:true}),
@@ -1087,8 +1190,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(lead?.inspect && {reinspect:true}),
       ...(bend && {shore:bend.metres}),
       ...(along>0 && {trailMetres:line.metres}),
+      ...(detour>=.5 && {pastStop:Math.round(detour)}),
       ...(crossing && {crossing:true}),changed:g!==first};
-    best=score+closer;
+    best=score+closer-cost;
   }
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
@@ -1112,10 +1216,12 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       retraced(track,now,Math.max(start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
     choice=alternate;
     delete detail.glance;
+    delete detail.pastStop;
     detail.gain=Math.round(before-gap(...position(alternate)));
     detail.changed=choice!==first;
     detail.retrace=true;
   }
+  if (price && ordinary!==choice && !detail.retrace) detail.retryCost=Math.ceil(price);
   if (avoided) detail.avoided=avoided;
   choice.frontier=detail;
   return choice;

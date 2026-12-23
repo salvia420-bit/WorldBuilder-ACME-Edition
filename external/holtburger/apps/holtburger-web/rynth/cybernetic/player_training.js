@@ -76,15 +76,26 @@ function practiceFunds(kind,db,stats,previous) {
 // speed, mana saving or the marginal benefit of another rank.
 function recoveredPractice(c,r) {
   const {memory:m,now}=c, a=r.recovery, rows=a?.casts;
-  if (c.lastPenalty!==0 || m.vitae!==0 || m.lossAt!=null || m.level!==r.level ||
+  const current=c.lastPenalty;
+  if (!whole(current) || current>=15 || m.vitae!==current || m.lossAt!=null || m.level!==r.level ||
       !whole(a?.deaths) || a.deaths!==m.metrics?.deaths || !Array.isArray(rows) || rows.length!==8 ||
-      !(rows[0]?.[1]>0 && rows[7]?.[1]===0 && rows[7][0]===r.at)) return false;
+      !(rows[0]?.[1]>current && rows[7]?.[1]===current && rows[7][0]===r.at)) return false;
   let last=-1, penalty=100;
   for (const row of rows) {
     if (!Array.isArray(row) || row.length!==2 || !whole(row[0]) || !whole(row[1]) ||
         row[0]<=last || row[0]>now || now-row[0]>=3600000 || row[1]>=100 || row[1]>penalty)
       return false;
     [last,penalty]=row;
+  }
+  // A partial recovery needs two confirmed casts at the new reading
+  // and a record of permanent gains in this school. The usual active
+  // allowance and the independent comparison of rank returns remain.
+  if (current) {
+    const prior=m.training.returns?.["skills:"+r.id], earned=m.economy?.productive;
+    return r.n>=2 && rows[6][1]===current && rows[6][0]>=r.start &&
+      earned>rows[0][0] && earned<=now && m.recoveringSince==null &&
+      prior?.training===r.training && Number.isFinite(prior.n) && prior.n>=3 &&
+      Number.isFinite(prior.gain) && prior.gain>=.5*prior.n;
   }
   return true;
 }
@@ -490,7 +501,10 @@ export function skillTraining(c,issue,owned) {
       bid.reading.remaining-=p.cost;
       p.studyPractice=true;
     }
-    if (bid.recovered) p.recoveredPractice=true;
+    if (bid.recovered) {
+      p.recoveredPractice=true;
+      if (c.lastPenalty) p.practicePenalty=c.lastPenalty;
+    }
     if (bid.lesson) p.lesson=bid.lesson;
   }
   return {observe,step,result,confirmed,needs,upkeep,beforeRaise,explore:ranks.explore,
