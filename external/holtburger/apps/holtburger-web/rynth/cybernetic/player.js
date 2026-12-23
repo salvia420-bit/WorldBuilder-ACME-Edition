@@ -6,7 +6,7 @@ import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { approach, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
-import { recentFlights } from "./player_motion.js";
+import { launchCount, recentFlights } from "./player_motion.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
@@ -827,7 +827,7 @@ export function drivePlayer(c) {
       const vulnerable=needsSpace();
       for (const p of outdoorFoes) {
         if (p.avoid || p.guid===c.goal?.guid) continue;
-        const mode=training.costly(p) || vulnerable && study.retreatCost(p);
+        const mode=training.costly(p) || study.retreatCost(p,vulnerable,REVIEW_MS);
         if (mode && !social.seeking(p.wcid) && !social.wantsHunt(p.guid)) {
           p.costly=mode;
           seen.get(p.guid).costly=mode;
@@ -938,7 +938,13 @@ export function drivePlayer(c) {
     if (isEnvCellId(h.snap.pose?.objCellId)) return;
     const threats=live.filter(p=>p.kind==="creature" && p.distance<=48);
     const unreadableNearDanger=strongSight && threats.filter(uncertain).length;
+    // Keep appraisal opportunities separate from observed levels.
+    // This is a sample of the current view, never a targeting input.
+    let aboveEstimate;
+    for (const p of threats) if (!p.level && p.estimate>1.2*m.level &&
+        (aboveEstimate==null || p.estimate<aboveEstimate)) aboveEstimate=p.estimate;
     return {creatures:threats.length,peers:threats.filter(p=>p.level>=m.level*.8 && p.level<=m.level*1.2).length,
+      ...(aboveEstimate && {aboveEstimate}),
       ...(unreadableNearDanger && {unreadableNearDanger}),
       ...(m.vitae>0 && {vitae:m.vitae}),
       ...(companyRisk.length && {peerGroup:companyRisk.length}),
@@ -1279,6 +1285,11 @@ export function drivePlayer(c) {
     const mode=h.GetCurrentCombatMode?.();
     return mode>1 ? mode : combat.mode;
   }
+  function peerReady(trial,p) {
+    return !trial.peerTrial || trial.mode===fightingStyle() && c.lastPenalty===0 && m.vitae===0 &&
+      !p.costly && !m.types?.[p.wcid]?.variable && c.pack().kitUses>=6 && !combat.underAttack() &&
+      !m.pending && !returns.length && m.lossAt==null && readPenalty()===0;
+  }
   // Recheck the exact individual on every approach and before any
   // voluntary lock. An estimate may never stand in for this reading.
   function retesting(p) {
@@ -1447,7 +1458,8 @@ export function drivePlayer(c) {
     const permit=engage({...row,level:levelOf(row)},{hp:hp(),stamina:stam(),level:c.stats?.level,
       ready:ready() && !m.pending && (!rest || counter), escaping:!!escape, probing,
       defended,challenge:sameChallenge(c.goal,row) && (combat.locked===row.guid ||
-        hp()>=.96 && stam()>=.8 && clearTrial(row)) ? c.goal.challenge.level : undefined,
+        hp()>=.96 && stam()>=.8 && clearTrial(row) && peerReady(c.goal.challenge,row)) ?
+          c.goal.challenge.level : undefined,
       retreat:safe && distance(h.snap.pose,safe)>5 && distance(h.snap.pose,safe)<65,
       waiting:!probing && (blocked("probe") || asked==null || c.now-asked<3000 ||
         seen.get(row.guid)?.askedAt!==asked),
@@ -1719,6 +1731,7 @@ export function drivePlayer(c) {
       if (ok) m.metrics.merges=(m.metrics.merges || 0)+1;
     }
     if (p.kind==="study") {
+      if (Array.isArray(items)) p.retained=items.some(i=>i.guid===p.guid && i.wcid===p.wcid);
       if (ok) book.refresh();
       else delayLesson(m.cooldown,p,c.now);
     }
@@ -2283,6 +2296,7 @@ export function drivePlayer(c) {
       if (sameChallenge(c.goal,locked)) {
         fight.challenge=c.goal.challenge;
         if (!fight.challenge.proven) m.cooldown.challenge=c.now+60000;
+        if (fight.challenge.peerTrial) m.cooldown.peerTrial=c.now+REVIEW_MS;
       }
       if (fight.probe) m.cooldown.probe=c.now+120000;
       if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
@@ -2347,6 +2361,8 @@ export function drivePlayer(c) {
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:(fight || threat)?.guid,crowdedCare};
       if (isOutdoorCell(pose.objCellId) && pose.cellResolved!==false) {
+        if (typeof h.s?.entityIsProjectile==="function")
+          escape.launches={before:launchCount(h.s),active:recentFlights(h.s)?.length || 0,checks:0};
         const close=live.filter(p=>nearbyFoe(p) && p.wcid && p.distance<=12 &&
           levelOf(p)>Math.max(m.level+1,1.2*m.level)).slice(0,6);
         escape.run={point:escape.from,at:c.now,range:0,low:health,high:health,loss:0,held:0,
@@ -2980,6 +2996,8 @@ export function drivePlayer(c) {
           if ((trial || retest) && !p.costly && !social.wantsHunt(p.guid)) {
             const challenge=trial ? challengeFor(trial,p,m) : recoveryChallenge(m,p,retest);
             if (challenge && clearTrial(p) && !passBy(p) &&
+                (!challenge.peerTrial || !returning && !provision.seeking() && !preparing && !loading &&
+                  peerReady(challenge,p)) &&
                 (!challenge.recovery || challenge.recovery===readPenalty())) {
               const payoff=model.payoff(p.wcid), matchup=study.score(p);
               add({...p,kind:"hunt",key,challenge,payoff,matchup},
@@ -3578,8 +3596,10 @@ export function drivePlayer(c) {
     emit("retreat-progress",{ms,range:Math.round(range),low:r.low,health});
   }
   c.flightSummary=()=>{
-    const r=escape?.run;
+    const r=escape?.run, seen=escape?.launches;
+    const started=seen && launchCount(h.s)-seen.before;
     return {...(escape?.shots && {flight:{...escape.shots}}),
+      ...(seen && started>=0 && {launches:{...seen,started}}),
       ...(r && {run:{heldMs:r.held,range:Math.round(r.range),low:r.low,max:r.max,loss:r.loss,
         ...(escape.finishWalk && {continued:true})}})};
   };
@@ -3620,6 +3640,7 @@ export function drivePlayer(c) {
         escape.shots?.turns>=3 || remaining[0].escapeStep || remaining[0].dodgeStep) return;
     const shots=recentFlights(h.s);
     if (!shots || shots.at(-1).now===escape.handledLaunch) return;
+    if (escape.launches) escape.launches.checks++;
     const [a,b]=xy(anchor);
     const turn=dodgeTurn(h.s,pose,remaining[0],live,{vx:(x-a)/dt,vy:(y-b)/dt},shots,escape.side);
     if (!turn) return;
@@ -3878,7 +3899,8 @@ export function drivePlayer(c) {
     }
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
     if (g.challenge && (g.challenge.recovery ? !retesting(target) :
-        !sameChallenge(g,target) || !clearTrial(target) || hp()<.96 || stam()<.8 || combat.underAttack()))
+        !sameChallenge(g,target) || !clearTrial(target) || !peerReady(g.challenge,target) ||
+          hp()<.96 || stam()<.8 || combat.underAttack()))
       return c.finish("unsafe","challenge");
     if (g.kind==="hunt") {
       if (portalInLine(target)) return c.finish("unsafe","portal path");

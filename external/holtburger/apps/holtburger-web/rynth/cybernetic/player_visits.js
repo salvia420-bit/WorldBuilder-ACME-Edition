@@ -153,6 +153,7 @@ export function portalVisits(c) {
   function paid(e) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
     transfers.receipt(e);
+    if (lead?.opening) lead.rewarded=true;
     finishWithdrawal("combat");
     // Resuming an exit comparison after a round trip never transfers
     // a payment from an intervening room to the original entrance.
@@ -692,6 +693,36 @@ export function portalVisits(c) {
           c.now-lead.at-lead.defending>=90000 && c.now>=lead.start)) return;
     const ms=Math.min(90000,lead.scoutMs);
     p.delay={at:c.now,ms,near:lead.closest,appraised:a.at};
+    if (!lead.rewarded && m.metrics.lastXpMs<=lead.start && Number.isSafeInteger(a.advertised) &&
+        a.advertised>0 && Number.isSafeInteger(a.flags))
+      p.delay.approach={marker:a.advertised,flags:a.flags};
+    return ms;
+  }
+  function remainingDelay(delay,facts,range) {
+    if (!delay || !facts || !Number.isSafeInteger(delay.ms) || !Number.isSafeInteger(delay.at) ||
+        !Number.isFinite(delay.near) || delay.appraised!==facts.at || !(delay.at>=delay.appraised &&
+        delay.at<=c.now && c.now-delay.at<4*REVIEW_MS && delay.near>144 &&
+        range>=delay.near-18 && delay.ms>0 && delay.ms<=90000)) return 0;
+    return (1-(c.now-delay.at)/(4*REVIEW_MS))*delay.ms;
+  }
+  // Separate openings can have nearly the same distant approach. A
+  // fruitless walk can discount exploration of that same ground, never
+  // the entrance itself. Keep only the largest overlap and charge once.
+  function nearbyDelay(r,pose,delays) {
+    const a=m.portalFacts[r.key], p=m.discovery.openings[r.key], view=portalView(p);
+    if (!view || r.similar || !(a.advertised>0 && a.at<=c.now && p.at<=c.now)) return 0;
+    let ms=0;
+    for (const [key,q] of delays) {
+      const b=m.portalFacts[key], d=q.delay, match=d.approach;
+      if (key===r.key || !b || m.portals[key] || a.wcid!==b.wcid ||
+          key!=="portal:"+b.wcid+":"+tile(q) || match.marker!==a.advertised ||
+          b.advertised!==match.marker || match.flags!==a.flags || b.flags!==match.flags ||
+          !(a.at<=d.at && p.at<=d.at && q.at<=d.at)) continue;
+      const other=portalView(q), spread=other && distance(view,other);
+      if (!(spread>=0 && spread<Math.min(144,r.d/4))) continue;
+      const remaining=remainingDelay(d,b,distance(pose,other));
+      ms=Math.max(ms,.5*remaining*(1-spread/144));
+    }
     return ms;
   }
   function endSearch(reason,foe) {
@@ -861,7 +892,7 @@ export function portalVisits(c) {
         r.trailMs=lead.budget-(c.now-lead.start);
       return r;
     }
-    let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre;
+    let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre,delays;
     let active,activeScore=-Infinity;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
@@ -879,14 +910,15 @@ export function portalVisits(c) {
       if (!r.inspect && rank>priorScore) {prior=r.key;priorScore=rank;}
       // Price a recent unproductive stretch in metres at the player's
       // own pace. Never change distance, eligibility, budget or access.
-      const delay=!r.repeat && !r.allowance && r.d>144 && db.openings[key]?.delay;
-      if (delay && Number.isSafeInteger(delay.ms) && Number.isSafeInteger(delay.at) &&
-          Number.isFinite(delay.near) && delay.appraised===m.portalFacts[key].at && delay.at>=delay.appraised &&
-          delay.at<=c.now && c.now-delay.at<4*REVIEW_MS && delay.near>144 &&
-          r.d>=delay.near-18 && delay.ms>0 && delay.ms<=90000) {
-        msPerMetre ??= walkingCost(track,c.now) || 0;
-        const fade=1-(c.now-delay.at)/(4*REVIEW_MS);
-        if (msPerMetre>0) rank-=Math.min(.5*r.d,fade*delay.ms/msPerMetre)/(1+interest);
+      if (!r.repeat && !r.allowance && r.d>144) {
+        delays ??= Object.entries(db.openings || {}).filter(([,p])=>p.delay?.approach);
+        const exact=remainingDelay(db.openings[key]?.delay,m.portalFacts[key],r.d);
+        const shared=delays.length ? nearbyDelay(r,pose,delays) : 0;
+        const ms=Math.max(exact,shared);
+        if (ms>0) {
+          msPerMetre ??= walkingCost(track,c.now) || 0;
+          if (msPerMetre>0) rank-=Math.min(.5*r.d,ms/msPerMetre)/(1+interest);
+        }
       }
       // A click or contact observation belongs to this position only.
       const p=db.openings?.[key];

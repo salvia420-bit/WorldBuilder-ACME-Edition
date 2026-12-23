@@ -9123,6 +9123,7 @@ test("a naturally opened shop can supply one appraised unfamiliar lesson for ord
     assert.equal(m.pending?.kind,"study");
     known=[522];step(133000);
     assert.ok(events.some(e=>e.type==="confirmed" && e.kind==="study" && e.id===522));
+    assert.equal(events.find(e=>e.type==="confirmed" && e.kind==="study").retained,true);
   }
 });
 
@@ -17751,6 +17752,7 @@ test("the escape router keeps the same destination through a visible launch and 
     assert.ok(mid.dodgeStep && end.dodgeStep);
     assert.equal(moves.length,2);
     assert.equal(c.flightSummary().flight.turns,1);
+    assert.deepEqual(c.flightSummary().launches,{before:0,active:0,started:1,checks:1});
     if (mode==="death") {
       c.died();
       assert.deepEqual(c.flightSummary(),{});
@@ -25466,4 +25468,341 @@ test("a renewed escape cannot start another recovery watch or assign a hit to th
   assert.equal(c.memory.encounters.paid,0);
   assert.equal(Object.keys(c.memory.encounters.profiles).length,0);
   c.detach();
+});
+
+test("outdoor retreat separates visible launches from trajectory checks and credited defences",async()=>{
+  const {launchCount}=await import("../rynth/cybernetic/player_motion.js");
+  for (const mode of ["between","none","unverified","held","scene","no feed"]) {
+    const {c,combat,step,h,events}=scene({1:{name:"1",wcid:87,flags:20,level:20,distance:4}});
+    const s=h.s=mode==="no feed"?{}:{entityIsProjectile:()=>mode!=="unverified"};
+    const activate=guid=>observeMotion(s,{kind:1,guid,landblockId:0x32120001,x:15,y:9,z:2,vx:5,vy:3,vz:0});
+    const stop=guid=>observeMotion(s,{kind:2,guid});
+    const same=mode==="between" || mode==="held" || mode==="scene";
+    activate(30);stop(30);
+    if (mode==="held") activate(31);
+    c.stats.vitals[1].current=46;
+    combat.attacker=1;
+    step(500);
+    if (mode==="no feed") {
+      assert.equal(c.flightSummary().launches,undefined);
+      c.detach();
+      continue;
+    }
+    const start=c.flightSummary().launches;
+    assert.equal(start.before,mode==="held"?2:mode==="unverified"?0:1,mode);
+    assert.equal(start.active,mode==="held"?1:0,mode);
+    assert.equal(start.checks,0);
+    if (mode!=="none") {activate(32);stop(32);}
+    const totals=c.flightSummary();
+    assert.deepEqual(totals.launches,{...start,started:same?1:0},mode);
+    assert.equal(start.started,0);
+    assert.equal(totals.flight,undefined);
+    assert.equal(launchCount({}),0);
+    assert.equal(launchCount(s),start.before+totals.launches.started);
+    assert.equal(events.some(e=>e.type==="escape-dodge"),false);
+    assert.equal(c.memory.encounters.paid,0);
+    if (mode==="scene") {
+      c.arrived(0x32120002);
+      assert.equal(c.flightSummary().launches,undefined);
+      assert.equal(launchCount(s),0);
+    }
+    c.detach();
+  }
+});
+
+test("unpaid retreats survive broken locks only with fresh costly hits from one delivery",()=>{
+  for (const signal of ["melee","missile","magic"]) for (const mode of [
+      "ready","estimate","no break","edge","expired","later break","other channel","lost only",
+      "won","one retreat","died","style","level","variable","changed","incomplete","bigger",
+      "future","evaded","unknown","unmatched","missing","light","switch","defend","commit"]) {
+    const rows={4:{name:"Azure",wcid:381,flags:20,distance:17,level:13}};
+    const f=scene(rows),{c,h,memory:m,tick,combat}=f, study=c.encounters;
+    combat.mode=2;
+    c.pack=()=>({free:10,kitUses:10});
+    h.entityMap={getStance:()=>mode==="unknown"?0:signal==="missile"?0x003f:0x003c};
+    const start=100000, damage=mode==="light"?24:25;
+    const hit=(spell,label)=>study.event(spell?
+      {kind:K.CHAT_RECEIVED,u32b:5,text:label+" burns you for "+damage+" points with a spark."}:
+      {kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:label,damage})});
+    for (let i=0;i<3;i++) {
+      if (i===1 && mode==="no break") continue;
+      const at=start+i*5000;
+      tick(at);
+      const actor={guid:4,wcid:381,level:13,at};
+      study.track(actor);
+      if (i!==1) {
+        if (mode==="switch") {
+          combat.mode=4;study.track(actor);combat.mode=2;study.track(actor);
+        }
+        for (let j=0;j<2;j++) hit(signal==="magic",mode==="unmatched" && i?"Other":"Azure");
+        if (mode==="evaded") for (let j=0;j<10;j++) study.event(signal==="magic"?
+          {kind:K.CHAT_RECEIVED,u32b:5,text:"You resist the spell cast by Azure."}:
+          {kind:K.COMBAT_EVENT,text:JSON.stringify({type:"evadedAttacker",attackerName:"Azure"})});
+      }
+      c.now+=500;
+      study.finish(i===1 || mode==="lost only" || mode==="one retreat" && i?"lost":"retreats");
+    }
+    const last=start+10000, row=m.encounters.profiles["381/2"];
+    if (["won","died","later break","other channel"].includes(mode)) {
+      tick(last+10000);
+      study.track({guid:4,wcid:381,level:13,at:c.now});
+      if (mode==="other channel") hit(signal!=="magic","Azure");
+      study.finish(mode==="won"?"wins":mode==="died"?"deaths":mode==="other channel"?"retreats":"lost");
+    }
+    if (mode==="estimate") delete rows[4].level;
+    if (mode==="style") h.GetCurrentCombatMode=()=>8;
+    if (mode==="level") c.stats.level++;
+    if (mode==="variable") m.types[381].variable=true;
+    if (mode==="changed") rows[4].level++;
+    if (mode==="incomplete") delete row.withdrewAt;
+    if (mode==="missing") delete row.sources;
+    if (mode==="future") row.withdrewAt[signal]=last+1000;
+    if (mode==="bigger") c.stats.vitals[1]={current:180,max:180};
+    if (mode==="defend") combat.attacker=4;
+    if (mode==="commit") c.goal={kind:"hunt",guid:4,wcid:381,key:"creature:381",start:last+500,xp:0};
+    const age=["expired","later break","other channel"].includes(mode)?REVIEW_MS:
+      mode==="edge"?REVIEW_MS-1:360000;
+    tick(last+age);
+    const avoid=["ready","no break","edge","estimate"].includes(mode) || mode==="unknown" && signal==="magic";
+    assert.equal(!!c.fieldContext().costly,avoid,signal+" "+mode);
+    if (avoid) {
+      assert.equal(combat.allowTarget(4,17),false,mode);
+      combat.attacker=4;
+      assert.equal(combat.allowTarget(4,3),true,mode);
+    }
+    if (["defend","commit"].includes(mode)) assert.equal(combat.allowTarget(4,3),true,mode);
+  }
+});
+
+function measuredPeers(mode=2) {
+  const row={name:"39",level:34,distance:39,flags:20,wcid:775};
+  const f=paidField(0,26,{39:row},mode),{c,h,memory:m,pose}=f, study=c.encounters;
+  h.TryGetVitae=()=>1;
+  for (let i=0;i<9;i++) {
+    c.now+=3000;
+    const actor={guid:49,wcid:777,level:23,at:c.now};
+    study.begin();study.see(actor,"other");study.track(actor);
+    for (const data of [{type:"evadedAttacker",attackerName:"Other"},
+        {type:"damageDealt",defenderName:"Other",damage:7}])
+      study.event({kind:K.COMBAT_EVENT,text:JSON.stringify(data)});
+    c.now+=1800;
+    if (i%2) {
+      study.kill(actor.guid,1);
+      c.award({wcid:777,creatureLevel:23,gain:82,pose});
+    } else study.finish("lost");
+  }
+  m.vitae=0;
+  return {...f,row,now:c.now+1000,db:m.encounters};
+}
+
+test("paid peers can justify one measured step after interrupted locks in each fighting style",()=>{
+  for (const style of [2,4,8]) {
+    const {step,tick,c,memory:m,row,pose,now,combat,events,db}=measuredPeers(style);
+    const range=challengeRange(m,now);
+    assert.ok(range?.peerTrial,style);
+    assert.equal(range.start,31);
+    assert.ok(range.limit>=34 && range.limit<=36);
+    assert.equal(range.proven.size+range.paid.size,0);
+    assert.equal(challengeFor(range,{guid:39,...row,level:range.limit+1},m),undefined);
+    step(now);
+    assert.equal(c.goal?.guid,39,style);
+    assert.ok(c.goal.challenge.peerTrial);
+    assert.equal(m.cooldown.peerTrial,undefined);
+    pose.x+=20;row.distance=19;
+    tick(now+2000);
+    assert.equal(combat.allowTarget(39,19),true,style);
+    combat.locked=combat.attacker=39;
+    pose.x+=16;row.distance=3;
+    tick(now+3800);
+    assert.equal(m.cooldown.peerTrial,now+3800+REVIEW_MS);
+    assert.ok(events.some(e=>e.type==="field-lock" && e.challenge?.peerTrial));
+    assert.equal(challengeRange(m,now+70000),undefined);
+    c.stats.vitals[1].current=74;
+    tick(now+5800);
+    assert.equal(events.find(e=>e.type==="retreat")?.challenge,"reserves");
+    assert.equal(db.setback,now+5800);
+  }
+});
+
+test("peer evidence charges all failures and requires two measured types and a fresh receipt",()=>{
+  for (const reason of ["too small","too large","one","changed","variable","old level","old style",
+      "estimated","unpaid","no marker","future","expired","lost again","many breaks","retreats",
+      "danger","heat","death","too costly","weak defence","terrain","fizzles","misses","cooling",
+      "recent withdrawal","injured elsewhere","recovery","previous death","penalty","unverified"]) {
+    const {c,memory:m,db,now}=measuredPeers();
+    const a=db.profiles["318/2"], b=db.profiles["777/2"], base=db.baselines[2];
+    if (reason==="too small") b.enemy=20;
+    if (reason==="too large") b.enemy=32;
+    if (reason==="one") delete db.profiles["777/2"];
+    if (reason==="changed") m.types[777]={level:28};
+    if (reason==="variable") m.types[318]={level:26,variable:true};
+    if (reason==="old level") a.level--;
+    if (reason==="old style") {db.profiles["318/4"]=a;delete db.profiles["318/2"];}
+    if (reason==="estimated") a.paidMeasured=1;
+    if (reason==="unpaid") a.v[6]=7;
+    if (reason==="no marker") delete base.peer;
+    if (reason==="future") base.peer.at=now+1;
+    if (reason==="expired") base.peer.at=now-REVIEW_MS;
+    if (reason==="lost again") {base.peer.at=now-REVIEW_MS;b.at=now;}
+    if (reason==="many breaks") {b.v[0]+=14;b.v[4]+=14;}
+    if (["retreats","danger","death","too costly"].includes(reason)) {
+      const poor=db.profiles["776/2"]={...b,v:b.v.map(()=>0),paidMeasured:0};
+      poor.v[0]=7;
+      poor.v[2]=reason==="retreats"?7:0;
+      poor.v[3]=reason==="death"?1:0;
+      poor.v[4]=7-poor.v[2]-poor.v[3];
+      poor.v[9]=reason==="too costly"?1850:0;
+      poor.v[12]=reason==="danger"?1:0;
+    }
+    if (reason==="heat") base.v[9]=2400;
+    if (reason==="weak defence") a.v[18]=15;
+    if (reason==="terrain") b.v[27]=10;
+    if (reason==="fizzles") b.v[28]=10;
+    if (reason==="misses") b.v[16]=10;
+    if (reason==="cooling") m.cooldown.challenge=now+1;
+    if (reason==="recent withdrawal") c.encounters.finish("retreats");
+    if (reason==="injured elsewhere") db.setback=now-119999;
+    if (reason==="recovery") m.lossAt=now-1;
+    if (reason==="previous death") m.recentDeaths=[now-REVIEW_MS+1];
+    if (reason==="penalty") m.vitae=1;
+    if (reason==="unverified") delete m.vitae;
+    assert.equal(challengeRange(m,now),undefined,reason);
+  }
+});
+
+test("a peer trial needs a fresh appraisal, safe approach and verified reserves all the way to contact",()=>{
+  for (const reason of ["estimate","crowd","avoided","uncertain","recovery","tired","changed","cost",
+      "declined","wounded","supplies","already attacked","late penalty","late style","late supplies"]) {
+    const {c,memory:m,h,combat,pose,row,ids,now,step,tick,db}=measuredPeers();
+    if (reason==="estimate") {m.types[775]={level:row.level};delete row.level;}
+    if (reason==="crowd") row.distance=8;
+    if (reason==="avoided") m.cooldown["risk:775"]=now+5000;
+    if (reason==="uncertain") h.TryGetVitae=()=>null;
+    if (reason==="recovery") h.TryGetVitae=()=>.96;
+    if (reason==="tired") c.stats.vitals[3].current=73;
+    if (reason==="changed") m.types[775]={level:33};
+    if (reason==="cost" || reason==="declined") {
+      const r=db.profiles["775/2"]=structuredClone(db.profiles["777/2"]);
+      r.enemy=row.level;
+      if (reason==="cost") r.v[9]=2000;
+      else {r.v[2]++;r.v[4]--;}
+    }
+    if (reason==="wounded") c.stats.vitals[1].current=94;
+    if (reason==="supplies") c.pack=()=>({free:10,kitUses:5});
+    if (reason==="already attacked") combat.attacker=39;
+    step(now);
+    if (!reason.startsWith("late")) {
+      assert.ok(!c.goal?.challenge,reason);
+      if (reason==="estimate") assert.ok(ids.includes(39));
+      continue;
+    }
+    assert.ok(c.goal?.challenge?.peerTrial,reason);
+    pose.x+=20;row.distance=19;
+    if (reason==="late penalty") h.TryGetVitae=()=>.98;
+    if (reason==="late style") combat.mode=4;
+    if (reason==="late supplies") c.pack=()=>({free:8,kitUses:5});
+    tick(now+2000);
+    assert.equal(combat.allowTarget(39,19),false,reason);
+    assert.equal(m.cooldown.peerTrial,undefined,reason);
+  }
+});
+
+test("the lowest higher estimate in sight stays separate from personally measured levels",()=>{
+  const rows={37:{wcid:11,flags:20,distance:47},39:{wcid:12,flags:20,distance:45},
+    40:{wcid:13,flags:20,distance:55},41:{wcid:14,flags:20,distance:44}};
+  const {memory:m,c,combat,tick}=scene(rows);
+  m.types={11:{level:41},12:{level:39},13:{level:33},14:{level:36,variable:true}};
+  tick(1000);
+  assert.equal(c.fieldContext().aboveEstimate,39);
+  assert.equal(c.fieldContext().above120,0);
+  assert.equal(combat.allowTarget(39,12),false);
+  rows[39].level=39;
+  tick(1600);
+  assert.equal(c.fieldContext().aboveEstimate,41);
+  assert.equal(c.fieldContext().above120,1);
+  delete rows[37];
+  tick(2300);
+  assert.equal(c.fieldContext().aboveEstimate,undefined);
+  assert.equal(c.fieldContext().above120,1);
+});
+
+test("a fruitless distant walk discounts only matching, overlapping approaches when comparing untried leads",()=>{
+  for (const mode of ["other","restore","only","legacy","no marker","later view","new facts","different type",
+      "different flag","different marker","progress","far","contact","earned","skill","forgotten","shifted",
+      "future","stale","expensive","missing pace","restriction","no permission","no view"]) {
+    const f=searchField(),{step,pose,c,now,key,record,events,calls,memory:m}=f;
+    const v=c.voyages, facts=m.portalFacts[key];
+    Object.assign(facts,{flags:1,advertised:184});
+    if (mode==="no marker") delete facts.advertised;
+    step(now);
+    for (let i=1;i<90;i++) {
+      c.now=now+i*1000;
+      if (i===45 && mode==="skill") m.metrics.lastXpMs=c.now;
+      if (i===45 && mode==="earned") v.paid({gain:50,wcid:54,pose});
+      if (i===45 && mode==="contact")
+        v.checkOpening({...record,at:c.now,kind:"portal",wcid:371,guid:81,distance:42},key,"company");
+      v.observe(pose,1,1,true);
+    }
+    c.now=now+92000;
+    v.direction(pose,[],c.interactions.model.eligibleOpening);
+    assert.equal(!!record.delay?.approach,!["contact","earned","skill","no marker"].includes(mode),mode);
+    c.finish("success");
+    c.now+=mode==="stale"?4*REVIEW_MS:901000;
+    m.cooldown["seek:"+key]=c.now+5000;
+    const sibling=testOpeningOffset(pose,mode==="far"?650:mode==="shifted"?339:480);
+    const type=mode==="different type"?389:371, second="portal:"+type+":"+tile(sibling);
+    assert.notEqual(key,second);
+    const other=testOpeningOffset(pose,mode==="far"?710:mode==="expensive"?801:mode==="shifted"?390:520);
+    const distinct="portal:438:"+tile(other);
+    m.discovery.openings[second]={...sibling,min:0,max:0,at:mode==="later view"?c.now:record.at};
+    m.portalFacts[second]={wcid:type,flags:mode==="different flag"?16:1,at:mode==="new facts"?c.now:record.at,
+      advertised:mode==="different marker"?385:184};
+    if (mode!=="only") {
+      m.discovery.openings[distinct]={...other,min:mode==="restriction"?m.level+1:0,max:0,at:record.at};
+      m.portalFacts[distinct]={wcid:438,flags:1,at:record.at,advertised:184};
+    }
+    if (mode==="no permission") m.cooldown[distinct]=c.now+5000;
+    if (mode==="legacy") delete record.delay.approach;
+    if (mode==="forgotten") delete m.portalFacts[key];
+    if (mode==="no view") delete m.discovery.openings[key];
+    if (mode==="future") record.delay.at=c.now+1;
+    if (mode==="restore") m.discovery.openings=JSON.parse(JSON.stringify(m.discovery.openings));
+    const track=Array.from({length:9},(_,i)=>({xy:[i*15,0],at:c.now+(i-8)*2500}));
+    const from=mode==="progress"?testOpeningOffset(pose,31):pose;
+    const before=structuredClone(m.discovery.openings);
+    const lead=v.direction(from,mode==="missing pace"?[]:track,c.interactions.model.eligibleOpening);
+    const changed=mode==="other" || mode==="restore";
+    assert.equal(lead?.key,changed?distinct:second,mode);
+    assert.equal(!!events.filter(e=>e.type==="entrance-search").at(-1).avoidedDelay,changed,mode);
+    assert.equal(lead.guid,undefined);
+    assert.equal(lead.repeat,false);
+    assert.deepEqual(m.discovery.openings,before);
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("study notices and acknowledgements carry no text, award, refusal or instruction",()=>{
+  for (const mode of ["system","magic","transient","chat","speaker","unrelated","mismatch","long",
+      "future","late","interrupted","refused","not study","ack only"]) {
+    const {event,c,memory:m}=stoneScene();
+    const p=m.pending={kind:mode==="not study"?"cast":"study",id:12,guid:4,wcid:58,key:"study:12",
+      sent:c.now-(mode==="future"?-1:mode==="late"?9001:1000),
+      interrupted:mode==="interrupted",refused:mode==="refused"};
+    const before=structuredClone(p),book=structuredClone(m.magic),cool=structuredClone(m.cooldown);
+    const u32b=mode==="magic"?7:mode==="transient"?9:mode==="chat"?3:0;
+    const text=mode==="unrelated"?"Your equipment is restored.":mode==="speaker"?"Someone says learn a spell.":
+      "Your skill level for this spell is unknown. PrivateText"+(mode==="long"?"x".repeat(385):"");
+    event({kind:K.USE_DONE,u32:0,u32b:0});
+    if (mode!=="ack only") event({kind:K.CHAT_RECEIVED,u32:mode==="mismatch"?4:u32b,u32b,text});
+    if (!["future","late","interrupted","refused","not study"].includes(mode)) before.useDone=true;
+    if (["system","magic","transient"].includes(mode))
+      Object.assign(before,{studyNotice:true,mentionsSkill:true,mentionsLevel:true});
+    assert.deepEqual(m.pending,before,mode);
+    assert.deepEqual(m.magic,book,mode);
+    assert.deepEqual(m.cooldown,cool,mode);
+    assert.ok(!JSON.stringify(m).includes("PrivateText"));
+    c.dispose();
+  }
 });

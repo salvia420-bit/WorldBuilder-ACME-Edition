@@ -189,6 +189,20 @@ export function installController(bot, options) {
       c.arrived(landing);
     }
     const p=m.pending;
+    // A use acknowledgement can precede an unrelated system line.
+    // Keep only bounded observations for a study attempt, never text,
+    // learned status, a refusal or a change in the retry schedule.
+    if (p?.kind==="study" && !p.interrupted && !p.refused && !c.suspended &&
+        c.now>=p.sent && c.now-p.sent<=9000) {
+      if (e.kind===K.USE_DONE) p.useDone=true;
+      if (e.kind===K.CHAT_RECEIVED && [0,7,9].includes(e.u32b) && e.u32===e.u32b &&
+          typeof e.text==="string" && e.text.length<=384 && /^(?:you|your|this)\b/i.test(e.text) &&
+          /\b(?:learn|learning|study|read|scroll|spell)\b/i.test(e.text)) {
+        p.studyNotice=true;
+        if (/\b(?:skill|training|trained|ability)\b/i.test(e.text)) p.mentionsSkill=true;
+        if (/\blevel\b/i.test(e.text)) p.mentionsLevel=true;
+      }
+    }
     // Only the server's personal attunement receipt can change home.
     // A use acknowledgement and a player repeating the text cannot.
     if (p?.kind==="attune" && !p.interrupted && !p.refused && !c.suspended &&

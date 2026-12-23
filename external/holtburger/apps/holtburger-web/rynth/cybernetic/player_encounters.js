@@ -133,9 +133,12 @@ function update(table,key,now,level,enemy,fight) {
   row.at=now;
   return table[key]=row;
 }
-export function metrics(row) {
+// Range checks can visit the whole bounded profile table. Build just
+// the totals there, without allocating pairs or per-channel summaries.
+export function encounterTotals(row) {
   if (!row?.v) return;
-  const result=Object.fromEntries(fields.map((k,i)=>[k,row.v[i]]));
+  const result={};
+  for (let i=0;i<fields.length;i++) result[fields[i]]=row.v[i];
   const {landed,evaded,resisted,missed,received,dodged,missesAgainst,blockedMagic,paidMs,xp}=result;
   const resolved=landed+evaded+resisted+missed;
   result.contact=ratio(landed,resolved);
@@ -143,6 +146,11 @@ export function metrics(row) {
   result.avoidance=ratio(dodged+missesAgainst+blockedMagic,received+dodged+missesAgainst+blockedMagic);
   result.xpPerSecond=ratio(xp*1000,paidMs);
   result.meanPressure=ratio(result.pressure,result.pressureN*1000);
+  return result;
+}
+export function metrics(row) {
+  const result=encounterTotals(row);
+  if (!result) return;
   result.incoming={};
   for (const mode in row.sources) {
     const source=sourceMetrics(row.sources[mode]);
@@ -191,7 +199,7 @@ export function advantage(row,base) {
 export function roomToExplore(db,now,level) {
   const row=db?.baselines?.[db.mode];
   if (!valid(row,now,level) || now-row.at>90000) return false;
-  const r=metrics(row);
+  const r=encounterTotals(row);
   return r.paid>=12 && r.wins>=.9*r.bouts && !r.deaths && !r.retreats && !r.danger &&
     r.health<=40*r.bouts && r.landed>=6 && r.effectiveContact>=.75 &&
     (r.dodged+r.missesAgainst+r.blockedMagic>=5 && r.avoidance>=.7 ||
@@ -420,12 +428,12 @@ export function encounters(c,onAttack) {
     const a=combatSignal(e,mode);
     if (!a) return;
     const actor=a.label && names.get(a.label);
-    const matched=actor && c.now-actor.at<=1100;
+    const matched=actor && actor.at<=c.now && c.now-actor.at<=1100;
     if (matched && a.dir==="in" && a.mode==="physical") a.mode=observedStance(h,actor.guid);
     if (a.dir==="in") {
       if (recent.length===8) recent.shift();
       recent.push({at:c.now,mode:a.mode,outcome:a.outcome,...(a.damage>0 && {damage:a.damage}),
-        ...(a.critical && {critical:true}),...(matched && actor.at<=c.now && {
+        ...(a.critical && {critical:true}),...(matched && {
           locked:actor.guid===combat.locked})});
     }
     // Damage and the health update can arrive in either order. Prefer the
@@ -443,8 +451,8 @@ export function encounters(c,onAttack) {
       debit=undefined;
     }
     countResult(db,a,prior,max,c.now);
-    if (flight && a.dir==="in") follow(a,matched && actor.at<=c.now && actor,prior);
-    if (matched && actor.at<=c.now && a.dir==="in") onAttack?.(a,actor,max);
+    if (flight && a.dir==="in") follow(a,matched && actor,prior);
+    if (matched && a.dir==="in") onAttack?.(a,actor,max);
     if (a.label && !matched) db.unmatched++;
     if (!fight) return;
     const v=fight.v;
@@ -461,7 +469,8 @@ export function encounters(c,onAttack) {
       v[index[a.mode]]++;
       if (a.outcome==="hit") {
         v[index.received]++; v[index.taken]+=a.damage;
-        if (a.damage>0 && actor.at<=c.now && a.damage>=(fight.peak || 0)) {
+        if (a.damage>0 && a.mode!=="physical") (fight.struck ??= {})[a.mode]=c.now;
+        if (a.damage>0 && a.damage>=(fight.peak || 0)) {
           fight.peak=a.damage;
           fight.peakAt=c.now;
         }
@@ -483,6 +492,7 @@ export function encounters(c,onAttack) {
     else if (a.outcome==="miss") v[index.missed]++;
   }
   function finish(result) {
+    if (result==="retreats" || result==="deaths") db.setback=c.now;
     if (result==="deaths") escaped(false);
     const f=fight;
     fight=undefined;
@@ -495,7 +505,10 @@ export function encounters(c,onAttack) {
     // attacker was ambiguous. It is never counted as an attributed hit.
     v[index.health]=Math.max(v[index.health],thousandths(f.hp-hp,f.max),
       thousandths(v[index.taken],f.max));
-    if (v[index.health]>=450) v[index.danger]=1;
+    if (v[index.health]>=450) {
+      v[index.danger]=1;
+      db.setback=c.now;
+    }
     // A winning type can still have one unreachable individual nearby.
     // Remember only this room and vantage point for a short time.
     attempts.delete(f.guid);
@@ -513,6 +526,11 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
+    // A quiet loss of the lock, an evade, or a hit in another channel
+    // cannot renew a warning about a previous damaging withdrawal.
+    if (result==="retreats" && f.struck && !f.switched && row.level===f.level && row.enemy>0)
+      Object.assign(row.withdrewAt ??= {},f.struck);
+    if (result==="wins" || result==="deaths") delete row.withdrewAt;
     if (result==="retreats") flight={at:c.now,row,base,guid:f.guid,wcid:f.wcid,
       mixed:f.group!==1 || !f.guid || !(max>0 && hp>0 && hp<=max && max===f.max),
       peak:f.peak,peakAt:f.peakAt,max,hp,low:hp,previous:hp,spent:0,
@@ -633,7 +651,12 @@ export function encounters(c,onAttack) {
     lastWin=undefined;
     if (!win || e.wcid!==win.wcid || c.now-win.at>2500 || !(e.gain>0)) return;
     db.paid++; db.xp+=e.gain;
-    if (win.measured) win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
+    if (win.measured) {
+      win.row.paidMeasured=(win.row.paidMeasured || 0)+1;
+      if (win.row.level===c.stats?.level && win.row.enemy>=.8*win.row.level &&
+          win.row.enemy<=1.2*win.row.level && !m.types?.[win.wcid]?.variable)
+        win.base.peer={id:win.wcid,at:win.at};
+    }
     if (win.measured && win.sample) c.investment?.battle(win.sample,e.gain,win.ms);
     timedWin(win,c.now);
     for (const {v} of [win.row,win.base]) {
@@ -656,12 +679,13 @@ export function encounters(c,onAttack) {
       v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
       !v[index.retreats] && !v[index.deaths] && !v[index.lost]);
   }
-  function withdrawals(actor) {
+  function withdrawals(actor,interrupted=false) {
     const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
     const row=db.profiles[keyOf(actor.wcid,mode)];
     if (mode && valid(row,c.now,c.stats?.level,actor.level ?? actor.estimate) &&
         row.level===c.stats.level && row.v[index.retreats]>0 &&
-        row.v[index.retreats]===row.v[index.bouts] && !row.v[index.paid]) return row;
+        row.v[index.retreats]+(interrupted?row.v[index.lost]:0)===row.v[index.bouts] &&
+        !row.v[index.wins] && !row.v[index.deaths] && !row.v[index.paid]) return row;
   }
   // A retreat alone says little about an opponent. Require a matched
   // hit of the same kind and no wins or interrupted locks in this record.
@@ -672,15 +696,21 @@ export function encounters(c,onAttack) {
   // Rank comparisons reset as equipment and effects change. The time
   // needed to recover from several failed fights is still a cost when
   // the character is depleted. Use only hits matched during the lock.
-  function retreatCost(actor) {
+  function retreatCost(actor,depleted,horizon) {
     const level=actor.level ?? actor.estimate, known=m.types?.[actor.wcid];
     if (!(level>0) || known?.level!==level || known.variable) return;
-    const row=withdrawals(actor), pool=c.stats?.vitals?.[1]?.max;
+    const row=withdrawals(actor,true), pool=c.stats?.vitals?.[1]?.max;
     if (!row || row.v[index.retreats]<2 || !(pool>0)) return;
+    const uninterrupted=depleted && !row.v[index.lost];
     for (const kind in row.sources) {
       const [hits,evades,resists,misses,damage]=row.sources[kind];
-      if (hits>=3 && damage>=.5*pool && damage>=.15*pool*hits &&
-          damage*16>=pool*(hits+evades+resists+misses)) return kind;
+      if (!(hits>=3 && damage>=.15*pool*hits && damage*16>=pool*(hits+evades+resists+misses))) continue;
+      if (uninterrupted && damage>=.5*pool) return kind;
+      // At full reserves require a whole pool in attributed damage.
+      // Interrupted locks cannot erase two costly retreats or stand in
+      // for them. Older saves need a new hit during a failed fight.
+      const at=row.withdrewAt?.[kind];
+      if (row.enemy===level && damage>=pool && at>=0 && at<=row.at && c.now-at<horizon) return kind;
     }
   }
   // Only compare already eligible, same-level alternatives close in the

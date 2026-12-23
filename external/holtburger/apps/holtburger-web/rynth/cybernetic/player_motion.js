@@ -18,15 +18,20 @@ function launch(session,id,u,now) {
   try {
     if (!session.entityIsProjectile(id)) return;
     const gravity=!!session.entityProjectileHasGravity?.(id);
-    let rows=flights.get(session);
-    if (!rows) flights.set(session,rows=new Map());
+    let view=flights.get(session);
+    if (!view) flights.set(session,view={rows:new Map(),count:0});
+    const {rows}=view;
+    view.count++;
     rows.set(id,{x:worldX(lb,x),y:worldY(lb,y),z,vx,vy,vz,gravity,now});
     if (rows.size>8) rows.delete(rows.keys().next().value);
   } catch { /* Optional visual hints must never break the frame pump. */ }
 }
 
+// Impacts and expired tracks remove positions. Keep just one count
+// through the current scene so a short flight between ticks is visible.
+export const launchCount=session=>flights.get(session)?.count ?? 0;
 export function recentFlights(session,now=performance.now()) {
-  const rows=flights.get(session);
+  const rows=flights.get(session)?.rows;
   if (!rows?.size) return;
   const shots=[];
   for (const [id,p] of rows) {
@@ -44,7 +49,7 @@ export function motion(session,update,now=performance.now()) {
   const guid=update.guid>>>0;
   if (!guid) return;
   if (kind!==5) {
-    flights.get(session)?.delete(guid);
+    flights.get(session)?.rows.delete(guid);
     if (kind===1) launch(session,guid,update,now);
     if (kind===4) return;
   }
