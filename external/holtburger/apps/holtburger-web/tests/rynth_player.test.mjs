@@ -32883,3 +32883,72 @@ test("a local hunt learns only its first continuous stay and releases free steps
     assert.equal(events.filter(e=>e.type==="field-plan").length,2);
   }
 });
+
+test("one receipt on a progressing interchange walk pays the remaining wait without restarting the journey",async t=>{
+  for(const mode of ["advancing","low penalty","charged","stationary","backtracked","unresolved","changed level",
+      "other payment","second fight","danger","refusal","reappraised","late","no scout","no progress",
+      "changed trip","interruption","crowd","injury","stamina","stock","stale reading","pending","stalled"]) {
+    const f=await transferScene(t);
+    const {c,memory:m,events,key,now,street,pose,step,rows,h,calls,landing}=f;
+    leaveTransfer(f);
+    for(let i=1;i<=9;i++) occupyLandblock(m,{...street,objCellId:street.objCellId+i*65536},c.now);
+    const a=now+427000;
+    Object.assign(pose,{...street,objCellId:street.objCellId+2*65536,cellResolved:true});
+    const track=[0,1,2].map(i=>({at:a-20000+i*10000,xy:[40*i,0]}));
+    c.now=a;
+    const direction=()=>c.voyages.direction(pose,track,()=>true);
+    if (mode==="low penalty") m.vitae=c.lastPenalty=3;
+    const first=direction();
+    assert.equal(first.transfer.unknown,3);
+    assert.equal(first.transfer.reserved,undefined);
+    c.goal={kind:"scout",frontier:{entrance:mode==="no scout"?"portal:90:1,1":key}};
+    for(let i=0;i<=32;i++) {
+      c.now=a+i*1000;
+      if(i===16 && !["stationary","no progress"].includes(mode)) pose.objCellId-=65536;
+      if(mode==="no progress") pose.x-=.25;
+      if(mode==="interruption" && i%3) continue;
+      c.voyages.observe(pose,1,1,true);
+    }
+    c.goal=undefined;
+    if(mode==="stalled") c.now+=91000;
+    c.now+=500;
+    const earn=()=>c.award({wcid:125,gain:145,creatureLevel:12,pose});
+    earn();
+    m.economy.productive=c.now;
+    if(mode==="charged") track.at(-1).xy[0]-=14;
+    if(mode==="backtracked") pose.objCellId+=65536;
+    if(mode==="unresolved") pose.cellResolved=false;
+    if(mode==="changed level") m.level++;
+    if(mode==="danger") m.danger[landing]=c.now+60000;
+    if(mode==="refusal") c.portalBook.deny(key,"quest-required");
+    if(mode==="reappraised") m.portalFacts[key].min=m.level+2;
+    if(mode==="late") c.now+=600000;
+    if(mode==="stock") c.pack=()=>({kitUses:5,free:12});
+    if(mode==="changed trip") m.portals[key].visit.at++;
+    if(mode==="pending") m.pending={kind:"heal"};
+    c.now+=500;
+    if(mode==="second fight") earn();
+    if(mode==="other payment" || mode==="second fight") m.economy.productive=c.now;
+    if(mode!=="stale reading") c.voyages.observe(pose,mode==="injury"?.94:1,mode==="stamina"?.79:1,mode!=="crowd");
+    const next=direction(), kept=mode==="advancing" || mode==="low penalty";
+    assert.equal(!!next,kept,mode);
+    if(kept) {
+      assert.equal(next.key,key);
+      assert.ok(next.d<first.d-18 && next.walk<first.walk);
+      const quote=next.transfer;
+      assert.ok(quote.net>0 && quote.net<first.transfer.net);
+      assert.equal(quote.reserved,119500);
+      assert.equal(quote.net,first.transfer.net+first.walk-next.walk-quote.reserved);
+      assert.equal(direction().transfer.net,quote.net);
+      assert.equal(m.portals[key].visit.xp,0);
+      assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+      c.now+=500;
+      earn();m.economy.productive=c.now;
+      c.voyages.observe(pose,1,1,true);
+      assert.equal(direction(),undefined);
+    }
+    assert.equal(events.filter(e=>e.type==="transfer-progress").length,Number(kept),mode);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});

@@ -381,7 +381,7 @@ export function transferBook(c,outdoorLanding,slowProgress) {
   // Price exploration in walking time. A paid hunt has its own quote
   // and always outranks an optional search. A long approach, a busy
   // field or an exhausted set of doors can remove the incentive.
-  function value(key,p,walk=0,budget) {
+  function value(key,p,walk=0,budget,advancing=false) {
     const b=m.transfers?.[key];
     const idle=c.now-m.economy?.productive;
     if (!b || !fresh(b.at,c.now) || c.now-b.at<300000 || !(walk>=0) ||
@@ -403,15 +403,19 @@ export function transferBook(c,outdoorLanding,slowProgress) {
     // ordinary trials, recovery and returns on their original terms.
     const pace=idle<120000 && m.vitae===0 && c.lastPenalty===0 && budget==null &&
       (q.unknown>=MIN || q.paid>0) && slowProgress?.();
-    if (idle<120000 && !pace) return;
+    // A single fight after setting out can restart the idle clock.
+    // Charge the remaining wait against the same exploration allowance.
+    // Another payment or an exhausted set of choices cancels this bid.
+    const reserved=!pace && idle<120000 ? 120000-idle : 0;
+    if (reserved && (!advancing || budget!=null || q.unknown<MIN && !q.paid)) return;
     const allowance=Math.min(REVIEW_MS/2,60000*Math.log2(1+q.unknown)+
       30000*Math.log2(1+q.options)+120000*Math.min(2,q.paid));
-    const cost=walk+v.inside+v.recovery;
+    const cost=walk+v.inside+v.recovery+reserved;
     // A trial during recovery must cover the outward walk with its
     // usual contingency as well as the last observed visit and rest.
     if (budget!=null && !(cost+.3*walk<budget)) return;
     if (!(cost<allowance)) return;
-    return {...q,net:Math.round(allowance-cost),...(pace && {pace})};
+    return {...q,net:Math.round(allowance-cost),...(pace && {pace}),...(reserved && {reserved})};
   }
   // Different portal types can lead into different rooms in one
   // interior. For a third type, require two independent crossings,

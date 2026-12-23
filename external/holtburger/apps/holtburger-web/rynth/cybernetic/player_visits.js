@@ -234,6 +234,7 @@ export function portalVisits(c) {
       if (lead?.repeat && lead.start<c.now && Number.isSafeInteger(e.gain)) {
         lead.earned+=e.gain;
         lead.paid++;
+        if (lead.transfer) lead.paidAt=c.now;
       }
       const last=buckets.at(-1);
       if (last && c.now-last.at<15000) {
@@ -659,11 +660,28 @@ export function portalVisits(c) {
     if (profitable(key,p) && !walk) return true;
     return qualified(key,p,walk,returnQuote(key,walk),alternative(key),review);
   }
+  // One intervening fight does not establish a productive area. Only
+  // continue the same witnessed journey, with fresh evidence of both
+  // progress and recovery. The interchange still pays for the wait.
+  function advancingTransfer(key) {
+    if (!lead?.transfer || !lead.repeat || lead.fieldSurvey || lead.key!==key ||
+        lead.level!==m.level || !(m.level>0 && c.lastPenalty>=0 && c.lastPenalty<=5 &&
+          m.vitae===c.lastPenalty && lead.paid===1 && lead.earned>0 &&
+          lead.paidAt>lead.start && lead.paidAt===m.economy?.productive &&
+          lead.walkMs>=12000 && lead.initial>144 && lead.best<lead.initial-18) ||
+        staleLead() || m.pending || !(c.pack?.().kitUses>=6)) return false;
+    const r=m.portals[key], sample=lead.reading, pose=c.bot.host.snap?.pose;
+    if (r?.cell!==lead.cell || r?.visit?.at!==lead.visit || !sample?.quiet || sample.at!==c.now ||
+        !(sample.hp>=.95 && sample.stamina>=.8) || !outdoors(pose) || pose.cellResolved!==true ||
+        !portalView(r.from)) return false;
+    const d=distance(pose,portalView(r.from));
+    return d<lead.initial-18 && d<=lead.best+18;
+  }
   function transfer(key,p,walk=0) {
     if (!m.transfers?.[key]) return;
     const budget=fieldTrial(key) ? surveyAllowance(key) : undefined;
     if (fieldTrial(key) && !budget || !travelWindow(budget)) return;
-    return transfers.value(key,p,walk,budget);
+    return transfers.value(key,p,walk,budget,advancingTransfer(key));
   }
   function repeatable(key,p,walk=0) {
     return pays(key,p,walk) || !!transfer(key,p,walk);
@@ -744,7 +762,7 @@ export function portalVisits(c) {
     }
     // A stalled heading costs only witnessed quiet scouting time.
     // Loot, combat, abandoned steps and gaps cannot supply a sample.
-    const scouting=(!!lead.opening || lead.repeat && !lead.transfer && !lead.fieldSurvey) &&
+    const scouting=(!!lead.opening || lead.repeat && !lead.fieldSurvey) &&
       quiet && hp>=.95 && stamina>=.8 && !m.pending &&
       c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key;
     if (scouting && continuous && previous.scouting) {
@@ -1149,6 +1167,10 @@ export function portalVisits(c) {
           return;
         }
       }
+      if (r.transfer?.reserved && !lead.recounted) {
+        lead.recounted=true;
+        c.emit("transfer-progress",{remaining:Math.round(r.d),reserved:r.transfer.reserved,net:r.transfer.net});
+      }
       if (r.advancedMs && !lead.recounted) {
         lead.recounted=true;
         c.emit("entrance-advance",{remaining:Math.round(r.d),advancedMs:r.advancedMs,walk:r.walk,value:r.value});
@@ -1299,7 +1321,7 @@ export function portalVisits(c) {
         m.vitae===c.lastPenalty && {turnPenalty:c.lastPenalty}),
       ...(best.inspect && {inspect:true}),
       outside:outdoorRate(),
-      ...(best.transfer && {transfer:true}),
+      ...(best.transfer && {transfer:true,level:m.level}),
       ...(best.similar && {similar:true}),
       ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,walkMs:0,earned:0,paid:0,
         reference:baseline()})};
