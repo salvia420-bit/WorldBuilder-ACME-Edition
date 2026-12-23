@@ -13,9 +13,9 @@ const find=(items,p)=>p && items.find(i=>i.guid===p.guid && i.wcid===p.wcid && i
 const rowsOf=(h,target)=>target.self?h.TryGetSelfEnchantments?.():h.TryGetEntityEffects?.(target.guid);
 const key=(s,t)=>s.id+"/"+(t.self?"self":t.guid);
 const sameEffect=(row,s)=>row.spellId===s.id || s.category>0 && row.family===s.category;
-function appraisedEffect(h,t,id) {
+function appraisedEffect(h,t,id,reply) {
   if (t.self) return false;
-  const a=h.TryGetObjectAppraisal?.(t.guid);
+  const a=reply ?? h.TryGetObjectAppraisal?.(t.guid);
   // The inspection UI distinguishes intrinsic spells from current
   // enchantments by the high bit. A spell carried by an item is never
   // proof that a cast modified it.
@@ -154,10 +154,17 @@ export function castingTool(items,known,stats,history) {
 // A duration estimate protects equipment whose effects may be absent from
 // the registry. For self, two complete readings can also reveal a lost
 // enchantment. Never infer a missing effect from an unavailable registry.
-function windowFor(h,s,t,db,now,cache,missing) {
+function windowFor(h,s,t,db,now,cache,missing,review) {
   const effect=db.effects[key(s,t)], live=effect?.until>now;
   if (live && (!t.self || effect.uncertain || !(now>=effect.at))) return;
-  if (appraisedEffect(h,t,s.id)) return;
+  if (appraisedEffect(h,t,s.id)) {
+    // A completed timer can justify another look. The last positive
+    // inspection still rules out a cast, including on this very tick.
+    if (review && effect && !effect.uncertain && Number.isSafeInteger(effect.at) && effect.at>=0 &&
+        effect.until===effect.at+s.seconds*1000 && now>=effect.until+5000)
+      review(s,t,effect.until);
+    return;
+  }
   if (!cache.has(t.guid)) cache.set(t.guid,rowsOf(h,t));
   const rows=cache.get(t.guid);
   if (!Array.isArray(rows) || t.self && rows.some(row=>!Number.isInteger(row?.spellId) || row.spellId<=0)) {
@@ -308,7 +315,7 @@ function repeatProbe(r,prior,p,target,now) {
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
-export function practiceChoice(book,h,items,known,stats,db,now,missing) {
+export function practiceChoice(book,h,items,known,stats,db,now,missing,review) {
   const mana=stats?.vitals?.[5], me=h.GetPlayerId?.();
   if (!me || !(mana?.current>0 && mana.current>=.8*mana.max)) return;
   let best,high=-Infinity;
@@ -330,7 +337,7 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
       // A different item enchantment may be absent from the registry.
       // Keep our own duration estimate across versions of the same effect.
       if (g && g.known.some(other=>other.id!==s.id && db.effects[key(other,t)]?.until>now)) continue;
-      const window=windowFor(h,s,t,db,now,cache,missing);
+      const window=windowFor(h,s,t,db,now,cache,missing,review);
       // Do not start a tool change if the timer will run out mid-swap.
       if (!window || window.renew && window.renew<10) continue;
       if (window.renew && preferred?.power>s.power) continue;
@@ -467,6 +474,20 @@ export function magicPractice(c,book,issue,request) {
   // owns no gear or combat slot. Discard the candidate and look again
   // from scratch once rested, or let an interruption cancel the pause.
   const missing=new Map();
+  // Object identifications are snapshots. A login during an enchantment
+  // can leave the last positive reading in the client past its duration.
+  // Share the normal assessment channel and keep this throttle local.
+  const rechecked=new Map();
+  let checking;
+  function refresh(check) {
+    const {spell,target}=check, guid=target.guid;
+    const ids=h.TryGetKnownSpells?.();
+    if (!Array.isArray(ids) || !ids.includes(spell.id)) return;
+    const sent=request(guid,"effect:"+guid,60000);
+    if (sent==null) return;
+    rechecked.set(guid,c.now);
+    if (sent) checking={...check,at:c.now};
+  }
   let recovery, restAfter=0, refillAfter=inspectAfter;
   // Only the quiet wait owns this time. A stale plan, gear change or
   // actual cast cannot extend the passive regeneration sample.
@@ -491,8 +512,19 @@ export function magicPractice(c,book,issue,request) {
     if (busy() || !recalling && !care && c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
         !canPractice(h)) return false;
     inspectAfter=c.now+10000;
+    for (const [id,at] of rechecked) if (c.now-at>=300000) rechecked.delete(id);
+    let check;
+    function consider(spell,target,until) {
+      if (!request || !rested || check || rechecked.size>=32 || rechecked.has(target.guid) ||
+          !(db.spells[spell.id]?.success>0) || !Number.isSafeInteger(target.guid) || target.guid<=0) return;
+      const rows=rowsOf(h,target);
+      if (Array.isArray(rows) && rows.every(e=>Number.isSafeInteger(e?.spellId) &&
+          e.spellId>0 && !sameEffect(e,spell)))
+        check={spell,target,until};
+    }
     const choice=recalling ? travel.recall() : care || travel.link() ||
-      practiceChoice(book,h,items,known,c.stats,db,c.now,missing);
+      practiceChoice(book,h,items,known,c.stats,db,c.now,missing,consider);
+    if (!choice && check) refresh(check);
     if (!choice) return !recalling && block("no-ready-effect");
     if (choice.renew && !rested) return false;
     const selected=chooseTool(items,known,c.stats,db.tools,choice.travel?null:choice.spell,
@@ -632,6 +664,15 @@ export function magicPractice(c,book,issue,request) {
     if (!m.pending) h.releaseCast?.(OWNER);
   }
   function event(e) {
+    if (checking && (c.now<checking.at || c.now-checking.at>5000)) checking=undefined;
+    if (checking && e.kind===K.OBJECT_APPRAISED && e.u32===checking.target.guid) {
+      const {spell,target,at,until}=checking;
+      checking=undefined;
+      const a=h.TryGetObjectAppraisal?.(target.guid);
+      if (a?.identifySuccess && a.guid===target.guid && (a.wcid==null || a.wcid===target.wcid))
+        emit("equipment-review",{spell:spell.id,form:target.type,lateMs:at-until,
+          listed:appraisedEffect(h,target,spell.id,a)});
+    }
     const p=m.pending;
     if (p?.kind!=="cast" || p.interrupted || !m.practice) return;
     if (e.kind===K.OBJECT_APPRAISED && p.examined && p.target===e.u32 &&

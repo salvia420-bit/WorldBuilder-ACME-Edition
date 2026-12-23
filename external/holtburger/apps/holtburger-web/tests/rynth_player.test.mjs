@@ -31062,3 +31062,184 @@ test("a mild unchanged penalty still permits one measured loop correction on an 
     c.detach();
   }
 });
+
+async function staleEquipmentFixture() {
+  const {magicPractice}=await import("../rynth/cybernetic/player_magic.js");
+  const {c,db,item,spell,book,r}=await probeFixture();
+  const h=c.bot.host, events=[], checks=[];
+  const wand={guid:733,wcid:934,itemType:0x8000,equipMask:0x1000000};
+  const known=new Map([[item.guid,{wcid:item.wcid}],[wand.guid,{wcid:wand.wcid,flags:1,
+    requirements:[],validLocations:wand.equipMask}]]);
+  const reply={identifySuccess:true,guid:item.guid,identifyFlags:16,spellBook:[(spell.id|0x80000000)>>>0]};
+  const key=spell.id+"/"+item.guid, at=c.now-spell.seconds*1000;
+  const effect=db.effects[key]={at,until:c.now};
+  r.at=at;
+  const unused=()=>assert.fail("inspection cannot change gear or cast");
+  Object.assign(h,{TryGetKnownSpells:()=>[spell.id],TryGetObjectAppraisal:id=>id===item.guid?reply:null,
+    CastSpellAt:unused,tryClaimCast:unused,ChangeCombatMode:unused,WieldItem:unused,UnwieldItem:unused});
+  c.emit=(type,data)=>events.push({type,...data});
+  c.stats={vitals:{5:{max:30,current:30}}};
+  const run=magicPractice(c,book,unused,(...args)=>{checks.push(args);return c.allowed;});
+  c.allowed=true;
+  const items=[item,wand];
+  c.now+=12000;
+  return {c,h,run,db,r,spell,item,items,known,reply,key,effect,events,checks,
+    plan:(rested=true)=>run.plan(items,known,rested),
+    answer:(id=item.guid)=>run.event({kind:K.OBJECT_APPRAISED,u32:id})};
+}
+
+test("a stale worn enchantment can prompt another appraisal before a separate ordinary practice decision",async()=>{
+  for (const mode of ["expired","still listed","no reply","late","wrong target","moved","changed type",
+      "failed identification","unrelated effect","false send","throttle","another live layer"]) {
+    const {c,h,db,spell,item,known,reply,events,checks,plan,answer}=await staleEquipmentFixture();
+    if(mode==="false send") c.allowed=false;
+    if(mode==="throttle") c.allowed=undefined;
+    const initial=JSON.stringify(db);
+    assert.equal(plan(),false,mode);
+    assert.deepEqual(checks,[[item.guid,"effect:"+item.guid,60000]],mode);
+    const sent=c.now;
+    assert.equal(c.memory.practice,undefined,mode);
+    const report=()=>events.filter(e=>e.type==="equipment-review");
+    answer(item.guid+1);
+    assert.equal(report().length,0,mode);
+    c.now+=mode==="late"?5001:800;
+    if(["expired","moved","changed type","another live layer"].includes(mode)) reply.spellBook=[];
+    if(mode==="failed identification") reply.identifySuccess=false;
+    if(mode==="unrelated effect") reply.spellBook=[spell.id,0x80000000+spell.id+1];
+    if(mode==="another live layer") h.TryGetEntityEffects=()=>[{spellId:spell.id+1,family:spell.category}];
+    if(mode==="moved") item.equipMask=0;
+    if(mode==="changed type") item.wcid++;
+    if(!["no reply","wrong target"].includes(mode)) {answer();answer();}
+    const reported=["expired","still listed","moved","changed type","unrelated effect","another live layer"].includes(mode);
+    assert.equal(report().length,+reported,mode);
+    if(reported) assert.deepEqual(report()[0],{type:"equipment-review",spell:spell.id,
+      lateMs:12000,form:item.itemType,listed:mode==="still listed"});
+    assert.equal(JSON.stringify(db),initial,mode);
+    assert.equal(c.memory.practice,undefined,mode);
+    c.now=sent+10000;
+    if(mode==="failed identification") {
+      assert.equal(packInspector(h)(item),undefined);
+      known.delete(item.guid);
+    }
+    const recast=mode==="expired" || mode==="unrelated effect";
+    assert.equal(plan(),recast,mode);
+    assert.equal(c.memory.practice?.id,recast?spell.id:undefined,mode);
+    assert.equal(checks.length,mode==="throttle"?2:1,mode);
+    if(mode==="still listed" || mode==="no reply") {
+      c.now=sent+289999;
+      assert.equal(plan(),false);
+      assert.equal(checks.length,1);
+      c.now=sent+300000;
+      assert.equal(plan(),false);
+      assert.equal(checks.length,2);
+    }
+  }
+});
+
+test("a spare equipment check needs a known personal success, a matching timer and no other ready effect",async()=>{
+  for (const mode of ["control","low reserve","pending","tired","no clock","early","recent","future",
+      "different duration","uncertain","missing result","unworn","unread","unknown","other item",
+      "permanent","cooling","inactive","wrong owner","ordinary","registry","family","unavailable",
+      "bad registry","ready instead","target changed","another spell","duplicate"]){
+    const {c,h,db,spell,item,items,known,reply,key,effect,r,checks,plan}=await staleEquipmentFixture();
+    if(mode==="low reserve") c.stats.vitals[5].current=15;
+    if(mode==="pending") c.memory.pending={kind:"heal"};
+    if(mode==="no clock") delete db.effects[key];
+    if(mode==="early" || mode==="recent") {
+      const d=mode==="early"?15000:7001;
+      effect.until+=d;effect.at+=d;
+    }
+    if(mode==="future") effect.at=c.now+1000;
+    if(mode==="different duration") spell.seconds++;
+    if(mode==="uncertain") effect.uncertain=true;
+    if(mode==="missing result") r.success=0;
+    if(mode==="unworn") item.equipMask=0;
+    if(mode==="unread") known.delete(item.guid);
+    if(mode==="unknown") h.TryGetKnownSpells=()=>[];
+    if(mode==="other item") known.get(item.guid).wcid++;
+    if(mode==="permanent") spell.seconds=0;
+    if(mode==="cooling") r.next=c.now+1000;
+    if(mode==="inactive") spell.beneficial=false;
+    if(mode==="wrong owner") reply.guid++;
+    if(mode==="ordinary") reply.spellBook=[spell.id];
+    if(mode==="registry") h.TryGetEntityEffects=()=>[{spellId:spell.id}];
+    if(mode==="family") h.TryGetEntityEffects=()=>[{spellId:25,family:spell.category}];
+    if(mode==="unavailable") h.TryGetEntityEffects=()=>null;
+    if(mode==="bad registry") h.TryGetEntityEffects=()=>[null];
+    if(mode==="target changed") spell.targets=2;
+    if(mode==="another spell") reply.spellBook=[0x80000000+spell.id+1];
+    if(mode==="ready instead" || mode==="duplicate") {
+      const second={...item,guid:817,wcid:532,equipMask:32};
+      items.push(second);
+      known.set(second.guid,{wcid:second.wcid});
+      db.effects[spell.id+"/"+second.guid]={...effect};
+      h.TryGetObjectAppraisal=id=>({...reply,guid:id,
+        spellBook:id===item.guid || mode==="duplicate"?reply.spellBook:[]});
+    }
+    const memory=JSON.stringify(db);
+    plan(mode!=="tired");
+    assert.equal(checks.length,+["control","duplicate"].includes(mode),mode);
+    assert.equal(JSON.stringify(db),memory,mode);
+    if(mode==="ready instead") assert.equal(c.memory.practice.target.guid,817);
+    if(mode==="duplicate") {
+      assert.equal(checks[0][0],item.guid);
+      c.now+=10000;
+      plan();
+      assert.equal(checks.length,2);
+      assert.equal(checks[1][0],817);
+    }
+  }
+});
+
+test("a login snapshot cannot strand an expired armor effect across ordinary field turns",()=>{
+  for (const mode of ["renew","present","threat","younger","healer","cooldown","busy"]) {
+    const {c,h,rows,inventory,step,calls,memory:m,events}=quietCare();
+    const spell=927, now=2030000, key=spell+"/51";
+    const armor={guid:51,wcid:3392,itemType:2,equipMask:32,validLocations:32};
+    inventory.push(armor);
+    c.stats.vitals[3].current=100;
+    h.TryGetKnownSpells=()=>[spell];
+    h.TryGetSpellRecord=id=>({id,name:"Invented",isBeneficial:true,metaSpellType:1,baseMana:8,
+      duration:1800,isSelfTargeted:false,components:[1,2,3,4,0x39],power:8,category:93,school:7});
+    const reply={guid:armor.guid,identifySuccess:true,identifyFlags:16,spellBook:[0x80000000+spell]};
+    const ordinary=h.TryGetObjectAppraisal;
+    h.TryGetObjectAppraisal=guid=>guid===armor.guid?reply:ordinary(guid);
+    h.TryGetEntityEffects=()=>[];
+    const asked=[];
+    h.RequestId=id=>!!asked.push(id);
+    const before=now-(mode==="younger"?1750000:1820000);
+    m.magic.spells[spell]={attempts:5,success:5,forms:{2:5},blocked:{32768:now+300000},at:before};
+    m.magic.effects[key]={at:before,until:before+1800000};
+    if(mode==="threat") rows[71]={flags:20,wcid:760,distance:23,level:8};
+    if(mode==="healer") inventory.push({guid:52,wcid:3518,flags:0x10000,itemType:128});
+    if(mode==="healer") h.TryGetObjectAppraisal=id=>id===52?null:id===armor.guid?reply:ordinary(id);
+    if(mode==="cooldown") m.magic.spells[spell].next=now+30000;
+    if(mode==="busy") h.GetBusyState=()=>true;
+    step(now);
+    const eligible=mode==="renew" || mode==="present";
+    assert.equal(asked.includes(armor.guid),eligible,mode+JSON.stringify([asked,events.slice(-5)]));
+    assert.equal(m.practice,undefined,mode);
+    if(mode==="healer") assert.ok(asked.includes(52));
+    if(!eligible) continue;
+    assert.deepEqual(calls,[]);
+    if(mode==="renew") reply.spellBook=[];
+    c.practice.event({kind:K.OBJECT_APPRAISED,u32:armor.guid});
+    assert.equal(events.find(e=>e.type==="equipment-review")?.listed,mode==="present");
+    assert.deepEqual(calls,[]);
+    step(now+500);
+    assert.equal(m.practice,undefined);
+    step(now+10500);
+    if(mode==="present") {
+      assert.equal(m.practice,undefined);
+      assert.deepEqual(calls,[]);
+      continue;
+    }
+    assert.equal(m.practice?.id,spell,JSON.stringify(events.slice(-4)));
+    assert.equal(m.practice.target.guid,armor.guid);
+    step(now+11000);
+    step(now+11500);
+    assert.deepEqual(calls,[["cast",armor.guid,spell]]);
+    assert.equal(m.magic.spells[spell].success,5);
+    assert.deepEqual(m.magic.effects[key],{at:before,until:before+1800000});
+  }
+});
