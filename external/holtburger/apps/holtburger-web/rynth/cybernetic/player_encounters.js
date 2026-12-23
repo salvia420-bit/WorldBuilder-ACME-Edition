@@ -334,6 +334,21 @@ export function encounters(c,onAttack) {
   // Only a fresh limited response to a sent request can prompt
   // another look. No handle or label survives a reset or a transfer.
   const waiting=new Map(), limited=new Map();
+  // Only a reply to this character's request can supply a size. Keep the
+  // reading on the same visible spawn for a few surveys, never on a type.
+  const sizes=new Map();
+  let readings;
+  function sizeReport() {
+    const result=readings;
+    readings=undefined;
+    return result;
+  }
+  function measuredSize(row) {
+    const r=sizes.get(row?.guid);
+    if (r && row.wcid===r.wcid && row.kind==="creature" && row.level===r.level &&
+        row.at===c.now && r.seen===c.now && c.now>=r.at && c.now-r.at<=15000)
+      return r.health;
+  }
   let lastSurvey;
   function finishCheck(guid,answer,ms=0) {
     const pending=waiting.get(guid);
@@ -359,9 +374,10 @@ export function encounters(c,onAttack) {
     if (!row?.guid || !row.wcid || row.kind!=="creature" || row.at!==c.now || row.level>0 ||
         !(row.distance>=0 && Number.isFinite(row.distance))) return;
     limited.delete(row.guid);
+    sizes.delete(row.guid);
     if (waiting.has(row.guid)) finishCheck(row.guid,"interrupted");
     if (waiting.size>=12) finishCheck(waiting.keys().next().value,"interrupted");
-    waiting.set(row.guid,{at:c.now,wcid:row.wcid,repeat,group:pressured?"combat":row.distance<=24?"near":"far"});
+    waiting.set(row.guid,{at:c.now,seen:c.now,wcid:row.wcid,repeat,group:pressured?"combat":row.distance<=24?"near":"far"});
     if (repeat) {
       const q=db.rechecks ??= {sent:0,identified:0,limited:0,noLevel:0,unanswered:0,interrupted:0,
         samples:0,readings:0};
@@ -387,10 +403,31 @@ export function encounters(c,onAttack) {
     if (!reply.identifySuccess) return finishCheck(guid,"limited",ms);
     const ints=reply.properties?.ints;
     const level=ints?.Level ?? ints?.[25] ?? reply.level;
+    if (Number.isSafeInteger(level) && level>0 && (reply.wcid==null || reply.wcid===request.wcid) &&
+        request.seen===lastSurvey && c.now>=request.seen && c.now-request.seen<=1500) {
+      const counts=readings ??= {identified:0,sized:0,higher:0};
+      counts.identified++;
+      const p=reply.creatureProfile, health=p?.health_max ?? p?.healthMax;
+      if (Number.isSafeInteger(health) && health>0 &&
+          (p.health==null || Number.isSafeInteger(p.health) && p.health>0 && p.health<=health) &&
+          (p.healthMax==null || p.healthMax===health)) {
+        counts.sized++;
+        if (m.level>0 && level>1.2*m.level) {
+          counts.higher++;
+          if (!counts.highest || level>counts.highest.level) counts.highest={level,health};
+        }
+        if (sizes.size>=16) sizes.delete(sizes.keys().next().value);
+        sizes.set(guid,{wcid:request.wcid,level,health,at:c.now,seen:lastSurvey});
+      }
+    }
     finishCheck(guid,Number.isSafeInteger(level) && level>0?"identified":"noLevel",ms);
   }
   function begin() {
     names.clear();
+    for (const [id,p] of sizes) if (p.seen!==lastSurvey || c.now<p.at ||
+        c.now-p.at>15000 || c.now-p.seen>1500) sizes.delete(id);
+    for (const p of waiting.values()) if (p.seen!==lastSurvey || c.now<p.seen || c.now-p.seen>1500)
+      p.seen=-1;
     for (const [id,p] of limited) if (p.seen!==lastSurvey || c.now<p.at || c.now-p.seen>1500 ||
         c.now-p.requested>=15000) limited.delete(id);
     lastSurvey=c.now;
@@ -400,6 +437,14 @@ export function encounters(c,onAttack) {
     }
   }
   function see(actor,label) {
+    const request=waiting.get(actor.guid);
+    if (request && request.seen>=0)
+      request.seen=actor.kind==="creature" && request.wcid===actor.wcid ? c.now : -1;
+    const r=sizes.get(actor.guid);
+    if (r) {
+      if (actor.kind!=="creature" || actor.wcid!==r.wcid || actor.level!==r.level) sizes.delete(actor.guid);
+      else r.seen=c.now;
+    }
     const p=limited.get(actor.guid);
     if (p) {
       if (actor.wcid!==p.wcid || actor.level>0 || actor.kind!=="creature") limited.delete(actor.guid);
@@ -413,6 +458,8 @@ export function encounters(c,onAttack) {
     lastDrop=undefined;
     for (const guid of waiting.keys()) finishCheck(guid,"interrupted");
     limited.clear();
+    sizes.clear();
+    readings=undefined;
     lastSurvey=undefined;
     names.clear();
     attempts.clear();
@@ -748,7 +795,12 @@ export function encounters(c,onAttack) {
       // Interrupted locks cannot erase two costly retreats or stand in
       // for them. Older saves need a new hit during a failed fight.
       const at=row.withdrewAt?.[kind];
-      if (row.enemy===level && damage>=pool && at>=0 && at<=row.at && c.now-at<horizon) return kind;
+      // Four withdrawals with no win and a delivery responsible for
+      // at least a pool and a half can outlast one review. Still date
+      // the warning from the hit, never from a sighting or broken lock.
+      const repeated=row.v[index.retreats]>=4 && hits>=6 && 2*damage>=3*pool;
+      const limit=repeated ? Math.min(STALE,2*horizon) : horizon;
+      if (row.enemy===level && damage>=pool && at>=0 && at<=row.at && c.now-at<limit) return kind;
     }
   }
   // Only compare already eligible, same-level alternatives close in the
@@ -938,7 +990,7 @@ export function encounters(c,onAttack) {
       terrain:v[index.terrain],fizzles:v[index.fizzles]};
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
-    checking,secondLook,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
+    checking,secondLook,measuredSize,sizeReport,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
     finishReserve,inexpensiveDefence,cheapWins,paidPeer,repeatThreat,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};

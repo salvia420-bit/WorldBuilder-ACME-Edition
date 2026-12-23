@@ -219,12 +219,25 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
     if (!reason) return;
     const options=preferHop && misses.length>=2 ? [] : undefined;
     let best;
-    for (const n of [1,-1,2,-2,3,-3,4,-4,5,-5,6]) {
-      const angle=heading+n*Math.PI/6;
-      if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
+    function consider(angle) {
       const path=test(angle);
       if (path?.step && (!best || path.score>best.score)) best=path;
       if (path?.step && options && Math.abs(path.end.z-pose.z)<=.5) options.push(path);
+    }
+    for (const n of [1,-1,2,-2,3,-3,4,-4,5,-5,6]) {
+      const angle=heading+n*Math.PI/6;
+      if (!misses.some(a=>Math.cos(angle-a)>.75)) consider(angle);
+    }
+    // A narrow gap can fall between two coarse rays. Spend only the
+    // unused sweep budget, only on a real stall with no clear turn.
+    // A full ray can cost two sweeps per layer at each walking height.
+    let refined=0;
+    if (!best && misses.length) for (const n of [1,-1,3,-3,5,-5,7,-7,9,-9,11,-11]) {
+      if (collision.queries>192-16-(options?8:0)) break;
+      const angle=heading+n*Math.PI/12;
+      if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
+      refined++;
+      consider(angle);
     }
     // On the last turn, a runner who still cannot get moving may need
     // headroom. Preserve the walk when no suitable turn can be proved.
@@ -232,9 +245,9 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
     if (options) for (const path of options.sort((a,b)=>b.score-a.score)) {
       if (collision.queries>192-8) break;
       if (!escapeLayers.some((_,i)=>wall(i,from,path.end,1.85,path.step.lb)))
-        return {reason,queries:collision.queries,step:path.step,headroom:true};
+        return {reason,queries:collision.queries,step:path.step,headroom:true,...(refined && {refined})};
     }
-    return {reason,queries:collision.queries,step:best?.step};
+    return {reason,queries:collision.queries,step:best?.step,...(refined && {refined})};
   } catch {
     // Older clients and unloaded terrain leave the ordinary route alone.
     return;

@@ -135,6 +135,36 @@ export function neighbourhood(db,block,now,reference,level) {
   return total/Math.max(.75,weight);
 }
 
+// Two adjacent blocks can each be just short of enough evidence.
+// Only confidence is shared. Keep the two locations, earnings, clocks,
+// costs, injuries and future credit separate throughout the attempt.
+function observedRun(m,block,r,now) {
+  const p=r?.p;
+  return p && outdoor(p)===block && p.x>=0 && p.x<192 && p.y>=0 && p.y<192 &&
+    r.level===m.level && Number.isSafeInteger(r.paid) && r.paid>=3 &&
+    Number.isSafeInteger(r.ms) && r.ms>=MINUTE && Number.isSafeInteger(r.xp) && r.xp>0 &&
+    r.dry===0 && r.retreats===0 && r.deaths===0 && !(r.deferred>now) &&
+    Number.isSafeInteger(r.last) && Number.isSafeInteger(r.at) && r.last>0 &&
+    r.last<=r.at && r.at<=now && now-r.last<horizon/2 &&
+    !(m.danger[tile(p)]>now);
+}
+function backedRun(m,db,block,r,prior,now,approach) {
+  if (r.paid!==3 || !observedRun(m,block,r,now) || r.overAt>now-REVIEW_MS) return;
+  const a=block>>>8,b=block&255;
+  let support;
+  for (const other of [block-256,block+256,block-1,block+1]) {
+    if (Math.abs(a-(other>>>8))+Math.abs(b-(other&255))!==1) continue;
+    const n=db.blocks[other];
+    if (!observedRun(m,other,n,now) || Math.abs(n.last-r.last)>SPAN ||
+        n.overAt>now-SPAN || n.overAt>=r.last || distance(r.p,n.p)>192*Math.SQRT2) continue;
+    const both={paid:r.paid+n.paid,last:Math.min(r.last,n.last),ms:Math.min(r.ms,n.ms)};
+    if (confidenceOf(both,now)<.5) continue;
+    const q=groundQuote(n,prior,now,approach);
+    if (q?.value>0 && (!support || q.value>support.value)) support={block:other,value:q.value};
+  }
+  return support;
+}
+
 export function opportunity(m,db,pose,walk,state,now) {
   const goal=ambition(m,m.economy), w=db.window;
   const typical=goal.rate || goal.benchmark;
@@ -175,20 +205,29 @@ export function opportunity(m,db,pose,walk,state,now) {
       !(walk>0) || here==null || state.threats || m.recentDeaths?.some(t=>now-t<600000)) return out;
   for (const key in db.blocks) {
     const r=db.blocks[key], p=r.p;
-    if (!p || outdoor(p)!==Number(key) || r.level!==m.level || r.paid<4 ||
+    if (!p || outdoor(p)!==Number(key) || r.level!==m.level || r.paid<3 ||
         r.ms<MINUTE || r.dry>=2 || !(r.last<=now && now-r.last<horizon/2) ||
         r.deaths || r.retreats || r.deferred>now || m.danger[tile(p)]>now ||
         m.visits[tile(p)]>now-MINUTE) continue;
     const d=distance(pose,p), approach=d*walk;
     if (!(d>90 && approach<REVIEW_MS/2)) continue;
     const q=groundQuote(r,typical,now,approach);
-    if (!q || q.confidence<.5) continue;
-    const more=Math.min(q.value*.1,beta*q.uncertainty*.2);
-    const score=calibrated(db,"return",q.value)+more;
+    if (!q) continue;
+    const needsSupport=r.paid<4 || q.confidence<.5;
+    const pair=needsSupport && state.vitae===0 && m.vitae===0 &&
+      backedRun(m,db,Number(key),r,typical,now,approach);
+    if (needsSupport && !pair) continue;
+    const more=pair ? 0 : Math.min(q.value*.1,beta*q.uncertainty*.2);
+    const raw=pair ? Math.min(pair.value,q.value) : q.value;
+    const rate=calibrated(db,"return",raw);
+    const score=pair ? Math.min(raw,rate) : rate+more;
     if (!(score>Math.max(typicalSearch,scout,current)*1.15 &&
         (out.mode!=="return" || score>out.value))) continue;
+    delete out.neighbour;
+    if (pair) out.neighbour=pair.block;
     Object.assign(out,{mode:"return",block:Number(key),estimate:Math.round(score-more+q.risk),
-      bonus:Math.round(more),risk:Math.round(q.risk),value:Math.round(score),approach:Math.round(approach)});
+      bonus:Math.round(more),risk:Math.round(q.risk),value:Math.round(score),approach:Math.round(approach),
+      search:{level:m.level,estimate:Math.round(freshPay),bonus:Math.round(bonus),risk:Math.round(risk)}});
   }
   return out;
 }
@@ -291,7 +330,11 @@ export function strategy(c) {
       row.deferred=c.now+(reason==="nearby"?SPAN:REVIEW_MS);
     c.emit("field-return-end",{reason,attempted,ms:c.now-target.start});
     target=undefined;
-    if (db.plan?.mode==="return") db.plan.ended=true;
+    if (db.plan?.mode==="return") {
+      db.plan.ended=true;
+      if (!["entrance","supplies","stalled"].includes(reason)) delete db.plan.search;
+      tactical=undefined;
+    }
   }
   function transfer() {
     cancel("transfer");
@@ -387,7 +430,11 @@ export function strategy(c) {
     const boundary=slot>db.slot;
     if (target) {
       const r=db.blocks[target.block];
+      const other=target.neighbour;
       if (!r?.p || !current || state.health<.9 || state.stamina<.65 ||
+          other!=null && (state.vitae!==0 || m.vitae!==0 || state.health<.95 || state.stamina<.8 ||
+            !observedRun(m,target.block,r,c.now) || !observedRun(m,other,db.blocks[other],c.now) ||
+            r.overAt>c.now-REVIEW_MS || db.blocks[other].overAt>c.now-SPAN) ||
           state.vitae>5 || state.stock<6 || r.deaths || r.retreats || m.danger[tile(r.p)]>c.now)
         cancel("unavailable");
       else {
@@ -424,7 +471,7 @@ export function strategy(c) {
         db.plan=plan;
         if (plan.mode==="return") {
           const d=distance(pose,db.blocks[plan.block].p);
-          target={block:plan.block,start:c.now,best:d,at:c.now,
+          target={block:plan.block,neighbour:plan.neighbour,start:c.now,best:d,at:c.now,
             budget:Math.min(REVIEW_MS,Math.ceil(1.5*plan.approach)+MINUTE)};
         }
         c.emit("field-plan",plan);
@@ -441,13 +488,25 @@ export function strategy(c) {
     const d=distance(pose,p);
     if (d<=54) return;
     const [x,y]=worldXY(p.objCellId,p.x,p.y);
-    return {x,y,d,fieldReturn:true};
+    return {x,y,d,fieldReturn:true,...(walking && walking===db.trial && walking.block===target.block &&
+      walking.ms>0 && target.start<=c.now && c.now-target.start<target.budget &&
+      row.level===m.level && !row.retreats && !row.deaths && {committed:true})};
   }
   function intent(state) {
-    const p=db.plan;
+    let p=db.plan;
     if (!p || !current || p.start>c.now || c.now-p.start>=REVIEW_MS ||
         state.vitae>=20 || state.health<.9 || state.vitae>=10 && state.stock===0 ||
         state.stamina<.65 || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<120000)) return;
+    // A diverted return keeps its own ledger. Its original alternative
+    // can still rank ordinary free choices until the same review ends.
+    // Never reissue a destination or give it the fallback's receipts.
+    const s=p.search;
+    const fallback=!!(p.mode==="return" && p.ended===true && !target && !walking &&
+      s?.level===m.level && m.level>0 && [s.estimate,s.bonus,s.risk].every(n=>Number.isSafeInteger(n) && n>=0) &&
+      Number.isSafeInteger(p.reference) && p.reference>0 && state.vitae===0 && m.vitae===0 &&
+      state.health>=.95 && state.stamina>=.8 && state.stock>=6 && m.recoveringSince==null &&
+      !m.recentDeaths?.some(t=>c.now-t<600000));
+    if (fallback) p={...s,mode:"explore",reference:p.reference};
     const shift=p.mode==="explore" && !target && overmatched(state);
     // A full dry spell on mostly familiar ground can justify a
     // wider search despite a few earlier small wins. Use the same poor
@@ -458,6 +517,7 @@ export function strategy(c) {
       state.stock>=6 && state.vitae>=0 && state.vitae===(m.vitae ?? 0) ?
       familiarBudget(m,c.now) : undefined;
     if (tactical && tactical.block===current.block && tactical.returning===!!target &&
+        !!tactical.fallback===fallback &&
         !!tactical.overmatched===shift && tactical.widenMs===wide) return tactical;
     const row=db.blocks[current.block];
     const local=groundQuote(row,p.reference,c.now);
@@ -468,6 +528,7 @@ export function strategy(c) {
     const explore=p.mode==="explore" && !harvest && p.reference>0;
     const expansion=explore ? unit(p.bonus/p.reference) : 0;
     tactical={at:c.now,block:current.block,reference:p.reference,mode:harvest?"hunt":explore?"explore":"free",
+      ...(fallback && {fallback:true}),
       ...(explore && shift && {overmatched:true}),
       ...(explore && wide && {widenMs:wide}),
       local:score,expansion,search:Math.max(0,p.estimate-p.risk),returning:!!target};

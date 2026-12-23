@@ -162,6 +162,7 @@ export function drivePlayer(c) {
   // The journal gets only interval counts, never the pending IDs.
   const distant=new Map();
   let checks=0, answers=0, alternatives=0, alternativeAnswers=0;
+  let outerChecks=0, outerReadings=0, nextOuter=0;
   let compared=0, usableFirst=0, rateFirst=0, revisedAnswers=0;
   let stackAfter=0, stock=supplyStock(), carriedHealth=false, carriedStamina=false;
   let lootHold, stalledFoe, closestPortal, closestStone, pinned, restPressure, delayedSearch, careRetry, missedExit, recovery, follower;
@@ -570,6 +571,43 @@ export function drivePlayer(c) {
     }
   }
   let lastRange, checkedAt;
+  // A gap between the levels we can test and the next ones we see
+  // is worth measuring from the road. Keep the same appraisal budget.
+  // No turn, wait, target, or change to the challenge limit.
+  function lookBeyond(pose,foes) {
+    if (c.now<assess || c.now<nextOuter || foes.length!==1 || c.exiting || !isOutdoorCell(pose.objCellId) ||
+        pose.cellResolved===false || c.lastPenalty!==0 || m.vitae!==0 || m.lossAt!=null || m.pending ||
+        !freePull() || c.goal && !fieldWalk(c.goal) || m.discovery.outing || returns.length ||
+        rest || shop) return;
+    const p=foes[0];
+    if (!p.wcid || !isOutdoorCell(p.objCellId) || !(p.estimate>1.2*m.level) || p.level ||
+        p.avoid || p.costly || !(p.distance>24 && p.distance<=60) || !due(p.guid,idKey(p),15000) ||
+        hp()<.95 || stam()<.8 || !(c.pack().kitUses>=6) || study.hitAfter(c.now-15000,15000) ||
+        social.seeking() || social.lootTask() || interested() || provision.seeking() ||
+        practice.busy() || armor.busy() || busyLoot() || h.snap.castBusy || h.GetBusyState?.()) return;
+    const band=range();
+    if (band) {
+      if (band.cooling || band.avoid.has(p.wcid) || !(p.estimate>band.limit) ||
+          p.estimate>Math.min(2*m.level,band.limit+2*(band.limit-band.start))) return;
+    } else {
+      // An uneven record can close all harder trials. A recent measured
+      // peer payment can still justify looking while walking past.
+      const db=m.encounters, mode=fightingStyle(), peer=db?.baselines?.[mode]?.peer;
+      const row=peer && db.profiles[peer.id+"/"+mode];
+      if (!row || mode!==db.mode || !(peer.at>0 && peer.at<=row.at && row.at<=c.now &&
+          c.now-peer.at<REVIEW_MS && row.paidMeasured>0 && row.level===m.level &&
+          row.enemy>=.8*m.level && row.enemy<=1.2*m.level && !m.types?.[peer.id]?.variable &&
+          (!m.types?.[peer.id]?.level || m.types[peer.id].level===row.enemy)) ||
+          p.estimate>1.6*m.level || db.setback!=null && c.now-db.setback<120000 ||
+          m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) || blocked("challenge") || blocked("peerTrial")) return;
+    }
+    if (readPenalty()!==0) return;
+    nextOuter=c.now+60000;
+    if (request(p.guid,idKey(p),15000)) {
+      outerChecks++;
+      distant.set(p.guid,{wcid:p.wcid,until:c.now+5000,outer:true});
+    }
+  }
   function range() {
     if (c.lastPenalty) return;
     if (checkedAt!==c.now) {
@@ -726,9 +764,10 @@ export function drivePlayer(c) {
     live.sort((a,b)=>a.distance-b.distance);
     for (const [guid,check] of distant) {
       const row=seen.get(guid);
-      if (c.now>=check.until || row?.wcid!==check.wcid) distant.delete(guid);
+      if (c.now>=check.until || row?.wcid!==check.wcid || check.outer && row.at!==c.now) distant.delete(guid);
       else if (row.at===c.now && row.level>0) {
         distant.delete(guid);
+        if (check.outer) {outerReadings++; continue;}
         answers++;
         if (check.alternative) alternativeAnswers++;
         if (check.revised) revisedAnswers++;
@@ -897,6 +936,7 @@ export function drivePlayer(c) {
       }
       assessDistant(pose);
       recheckField(pose,outdoorFoes);
+      lookBeyond(pose,outdoorFoes);
     }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
@@ -936,7 +976,11 @@ export function drivePlayer(c) {
       const partial=items.filter(partialStack);
       const burden=h.TryGetBurden?.(), goods=earnedItems();
       const coins=balance(h,items,0);
+      const sizes=study.sizeReport();
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        ...(sizes && {sizes}),
+        ...(outerChecks && {outerChecks}),
+        ...(outerReadings && {outerReadings}),
         ...(treatments && {treatments}),
         ...(Number.isSafeInteger(burden) && burden>=0 && {burdenPercent:burden}),
         ...(Number.isSafeInteger(coins) && coins>=0 && {coins}),
@@ -955,6 +999,7 @@ export function drivePlayer(c) {
       closestPortal=closestStone=undefined;
       compass={checks:0,portals:0,stones:0};
       checks=answers=alternatives=alternativeAnswers=0;
+      outerChecks=outerReadings=0;
       compared=usableFirst=rateFirst=revisedAnswers=0;
       lastSurvey=c.now;
     }
@@ -1890,6 +1935,14 @@ export function drivePlayer(c) {
       (p.kind!=="heal" || !p.retry || retryUsed(p)) &&
         receipt(p,items,known,c.stats,["buy","sell"].includes(p.kind)?balance(h,items,p.currency):undefined);
     const threatened=p.interaction && combat.underAttack();
+    // Keep a real spellbook addition, even on an incoming hit. An
+    // unfinished reading can release the player at once for defence.
+    if (!ok && p.kind==="study" && (combat.underAttack() || combat.locked ||
+        escape || study.hitAfter(p.sent,12000))) {
+      p.interrupted=true;
+      studyAfter=Math.max(studyAfter,c.now+30000);
+      return settle(false);
+    }
     if (!ok && p.kind==="heal" && releaseKit(p)) return settle(false);
     if (!ok && p.kind==="heal" && p.kit && !p.interrupted && !p.refused && !p.examined &&
         c.now-p.sent>=1200 && c.now-p.sent<4000 && items.some(i=>i.guid===p.item))
@@ -2326,7 +2379,9 @@ export function drivePlayer(c) {
       }
       if (fight.probe) m.cooldown.probe=c.now+120000;
       if (c.goal && c.goal.guid!==fight.guid) c.finish("contact");
+      const opponentMax=study.measuredSize(locked);
       emit("field-lock",{wcid:locked.wcid,level:locked.level,estimate:locked.estimate,player:m.level,group,probe:fight.probe,
+        ...(opponentMax && {opponentMax}),
         distance:locked.distance,attacking:combat.underAttack(),...(rest && {recovering:true}),
         ...(pinned && rest && (pinned.followed?{followed:true}:{cornered:true})),
         ...(fight.challenge && {challenge:fight.challenge})});
@@ -2557,6 +2612,9 @@ export function drivePlayer(c) {
             nearbyFoe(p) && p.distance<36))
         follower={...coord(pose),...escape.single,at:c.now,last:c.now,max:escape.run.max};
       escape=undefined; rest=true;
+      // A pursuer can fire again after the last nearby actor disappears.
+      // A scroll can hold a stationary reader for nine seconds.
+      studyAfter=Math.max(studyAfter,c.now+20000);
       c.finish(blockedWalk?"blocked":"withdrawn");
       emit("retreat-end",{...summary,...(pursuit && {pursuit}),
         ...(blockedWalk?{blocked:true}:followed?{followed:true}:{}),
@@ -3384,16 +3442,18 @@ export function drivePlayer(c) {
       const resume=hp()>=.9 && hp()<.95 && g.kind==="scout" && c.now-stableSince>=30000 &&
         !openings.length && !live.some(p=>p.kind==="creature" && p.distance<24);
       const supplied=stam()>=.8 && c.pack().kitUses>=6;
+      const fieldBearing=intent?.returning && hp()>=.95 && supplied &&
+        c.lastPenalty<=5 && !interested() && !live.some(p=>p.kind==="creature" && p.distance<48) &&
+        fieldPlan.direction(pose);
       const entrance=((hp()>=.95 || resume) && supplied || restoring && c.pack().kitUses>=6) &&
         !interested() && !(m.danger[tile(pose)]>c.now) &&
-        visits.direction(pose,track,model.eligibleOpening,resume || restoring);
+        visits.direction(pose,track,model.eligibleOpening,resume || restoring,
+          !!fieldBearing?.committed && c.lastPenalty===0 && m.vitae===0);
       const supplyLead=!entrance && hp()>=.95 && stam()>=.8 && suppliesLow() &&
         !interested() && !live.some(p=>p.kind==="creature" && p.distance<48) &&
         provision.direction(pose);
       if (entrance || supplyLead) fieldPlan.cancel(entrance?"entrance":"supplies");
-      const lead=entrance || supplyLead || intent?.returning && hp()>=.95 && supplied &&
-        c.lastPenalty<=5 && !interested() && !live.some(p=>p.kind==="creature" && p.distance<48) &&
-        fieldPlan.direction(pose);
+      const lead=entrance || supplyLead || fieldBearing;
       const short=recovering || lead?.continuing;
       const avoid=short?live:live.filter(p=>p.kind==="creature" && (!levelOf(p) || hazards.includes(p)));
       const limit=Math.min(54,g.distance)+.01;
@@ -3589,6 +3649,7 @@ export function drivePlayer(c) {
     if (!escape && turn.step && (crossesOpening(pose,turn.step,openings) ||
         crossings(pose,{...turn.step,objCellId:turn.step.lb},live,14))) return;
     emit(escape?"escape-turn":"pressure-turn",{reason:turn.reason,queries:turn.queries,found:!!turn.step,
+      ...(turn.refined && {refined:turn.refined}),
       ...(preferHop && {headroom:!!turn.headroom})});
     if (turn.step) return [turn.step];
   }

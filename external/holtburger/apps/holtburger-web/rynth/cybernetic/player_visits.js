@@ -9,6 +9,7 @@ import { REVIEW_MS, walkingCost } from "./player_economy.js";
 const outdoors=p=>p?.objCellId && !isEnvCellId(p.objCellId);
 const sameInterior=(cell,pose)=>isEnvCellId(pose?.objCellId) && cell>>>16===pose.objCellId>>>16;
 const pace=(xp,ms)=>ms>0 ? Math.round(60000*xp/ms) : 0;
+const openingRange=2304;
 
 // Reverse worldToOutdoorCell for the tile of an observed landing.
 // Its centre is for comparison only. It is never a walking target.
@@ -111,13 +112,23 @@ export function portalVisits(c) {
     const walk=rate(first), recent=rate(checkpoints[2]);
     if (3*Math.max(walk,recent)<2*reference) return {walk,recent,reference};
   }
+  // Keep nearby payments in the same evidence bucket. When only the
+  // first part ages out, the rest still counts at its own time. Store
+  // at most one short list per occupied bucket, only in this session.
+  function inWindow(b,start) {
+    if (b.at>=start) return b.xp;
+    if (!b.later || b.at+15000<=start) return 0;
+    let xp=0;
+    for (const p of b.later) if (p.at>=start) xp+=p.xp;
+    return xp;
+  }
   function baseline() {
     const t=m.discovery?.outing;
     if (t?.rate>0) return Math.round(t.rate*60000);
     const start=Math.max(since ?? c.now,c.now-300000);
     if (c.now-start<90000) return 0;
     let xp=0;
-    for (const b of buckets) if (b.at>=start) xp+=b.xp;
+    for (const b of buckets) xp+=inWindow(b,start);
     return pace(xp,c.now-start);
   }
   // A payment made on the approach is real XP but a poor argument
@@ -131,9 +142,10 @@ export function portalVisits(c) {
         m.discovery?.outing || lead.start>c.now || c.now-lead.start>=lead.budget) return rate;
     const start=Math.max(since ?? c.now,c.now-300000);
     let xp=0,squares=0;
-    for (const b of buckets) if (b.at>=start) {
-      xp+=b.xp;
-      squares+=b.xp*b.xp;
+    for (const b of buckets) {
+      const gain=inWindow(b,start);
+      xp+=gain;
+      squares+=gain*gain;
     }
     const supported=pace(Math.max(0,xp-Math.sqrt(squares)),c.now-start);
     return Math.min(rate,Math.max(lead.reference,supported));
@@ -172,8 +184,20 @@ export function portalVisits(c) {
         lead.paid++;
       }
       const last=buckets.at(-1);
-      if (last && c.now-last.at<15000) last.xp+=e.gain;
-      else {
+      if (last && c.now-last.at<15000) {
+        last.xp+=e.gain;
+        if (c.now>last.at) {
+          const later=last.later ??= [];
+          const prior=later.at(-1);
+          if (prior?.at===c.now) prior.xp+=e.gain;
+          else {
+            // Overflow stays in the total at the earlier time, so it
+            // can never give stale earnings a longer life.
+            if (later.length>=16) later.shift();
+            later.push({at:c.now,xp:e.gain});
+          }
+        }
+      } else {
         buckets.push({at:c.now,xp:e.gain});
         if (buckets.length>21) buckets.shift();
       }
@@ -564,9 +588,9 @@ export function portalVisits(c) {
   // A safe, well sampled interior need not lose its value forever
   // because the outdoor run five minutes before it happened to pay well.
   // Compare against a new window, including the cost of getting there.
-  function pays(key,p,walk=0) {
+  function pays(key,p,walk=0,review) {
     if (profitable(key,p) && !walk) return true;
-    return qualified(key,p,walk,returnQuote(key,walk),alternative(key));
+    return qualified(key,p,walk,returnQuote(key,walk),alternative(key),review);
   }
   function transfer(key,p,walk=0) {
     if (!m.transfers?.[key]) return;
@@ -597,7 +621,7 @@ export function portalVisits(c) {
     if (!(d>=0 && d<lead.initial-18)) return full;
     return Math.max(1.15*60*lead.reference,price*(1+.15*d/lead.initial));
   }
-  function qualified(key,p,walk,quote,comparison) {
+  function qualified(key,p,walk,quote,comparison,review) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
     if (!surveyReady(key,true) || since==null || c.now-since<180000 || !quote?.canRetry ||
@@ -611,7 +635,14 @@ export function portalVisits(c) {
       return false;
     const previous=c.lastPenalty>5 ? m.economy.last.rate : 0;
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
-    return returnValue(quote)>requiredReturn(key,rec.from,Math.max(previous,60*comparison));
+    const field=Math.max(previous,60*comparison);
+    const value=returnValue(quote), required=requiredReturn(key,rec.from,field);
+    // Explain the failing comparison before closing this walk adds
+    // its cost to the ledger. The report never supplies a new quote.
+    if (review && value<=required && [field,value,required,walk].every(Number.isFinite))
+      Object.assign(review,{stop:"price",field:Math.round(field),value:Math.round(value),
+        required:Math.round(required),walk});
+    return value>required;
   }
   // Measure progress at the feet even between route selections. Keep
   // the threshold separate from the closest sample so small advances
@@ -726,7 +757,7 @@ export function portalVisits(c) {
     }
     return ms;
   }
-  function endSearch(reason,foe) {
+  function endSearch(reason,foe,review) {
     if (!lead) return;
     if (reason==="danger" || reason==="unconfirmed") spendInspection();
     const key="seek:"+lead.key;
@@ -737,13 +768,14 @@ export function portalVisits(c) {
       withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
+      ...(review && {review}),
       ...(lead.checks && {checks:lead.checks}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
       ...(delay && {scoutDelayMs:delay}),
       ...(cost && {approach:cost})});
     lead=undefined;
   }
-  function bearing(key,pose,track,eligible) {
+  function bearing(key,pose,track,eligible,review) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
     const view=portalView(p);
     if (!view || m.danger[tile(view)]>c.now || !a?.wcid || key!=="portal:"+a.wcid+":"+tile(p) ||
@@ -751,7 +783,7 @@ export function portalVisits(c) {
         m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now || m.danger[tile(p)]>c.now ||
         p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return;
     const d=distance(pose,view);
-    if (!Number.isFinite(d) || !rec && d>2304) return;
+    if (!Number.isFinite(d) || !rec && d>openingRange) return;
     // A return can pay for a longer approach. Reserve at least a
     // quarter of this review interval for hunting, exit and recovery.
     const trial=fieldTrial(key);
@@ -759,11 +791,14 @@ export function portalVisits(c) {
     const inspect=trial && !rec && !ready &&
       (lead ? lead.inspect && lead.key===key : d>144) && surveyAllowance(key,true);
     const allowance=ready || inspect;
+    if (review) review.stop="recovery";
     if (trial && (rec ? !surveyReady(key) : !allowance || !travelWindow(allowance))) return;
     const walk=(rec && d>72 || allowance) ? Math.round(d*walkingCost(track,c.now)) : 0;
+    if (review) review.stop="travel";
     if (allowance && !(1.3*walk<allowance)) return;
     if (rec && !(walk<=.75*REVIEW_MS)) return;
-    const paid=rec && !allowance && pays(key,p,walk);
+    if (review) review.stop="eligibility";
+    const paid=rec && !allowance && pays(key,p,walk,review);
     const route=rec && !paid ? transfer(key,p,walk) : undefined;
     if (rec ? !route && !paid : !eligible?.(key,p)) return;
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
@@ -828,7 +863,7 @@ export function portalVisits(c) {
   }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
-  function direction(pose,track,eligible,continueOnly=false) {
+  function direction(pose,track,eligible,continueOnly=false,committedField=false) {
     // Retire expired searches before the recovery check. Once their
     // allowance runs out they cannot pass it to reach the normal exit.
     if (lead?.fieldSurvey) {
@@ -844,9 +879,10 @@ export function portalVisits(c) {
       // A late reading cannot restore a lapsed price by reporting
       // movement after the observation window has already closed.
       if (lead.repeat && !lead.transfer && staleLead()) return endSearch("stalled");
-      const r=bearing(lead.key,pose,track,eligible);
+      const review=lead.repeat && !lead.transfer ? {stop:"access"} : undefined;
+      const r=bearing(lead.key,pose,track,eligible,review);
       if (!r || !!r.transfer!==!!lead.transfer || lead.similar && !r.similar)
-        return endSearch("unavailable");
+        return endSearch("unavailable",undefined,r ? undefined : review);
       approachDistance(r.d);
       if (staleLead()) return endSearch("stalled");
       if (lead.inspect) {
@@ -916,6 +952,15 @@ export function portalVisits(c) {
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
       const r=bearing(key,pose,track,eligible);
       if (!r || r.d<=48 || r.d>144 && !r.repeat && (!(dry || slow) || m.cooldown.examineArea>c.now)) continue;
+      // Give an attempted return a chance to finish. A new, distant,
+      // untried lead can wait until the next free walk. A search already
+      // underway, a nearby opening and evidence of utility keep priority.
+      if (committedField && r.d>144 && !r.repeat && !r.allowance && !r.similar) continue;
+      // Scope access evidence to the start of an optional walk. The
+      // live object, nearby leads, earned returns, recovery surveys
+      // and witnessed connection patterns keep their own checks.
+      if (r.d>144 && !r.repeat && !r.allowance && !r.similar && db.streetMiss &&
+          r.d>openingRange*(c.interactions?.model?.roomConfidence?.(key,db.openings?.[key]) ?? 1)) continue;
       // Value a measured, qualified return after its own approach.
       // Keep the preference for shorter walks between untried leads.
       // Time saved in exploration is separate from XP. Prefer a paid

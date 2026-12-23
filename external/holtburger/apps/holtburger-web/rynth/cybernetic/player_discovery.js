@@ -706,6 +706,8 @@ export function discovery(c) {
   // Seeing a portal through a wall does not imply a walkable street
   // entrance. A failed crossing, lost object or refusal says nothing
   // about the shape of the building.
+  const roomFacts=["wcid","flags","advertised","min","max","use","quest","requiresQuest","questTag","restrictionTag"];
+  const sameRoomFacts=(a,b)=>b && roomFacts.every(f=>a[f]===b[f]);
   function noteRoom(g) {
     const a=m.portalFacts?.[g.key];
     if (!g.enter || !g.untried || g.issued || g.inRoom || g.moving || m.pending ||
@@ -715,6 +717,41 @@ export function discovery(c) {
     missingRoutes.delete(g.key);
     if (missingRoutes.size>=8) missingRoutes.delete(missingRoutes.keys().next().value);
     missingRoutes.set(g.key,{...pos(g),guid:g.guid,a,at:c.now});
+    // Preserve only a confirmed failure at an observed room. Never
+    // save the live handle, path, label or an inferred destination.
+    if (!(g.guid>0 && a.at>=0 && a.at<=c.now && c.now-a.at<86400000 &&
+        Number.isSafeInteger(a.flags) && a.flags>=0 && Number.isSafeInteger(a.advertised) &&
+        a.advertised>0 && !a.requiresQuest && !m.portalDenials?.[g.key])) return;
+    const rows=db.streetMiss ??= {};
+    const miss=rows[g.key]={at:c.now,cell:g.objCellId};
+    for (const f of roomFacts) if (a[f]!=null) miss[f]=a[f];
+    trim(rows,8);
+  }
+  // Only shorten speculative walks. Three distinct rooms in at least
+  // two blocks are needed to generalize beyond a single bad approach.
+  // Give access two optimistic observations. Any confirmed crossing
+  // of the same type restores the full scouting range.
+  function roomConfidence(key,p) {
+    if (!db.streetMiss || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId) ||
+        !portalView(p) || m.portals[key]) return 1;
+    const a=m.portalFacts?.[key];
+    if (!a?.wcid || a.requiresQuest || !a.advertised || a.flags==null ||
+        key!=="portal:"+a.wcid+":"+tile(p)) return 1;
+    let count=0, block, distinct=false;
+    for (const k in db.streetMiss) {
+      const r=db.streetMiss[k], place=m.places[k], fresh=m.portalFacts[k];
+      if (key===k || !(r?.at>=0 && r.at<=c.now && c.now-r.at<4*REVIEW_MS &&
+          r.cell>0 && isEnvCellId(r.cell) && k==="portal:"+a.wcid+":"+r.cell &&
+          place?.at===r.at && place.outcome==="blocked" && place.failures && !place.success &&
+          fresh?.at>=0 && fresh.at<=c.now && c.now-fresh.at<86400000) ||
+          m.portals[k] || m.portalDenials?.[k] || !sameRoomFacts(a,r) || !sameRoomFacts(a,fresh)) continue;
+      block ??= r.cell>>>16;
+      if (block!==(r.cell>>>16)) distinct=true;
+      count++;
+    }
+    if (!distinct || count<3) return 1;
+    for (const k in m.portals) if (m.portals[k]?.wcid===a.wcid) return 1;
+    return 2/(2+count);
   }
   function repeatedRoom(key,p) {
     if (missingRoutes.size<2 || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId)) return false;
@@ -725,7 +762,7 @@ export function discovery(c) {
     for (const [k,r] of missingRoutes) {
       if (k===key || c.now<r.at || c.now-r.at>=REVIEW_MS || r.a!==m.portalFacts[k] ||
           m.portals[k] || m.portalDenials?.[k] || !(distance(r,p)<=384) ||
-          ["wcid","flags","advertised","min","max","use","questTag","restrictionTag"].some(f=>r.a[f]!==a[f])) continue;
+          !sameRoomFacts(a,r.a)) continue;
       if (first && r.guid!==first.guid && distance(first,r)>=12) return true;
       first ??= r;
     }
@@ -1232,7 +1269,7 @@ export function discovery(c) {
     }
   }
   return {active,requestFor,reportable,talk,bind,delivered,acquired,kill,freshKill,nearbyFind,search,searched,pickup,observe,leads,targets,kitLead,
-    opening,rememberOpening,canTryPortal,eligibleOpening,newApproach,weakNeighbourhood,promisingGround,settleGround,lowDetour,
+    opening,rememberOpening,canTryPortal,eligibleOpening,roomConfidence,newApproach,weakNeighbourhood,promisingGround,settleGround,lowDetour,
     reset,plan,adjust,exhausted,earned,payoff,exploreField,huntingGround,siteLevel,weakSite,beyondRecovery,canExplore,outing,movedHome,offCourse,routineChase,caution,loop,streetDelay,stranded,selected,outcome,responses,receipt,
     accessBonus:wcid=>lastDelivery ? access(lastDelivery.item,wcid) : 0};
 }
