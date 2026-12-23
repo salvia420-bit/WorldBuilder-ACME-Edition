@@ -795,10 +795,12 @@ export function discovery(c) {
       // An appraisal can arrive even for a decorative object. Keep
       // evidence of an actual trigger separate from access and use.
       if (!room && survey) rows[key].triggerAt=rows[key].at;
+      if (room && survey) rows[key].roomSeen=rows[key].at;
     }
     if (active===false) {
       rows[key].inactiveAt=c.now;
       delete rows[key].triggerAt;
+      delete rows[key].roomSeen;
       delete rows[key].foot;
     }
     delete glimpses[key];

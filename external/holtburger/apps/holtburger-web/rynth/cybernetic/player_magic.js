@@ -231,6 +231,57 @@ function progress(book,db,stats,now) {
   return groups;
 }
 
+function canPractice(h) {
+  return !!(h.CastSpellAt && h.tryClaimCast && h.ChangeCombatMode && h.WieldItem && h.UnwieldItem &&
+    h.has?.("CastSpell")!==false);
+}
+
+// A trained school may have no affordable way to start practicing.
+// Check the cheapest personal or wearable lesson in each untouched
+// school. A partial book or a different player's spell proves nothing.
+export function firstLesson(book,h,items,known,stats,db,now) {
+  const pool=stats.vitals?.[5], max=pool?.max;
+  if (!(Number.isSafeInteger(max) && max>0 && pool.current===max) || !book.entries.size ||
+      db.next>now || !h.GetPlayerId?.() || !canPractice(h) ||
+      !castingTool(items,known,stats,db.tools)) return;
+  const ids=h.TryGetKnownSpells?.();
+  if (!Array.isArray(ids) || ids.length>4096 || ids.length!==book.entries.size) return;
+  const seen=new Set(), tried=new Set(), cheapest=new Map();
+  let mask=0, practiced=false;
+  for (const i of worn(items,known)) mask|=i.itemType;
+  for (const id of ids) {
+    const s=book.entries.get(id);
+    if (!(Number.isSafeInteger(id) && id>0) || seen.has(id) || s?.id!==id) return;
+    seen.add(id);
+    const skill=inqSkillForSchool(s.school), r=db.spells[id];
+    if (!skill || !(stats.skills?.[skill]?.training>=2)) continue;
+    if (r) tried.add(skill);
+    if (!family(s) || !(s.self || s.targets&mask)) continue;
+    if (r && r.at>=0 && r.at<=now && now-r.at<3600000 && !r.failStreak &&
+        r.success>=.75*r.attempts && r.success<=r.attempts && r.paidSamples>=3 &&
+        r.paidSamples<=r.success && r.paidMana>=r.paidSamples) practiced=true;
+    const old=cheapest.get(skill);
+    if (!old || s.listed<old.listed) cheapest.set(skill,s);
+  }
+  if (!practiced) return;
+  let best;
+  for (const [skill,s] of cheapest) {
+    if (tried.has(skill) || s.listed<=max || s.listed>2*max) continue;
+    if (!best || s.listed<best.listed) best=s;
+  }
+  if (best?.self) {
+    const effects=h.TryGetSelfEnchantments?.();
+    if (!Array.isArray(effects) || effects.some(e=>!Number.isInteger(e?.spellId) ||
+        e.spellId<=0 || !e.isCooldown && sameEffect(e,best))) return;
+  }
+  if (best) return {id:best.id,listed:best.listed};
+}
+
+function worn(items,known) {
+  return items.filter(i=>i.equipMask && i.wcid && known.get(i.guid)?.wcid===i.wcid &&
+    [1,2,4,0x100,CASTER].includes(i.itemType));
+}
+
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
@@ -238,8 +289,7 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
   const mana=stats?.vitals?.[5], me=h.GetPlayerId?.();
   if (!me || !(mana?.current>0 && mana.current>=.8*mana.max)) return;
   let best,high=-Infinity;
-  const equipped=items.filter(i=>i.equipMask && i.wcid && known.get(i.guid)?.wcid===i.wcid &&
-    [1,2,4,0x100,CASTER].includes(i.itemType));
+  const equipped=worn(items,known);
   const cache=new Map(), groups=progress(book,db,stats,now);
   for (const s of book.entries.values()) {
     if (s.kind!==1 || !s.beneficial || !(s.seconds>0 && s.seconds<=86400) ||
@@ -416,8 +466,7 @@ export function magicPractice(c,book,issue,request) {
       recovery=undefined; inspectAfter=c.now;
     }
     if (busy() || !recalling && !care && c.now<inspectAfter || c.now<db.next || !book.entries.size || m.pending ||
-        !h.CastSpellAt || !h.tryClaimCast || !h.ChangeCombatMode || !h.WieldItem || !h.UnwieldItem ||
-        h.has?.("CastSpell")===false) return false;
+        !canPractice(h)) return false;
     inspectAfter=c.now+10000;
     const choice=recalling ? travel.recall() : care || travel.link() ||
       practiceChoice(book,h,items,known,c.stats,db,c.now,missing);
@@ -716,5 +765,7 @@ export function magicPractice(c,book,issue,request) {
     cap(db.spells,96); cap(db.tools,16); cap(db.effects,128);
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
-  return {plan,replenish,step,busy,waiting,event,receipt,result,abort,travel,needs:()=>practiceNeeds(db,book,c.stats,c.now)};
+  return {plan,replenish,step,busy,waiting,event,receipt,result,abort,travel,
+    first:(items,known)=>firstLesson(book,h,items,known,c.stats,db,c.now),
+    needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }

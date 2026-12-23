@@ -68,13 +68,28 @@ function practiceFunds(kind,db,stats,previous) {
   const available=entry.initial+Math.floor((db.xp-entry.from)/(active?12:60))-entry.spent;
   // Untried support stays cheap relative to one typical paid encounter.
   const cap=active?available:Math.min(available,db.xp/db.paid);
-  return {entry,limit:Math.min(cap,stats.unspentXp)};
+  return {entry,limit:Math.min(cap,stats.unspentXp),available:Math.min(available,stats.unspentXp)};
 }
 
-function schoolOffers(c,roles,owned,reserved,offers) {
+function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
   const {stats,now,memory:{encounters:db,training}}=c;
   if (!whole(stats?.unspentXp) || !stats.unspentXp || !whole(db?.xp) || !db.xp ||
       !whole(db.paid) || db.paid<24 || !training?.productivity) return;
+  // A new school's first usable spell can share the untried allowance.
+  // Price the gap at today's quote before each single rank. A higher
+  // quote, an observed short return or a penalty can stop the trial.
+  const pool=stats.vitals?.[5], key="vitals:5", record=training.returns?.[key];
+  if (firstLesson && !reserved?.[key] && c.memory.vitae===0 && c.lastPenalty===0 &&
+      valid(pool?.nextCost) && whole(pool.ranks) && valid(pool.base) && valid(pool.max) &&
+      !(record?.n>=3 && !(record.gain>=.5*record.n))) {
+    const funds=practiceFunds("trial",db,stats,training.schoolFunds?.trial);
+    if (funds && pool.nextCost<=funds.limit) {
+      const lesson=firstLesson();
+      if (valid(lesson?.id) && valid(lesson.listed) && lesson.listed>pool.max &&
+          lesson.listed<=2*pool.max && (lesson.listed-pool.max)*pool.nextCost<=funds.available)
+        offers.set(key,{...funds,kind:"trial",lesson});
+    }
+  }
   const tried=new Set(), active=new Set();
   for (const {live:r} of Object.values(training.productivity)) {
     if (r?.kind!=="casting" || !valid(r.id)) continue;
@@ -363,10 +378,10 @@ export function skillTraining(c,issue,owned) {
     return result;
   }
   const offers=new Map();
-  function needs(reserved) {
+  function needs(reserved,firstLesson) {
     let demand=conservation();
     offers.clear();
-    schoolOffers(c,panelSkills,owned,reserved,offers);
+    schoolOffers(c,panelSkills,owned,reserved,offers,firstLesson);
     for (const [key,bid] of offers) (demand ??= {})[key]=bid.kind==="active"?1.25:1;
     const db=m.encounters, now=c.now;
     for (const mode of deliveries) {
@@ -420,6 +435,7 @@ export function skillTraining(c,issue,owned) {
     const funds=m.training.schoolFunds ??= {};
     funds[bid.kind]={...bid.entry,spent:bid.entry.spent+p.cost};
     p.schoolTrial=bid.kind;
+    if (bid.lesson) p.lesson=bid.lesson;
   }
   return {observe,step,result,confirmed,needs,upkeep,beforeRaise,explore:ranks.explore,
     attack:protection.observe,costly:protection.costly};

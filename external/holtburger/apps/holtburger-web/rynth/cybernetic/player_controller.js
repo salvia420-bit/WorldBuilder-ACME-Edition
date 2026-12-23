@@ -98,9 +98,12 @@ export function sheetObserver(h,emit) {
     const credits=h.TryGetSkillCredits?.() ?? null;
     const known=h.has?.("GetKnownSpells")===false ? null : h.TryGetKnownSpells?.()?.length ?? null;
     const key=JSON.stringify([sheet.level,credits,known,skills.map(([id,t])=>[id,t])]);
-    if (key===signature) return;
-    signature=key;
-    emit("capabilities",{level:sheet.level,credits,known,skills});
+    if (key!==signature) {
+      signature=key;
+      emit("capabilities",{level:sheet.level,credits,known,skills});
+    }
+    // Keep current ranks and temporary bonuses in the latest save only.
+    return {level:sheet.level,credits,known,skills,at:now};
   };
 }
 
@@ -113,7 +116,7 @@ export function installController(bot, options) {
   if (Array.isArray(m.recentDeaths) && m.recentDeaths.length>1)
     m.recentDeaths=[...new Set(m.recentDeaths)];
   const events=[];
-  let emitted=0;
+  let emitted=0, skillSheet;
   let stats, hold="login", last, next=0, disposed=false, kills=0, loot=0, teach, landing, errors=0;
   const emit=(type,data={})=>{
     const e={...data,type,at:m.elapsed};
@@ -136,7 +139,7 @@ export function installController(bot, options) {
         bot.router.state!=="WALK" && bot.router.state!=="PORTAL" &&
         typeof h.GetBusyState==="function" && !h.GetBusyState());
       if (refresh) m.lastRefresh=m.elapsed;
-      return {memory:m,events:events.splice(0),emitted,state,action:kernel.action,hold,refresh,
+      return {memory:m,events:events.splice(0),emitted,state,action:kernel.action,hold,refresh,skillSheet,
         held:!!kernel.operatorHeld,goal:c.goal?.key,pose:h.snap?.pose,
         hp:v[1]?.current,maxHp:v[1]?.max,stamina:v[3]?.current,maxStamina:v[3]?.max,
         mana:v[5]?.current,maxMana:v[5]?.max,unspent:stats?.unspentXp,
@@ -256,7 +259,7 @@ export function installController(bot, options) {
     if (previousLevel!==m.level || discontinuity && m.lastXp>before)
       c.encounters.levelChange(previousLevel,reliable && !discontinuity);
     try {
-      if (stats===sheet) recordSheet(m.elapsed,sheet);
+      if (stats===sheet) skillSheet=recordSheet(m.elapsed,sheet) ?? skillSheet;
       c.observe({continuous:reliable && !discontinuity,wall:now}); errors=0;
     }
     catch (e) {

@@ -222,8 +222,20 @@ function skillReport(db) {
     "memory->'pending' pending,memory->'training' training FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
   if (!row) throw Error("Missing player campaign");
   const recent=db.prepare("SELECT seq,data FROM events WHERE type=? ORDER BY seq DESC LIMIT 1");
-  const sheet=JSON.parse(recent.get("capabilities")?.data ?? "null");
+  let sheet=JSON.parse(recent.get("capabilities")?.data ?? "null");
   if (!sheet?.skills?.length || !Number.isFinite(sheet.at) || !(row.now>=sheet.at)) return {available:false};
+  // A rank or temporary effect can change between training events.
+  // Use a newer snapshot only if it belongs to this same character
+  // sheet. Older journals may contain only the capability event.
+  if (db.prepare("SELECT 1 FROM pragma_table_info('campaign') WHERE name='sample'").get()) {
+    const saved=db.prepare("SELECT sample->'skillSheet' AS panel FROM campaign WHERE config->>'variant'='player' LIMIT 1").get();
+    const panel=JSON.parse(saved?.panel ?? "null");
+    if (panel && Number.isSafeInteger(panel.at) && panel.at>sheet.at && panel.at<=row.now &&
+        panel.level===sheet.level && panel.known===sheet.known && panel.credits===sheet.credits &&
+        Array.isArray(panel.skills) && panel.skills.length===sheet.skills.length && panel.skills.length<=128 &&
+        panel.skills.every((v,i)=>Array.isArray(v) && v.length===5 && v[0]===sheet.skills[i]?.[0] &&
+          v[1]===sheet.skills[i]?.[1] && v.every(n=>Number.isSafeInteger(n) && n>=0))) sheet=panel;
+  }
   const labels=new Map();
   try {
     const file=new URL("../../data/skill-table.json",import.meta.url);

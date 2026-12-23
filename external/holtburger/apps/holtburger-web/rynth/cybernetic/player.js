@@ -3517,7 +3517,7 @@ export function drivePlayer(c) {
   }
   // The router still owns movement. A low jump may release a collision
   // at the feet, but never resets the stall clock or extends the walk.
-  function walkHop(pose,leg,g,noTurn=false) {
+  function walkHop(pose,leg,g,noTurn=false,boxed=false) {
     const pressed=!escape && leg?.escapeStep && pressedScout(pose,g);
     const quiet=!escape && !pressed, owner=escape || g, key=quiet?"walkHop":"flightHop";
     if (quiet && !g.stationary) return;
@@ -3552,6 +3552,9 @@ export function drivePlayer(c) {
         !(Number.isFinite(load) && load>=0 && load<150)) return;
     const feet={...p,objCellId:pose.objCellId};
     const event=quiet?"walk-hop":pressed?"pressure-hop":"escape-hop";
+    // An early check cannot use an old landing or wait for alignment.
+    // If it fails the second turn and its normal hop are still available.
+    if (boxed && (retry || aligning || hopFacing(feet,leg)!==true)) return;
     // A turn in progress is different from a blocked jump. Leave the
     // run intact. On the same stationary step allow a short window for
     // the feet to line up, then repeat every safety check before launch.
@@ -3563,20 +3566,22 @@ export function drivePlayer(c) {
       }
       return;
     }
-    owner.triedHop=true;
+    if (!boxed) owner.triedHop=true;
     delete owner.aligning;
     const reblocked=retry && hopLanding.long;
     if (retry) hopLanding=undefined;
-    const proof={...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
+    const proof={...(boxed && {boxed:true}),...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
       ...(reblocked && {reblocked:true}),...(noTurn && {noTurn:true})};
     if (!clearHop(h.s,feet,leg,live,quiet,!quiet && heldUnderFire(),proof)) {
       emit(event,{clear:false,...proof});
       return;
     }
     m.cooldown[key]=c.now+120000;
+    owner.triedHop=true;
     const sent=h.Jump(.01)===true;
-    if (sent) owner.hop={...coord(pose),at:c.now,retry};
+    if (sent) owner.hop={...coord(pose),at:c.now,retry,...(boxed && {step:leg})};
     emit(event,{clear:true,sent,...proof});
+    return sent;
   }
   // Range on the movement tick can be a step ahead of the survey.
   // Give the next observation a chance to see a near arrival and, if
@@ -3828,6 +3833,17 @@ export function drivePlayer(c) {
         combat.underAttack() && !(g.detours>=2) &&
         (live.some(p=>p.kind==="creature" && p.distance<=12) || heldUnderFire());
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {
+        // If a close group has pinned two different walks at the
+        // same feet, check the current escape leg before turning away.
+        // Keep the original stall and retreat clocks throughout.
+        if (urgent && g.detours===1 && remaining[0].escapeStep && escape.firstStop &&
+            pose.cellResolved===true && distance(escape.firstStop,pose)<.5 && distance(anchor,pose)<.5 &&
+            escape.firstStop.leg===remaining[0] && c.now-escape.firstStop.at<=4100) {
+          if (escape.hop?.step===remaining[0] && c.now-escape.hop.at<1000) return;
+          const close=live.filter(p=>nearbyFoe(p) && p.distance<=12);
+          if (close.length>=3 && close.some(p=>levelOf(p)>Math.max(m.level+1,1.2*m.level)) &&
+              walkHop(pose,remaining[0],g,false,true)) return;
+        }
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
         // A moving obstacle may already have left. Replan from the feet
@@ -3899,6 +3915,8 @@ export function drivePlayer(c) {
           [(outdoor && detour(h.s,pose,leg,attempt)) || sidestep(pose,leg,attempt)];
         g.detours=attempt+1;
         anchor={...coord(pose),at:c.now};
+        if (urgent && !attempt && turn?.[0]?.escapeStep && pose.cellResolved===true)
+          escape.firstStop={...anchor,leg:turn[0]};
         if (outdoor) missedStep(pose,g);
         emit("detour",{attempt:g.detours,kind:g.kind});
         followWalk(g,[...bypass,...remaining]);
@@ -4139,8 +4157,9 @@ export function drivePlayer(c) {
         wcid:known.get(equip.guid).wcid,...equip},()=>h.SetWielded(equip.guid,equip.mask));
       const weapon=instrument();
       const needs=practice.needs();
+      const firstLesson=()=>practiceSafe() && practice.first(items,known);
       const first=advance(c.stats,known.get(weapon?.guid)?.skill || weapon?.weaponSkill,blocked,
-        {...needs,...training.needs(needs)},m.training?.returns,training.upkeep(),earnings.values());
+        {...needs,...training.needs(needs,firstLesson)},m.training?.returns,training.upkeep(),earnings.values());
       if (first) {
         // Catch up after a windfall in small batches. Every step still
         // requires a changed rank and a fresh cost on the character sheet.

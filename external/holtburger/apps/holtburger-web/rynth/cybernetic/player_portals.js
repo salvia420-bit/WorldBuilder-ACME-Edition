@@ -1,5 +1,6 @@
 import { isEnvCellId } from "../nav_frame.js";
 import { distance } from "./trail.js";
+import { tile } from "./planner.js";
 
 // The origin still identifies the actual portal. For a portal indoors
 // an outdoor bearing needs a separate point where the player stood.
@@ -83,15 +84,25 @@ export function portalAppraisals(c) {
       }).sort((a,b)=>b[1].lastPaid-a[1].lastPaid);
       for (const [key] of hunts.slice(0,4)) keep.add(key);
     }
-    // Save a few active outdoor sightings that may unlock soon.
-    // Their level and the old position can only justify looking again.
-    const pending=Object.entries(m.discovery?.openings || {}).filter(([key,p])=>{
+    // Reaching the displayed minimum is when the player can start
+    // testing an entrance. Preserve a few accessible leads as well as
+    // the next unlocks. The old sighting can only justify looking again.
+    const ready=[], pending=[];
+    for (const [key,p] of Object.entries(m.discovery?.openings || {})) {
       const a=m.portalFacts?.[key];
-      return a?.wcid && m.level>0 && p.min>=m.level && p.min===Math.max(a.min || 0,a.use || 0) &&
-        !a.requiresQuest && !m.portalDenials?.[key] && !m.portals?.[key] &&
-        !isEnvCellId(p.objCellId) && p.inactiveAt==null && p.triggerAt===p.at &&
-        fresh(p.at) && fresh(a.at);
-    }).sort((a,b)=>a[1].min-b[1].min || b[1].at-a[1].at);
+      if (!a?.wcid || !(m.level>0 && p.min>0 && p.min===Math.max(a.min || 0,a.use || 0)) ||
+          !p.objCellId || key!=="portal:"+a.wcid+":"+tile(p) || (p.max || 0)!==(a.max || 0) ||
+          p.max>0 && p.max<Math.max(m.level,p.min) || m.places?.[key]?.failures ||
+          a.requiresQuest || m.portalDenials?.[key] || m.portals?.[key] ||
+          p.inactiveAt!=null || !fresh(p.at) || !fresh(a.at)) continue;
+      const room=isEnvCellId(p.objCellId);
+      if (room ? p.roomSeen!==p.at || !portalView(p) : p.triggerAt!==p.at) continue;
+      if (p.min>m.level) pending.push([key,p]);
+      else if (allows(key)) ready.push([key,p]);
+    }
+    ready.sort((a,b)=>b[1].min-a[1].min || b[1].at-a[1].at);
+    pending.sort((a,b)=>a[1].min-b[1].min || b[1].at-a[1].at);
+    for (const [key] of ready.slice(0,4)) keep.add(key);
     for (const [key] of pending.slice(0,4)) keep.add(key);
     const count=keys.length-size;
     const eligible=keys.filter(k=>k!==added && !(keep.has(k) && fresh(rows[k].at)));

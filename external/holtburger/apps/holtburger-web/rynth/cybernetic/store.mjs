@@ -437,7 +437,7 @@ export class Store {
   log(type, data) {
     appendFileSync(join(this.dir, "events.jsonl"), this.insert(type, data));
   }
-  save({ memory, events, emitted, ...sample }, final = false) {
+  save({ memory, events, emitted, skillSheet, ...sample }, final = false) {
     const changed = events.length || sample.action !== this.action;
     const checkpoint = final || this.at == null || memory.elapsed - this.at >= this.checkpointMs;
     this.memory = memory;
@@ -460,6 +460,8 @@ export class Store {
         const {seq}=this.db.prepare("SELECT last_insert_rowid() AS seq").get();
         sample.observer={seq,stamp:experienceStamp(memory,this.observerRevision,seq)};
       }
+      if (skillSheet && this.config.variant==="player" && skillSheet.level===memory.level)
+        sample.skillSheet=skillSheet;
       this.db.prepare("UPDATE campaign SET memory=?,sample=?").run(json, JSON.stringify(sample));
       if (checkpoint && this.config.variant==="player") interactionCounts(this.db,true);
       this.db.exec("COMMIT");

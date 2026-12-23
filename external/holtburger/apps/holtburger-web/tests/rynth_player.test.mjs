@@ -23243,3 +23243,339 @@ test("only a confirmed indoor shop can extend a local stop before outdoor receip
     c.detach();
   }
 });
+
+test("an inspected level requirement stays useful as the character outgrows its minimum",async t=>{
+  const f=await streetPortal(t);
+  const {c,memory:m,portalKey:key,now,room,calls}=f;
+  const p=m.discovery.openings[key], a=m.portalFacts[key];
+  assert.equal(p.min,10);
+  assert.equal(p.roomSeen,p.at);
+  assert.equal(p.triggerAt,undefined);
+  assert.equal(p.objCellId,room);
+  assert.ok(m.level>p.min);
+  const original=structuredClone({p,a});
+  for (let i=1;i<=149;i++) {
+    const door="portal:"+(7000+i)+":"+tile(p.viewpoint);
+    m.discovery.openings[door]={...p.viewpoint,min:0,max:0,at:now+i,triggerAt:now+i};
+    m.portalFacts[door]={wcid:7000+i,at:now+i};
+    c.portalBook.trim(m.discovery.openings,32,door);
+    c.portalBook.trim(m.portalFacts,128,door);
+  }
+  assert.deepEqual({p:m.discovery.openings[key],a:m.portalFacts[key]},original);
+  assert.equal(m.portals[key],undefined);
+  assert.equal(Object.keys(m.discovery.openings).length,32);
+  assert.equal(Object.keys(m.portalFacts).length,128);
+  assert.equal(calls.length,0);
+  c.detach();
+});
+
+test("a busy portal survey retains four open and four future thresholds with independent evidence",()=>{
+  for (const mode of ["eligible","indoor","changed","missing","unresolved","different room","false trigger",
+      "unrestricted","past maximum","use","blocked","quest","denied","dead","entered","inactive","failed","stale",
+      "changed type","changed cell","failed future","inconsistent maximum","changed maximum"]) {
+    const {c,memory:m,now,record,calls}=searchField();
+    c.now=now;
+    m.level=20;
+    m.portalFacts={};
+    m.discovery.openings={};
+    const room=["indoor","missing","different room","unresolved"].includes(mode);
+    const p={...record,at:now-300000,min:19,max:0};
+    const a={at:p.at,wcid:111,min:19};
+    if (room) {
+      p.viewpoint={...record,cellResolved:true};
+      p.objCellId=(Math.floor(p.objCellId/65536)*65536)+310;
+      p.roomSeen=p.at;
+    } else p.triggerAt=p.at;
+    const k="portal:111:"+tile(p);
+    m.portalFacts[k]=a;
+    m.discovery.openings[k]=p;
+    if (mode==="changed") a.min--;
+    if (mode==="missing") delete p.roomSeen;
+    if (mode==="unresolved") p.viewpoint.cellResolved=false;
+    if (mode==="different room") p.objCellId++;
+    if (mode==="changed type") a.wcid++;
+    if (mode==="changed cell") p.x+=48;
+    if (mode==="failed future") {p.min=a.min=21;m.places[k]={failures:1};}
+    if (mode==="inconsistent maximum") {p.min=a.min=21;p.max=a.max=20;}
+    if (mode==="changed maximum") a.max=25;
+    if (mode==="false trigger") p.triggerAt--;
+    if (mode==="unrestricted") p.min=a.min=0;
+    if (mode==="past maximum") p.max=a.max=19;
+    if (mode==="use") {a.use=a.min;delete a.min;}
+    if (mode==="blocked") a.flags=14;
+    if (mode==="quest") a.requiresQuest=true;
+    if (mode==="denied") m.portalDenials={[k]:{at:now-180000}};
+    if (mode==="dead") a.at=now-86400000;
+    if (mode==="entered") m.portals[k]={at:now-2000};
+    if (mode==="inactive") p.inactiveAt=now-80000;
+    if (mode==="failed") m.places[k]={failures:1};
+    if (mode==="stale") p.at=p.triggerAt=now-86400000;
+    const open=[],locked=[];
+    for (let j=1;j<=140;j++) {
+      const id=300+j,key="portal:"+id+":"+tile(record),at=now-2000+j;
+      const min=j<=6?20-j*2:j<=12?20+j-6:0;
+      m.portalFacts[key]={wcid:id,at,min};
+      m.discovery.openings[key]={...record,at,min,triggerAt:at};
+      if (j<=6) open.push(key);
+      else if (j<=12) locked.push(key);
+    }
+    const keep=["eligible","indoor","use"].includes(mode);
+    for (const [rows,size] of [[m.portalFacts,128],[m.discovery.openings,32]]) {
+      c.portalBook.trim(rows,size);
+      assert.equal(Object.keys(rows).length,size);
+      assert.equal(!!rows[k],keep,mode);
+      assert.equal(open.filter(x=>rows[x]).length,keep?3:4,mode);
+      assert.deepEqual(locked.filter(x=>rows[x]),locked.slice(0,4),mode);
+    }
+    assert.equal(c.portalBook.allows(locked[0]),false);
+    assert.equal(calls.length,0);
+    c.detach();
+  }
+});
+
+test("a group pinning the same feet can prompt one checked hop on the first stalled escape turn",()=>{
+  for (const mode of ["sent","small","peers","spaced","roof","body","refused","turning","tired","busy","moved",
+      "unknown","shift","lost pressure","late","lock","unresolved pose","cooldown","no jump","airborne"]) {
+    const rows={};
+    for (let i=1;i<=(mode==="small"?2:3);i++)
+      rows[i]={name:String(i),flags:20,wcid:111+i,level:mode==="peers"?21:42,distance:i*2};
+    const {c,h,combat,memory,events,step}=scene(rows);
+    const {s}=flightFixture(),pose=h.snap.pose,jumps=[];
+    pose.cellResolved=true;s.terrainHeightAt=()=>1;
+    s.canJumpNow=()=>mode!=="no jump";
+    Object.assign(h,{s,TryGetBurden:()=>mode==="unknown"?undefined:100,
+      Jump:power=>{jumps.push(power);return mode!=="refused";}});
+    combat.attacker=1;c.stats.vitals[1].current=48;
+    step(1000);step(2500);
+    const route=c.bot.router.route,leg=route[0];
+    assert.ok(leg.escapeStep,mode);
+    const yaw=Math.atan2(pose.x-leg.x,leg.y-pose.y);
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="airborne",landblockId:pose.objCellId,
+      heading:mode==="turning"?yaw+1:yaw,x:mode==="shift"?pose.x+1:pose.x});
+    if (mode==="roof") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>2.65?{t:.5}:undefined;
+    if (mode==="body") s.sweepSphereAgainstObjects=()=>({t:.5});
+    if (mode==="spaced") rows[3].distance=28;
+    if (mode==="tired") c.stats.vitals[3].current=35;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="moved") pose.x+=2;
+    if (mode==="lock") combat.locked=1;
+    if (mode==="lost pressure") combat.attacker=undefined;
+    if (mode==="unresolved pose") pose.cellResolved=false;
+    if (mode==="cooldown") memory.cooldown.flightHop=6000;
+    step(3500);
+    assert.equal(jumps.length,0,mode);
+    step(mode==="late"?7000:4000);
+    const tried=mode==="sent" || mode==="refused";
+    assert.deepEqual(jumps,tried?[.01]:[],mode);
+    const accepted=events.filter(e=>e.type==="escape-hop" && e.boxed && e.sent);
+    assert.equal(accepted.length,+(mode==="sent"),mode);
+    if (mode==="roof" || mode==="turning") {
+      // A closed first arc or an unsettled facing consumes no jump.
+      const second=c.bot.router.route[0];
+      assert.ok(second.escapeStep && second!==leg,mode);
+      assert.equal(memory.cooldown.flightHop,undefined);
+      const checked=events.filter(e=>e.type==="escape-hop" && e.boxed && !e.clear);
+      assert.equal(checked.length,+(mode==="roof"));
+      s.sweepSphereAgainstBuildingMesh=()=>{};
+      h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:true,landblockId:pose.objCellId,
+        heading:Math.atan2(pose.x-second.x,second.y-pose.y)});
+      step(5000);
+      assert.deepEqual(jumps,[]);
+      step(5500);
+      assert.deepEqual(jumps,[.01],mode);
+      assert.equal(events.filter(e=>e.type==="escape-hop" && !e.boxed && e.sent).length,1);
+      assert.equal(memory.cooldown.flightHop,125500);
+    }
+    if (mode==="sent") {
+      assert.equal(c.bot.router.route,route);
+      step(4500);
+      assert.equal(c.bot.router.route,route);
+      step(5500);
+      assert.equal(memory.cooldown.flightHop,124000);
+      assert.equal(jumps.length,1);
+    }
+    c.detach();
+  }
+});
+
+test("operator skill values refresh without copying the panel into movement events or replay",async()=>{
+  const {readOutcomes}=await import("../rynth/cybernetic/player_outcomes.mjs");
+  const {readFileSync}=await import("node:fs");
+  const {id,digest}=playerProfile(world,login);
+  const dir=mkdtempSync(join(tmpdir(),"skill-values-"));
+  let journal;
+  try {
+    createCampaign(dir,id,{profile:digest,variant:"player"});
+    journal=new Store(dir,id);
+    const {db}=journal, memory=freshMemory(915);
+    const file=join(dir,id,"campaign.sqlite");
+    const values=()=>readOutcomes(file,"skills");
+    const events=[],panel={level:21,skills:{701:{training:2,base:35,current:39,ranks:24}}};
+    const read=sheetObserver({TryGetSkillCredits:()=>4,TryGetKnownSpells:()=>[]},
+      (type,e)=>events.push({type,...e,at:memory.elapsed}));
+    memory.level=21;
+    memory.elapsed=4000;
+    const original=read(memory.elapsed,panel);
+    journal.save({memory,events:events.splice(0),skillSheet:original},true);
+    Object.assign(panel.skills[701],{base:36,current:32,ranks:25});
+    memory.elapsed=24000;
+    const skillSheet=read(memory.elapsed,panel);
+    assert.equal(events.length,0);
+    memory.elapsed+=2000;
+    journal.save({memory,events,skillSheet},true);
+    const result=values();
+    assert.equal(result.skills[0].base,36);
+    assert.equal(result.skills[0].current,32);
+    assert.equal(result.skills[0].ranks,25);
+    assert.equal(result.sheetAgeSeconds,2);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='capabilities'").get().n,1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE type='sample' AND data LIKE '%skillSheet%'").get().n,0);
+    assert.ok(!readFileSync(join(dir,id,"events.jsonl"),"utf8").includes("skillSheet"));
+    assert.ok(!JSON.stringify(memory).includes("skillSheet"));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM checkpoints WHERE memory LIKE '%skillSheet%'").get().n,0);
+    for (const change of [{level:25},{at:4000},{at:28000},{credits:3},{known:null},
+        {skills:[]},{skills:[[701,1,36,32,25]]},{skills:[[702,2,36,32,25]]},
+        {skills:[[701,2,36,-1,25]]},{skills:[[701,2,36,32]]}]) {
+      db.prepare("UPDATE campaign SET sample=?").run(JSON.stringify({skillSheet:{...skillSheet,...change}}));
+      const fallback=values();
+      assert.equal(fallback.sheetAgeSeconds,22);
+      assert.equal(fallback.skills[0].current,39);
+    }
+  } finally {journal?.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test("an untouched trained school needs a complete, affordable personal lesson and a proven casting habit",async()=>{
+  const {firstLesson}=await import("../rynth/cybernetic/player_magic.js");
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  for (const mode of ["ready","wearable","reverse","cheapest","other","harmful","instant","untrained","wrong tool",
+      "closed","no tool change","effects unknown","active","empty","unready","partial","duplicate","mismatch",
+      "poor","stale","future","attempted","affordable",
+      "no history","short history","unknown","unworn","too high","blocked","unknown spell","same school","missing price"]) {
+    const a={id:827,school:1,kind:1,category:943,beneficial:true,self:true,power:23,seconds:400,listed:8};
+    const b={...a,id:208,school:3,category:981,listed:17};
+    const held={wcid:217,guid:84,itemType:0x8000,equipMask:0x1000000};
+    const helm={wcid:95,guid:81,itemType:2,equipMask:1};
+    const gear=[held,helm], known=new Map(gear.map(i=>[i.guid,{...i,validLocations:i.equipMask,requirements:[],flags:2}]));
+    const book={entries:new Map([[a.id,a],[b.id,b]])};
+    const record={attempts:9,success:8,paidSamples:7,paidMana:24,at:9000};
+    const db={spells:{827:record},tools:{}}, pool={max:12,current:12};
+    const stats={vitals:{5:pool},skills:{}};
+    for (const n of [1,2,3]) stats.skills[inqSkillForSchool(n)]={training:2};
+    const ids=[a.id,b.id];
+    const h={GetPlayerId:()=>88,CastSpellAt:()=>assert.fail(),TryGetKnownSpells:()=>ids,
+      tryClaimCast:assert.fail,ChangeCombatMode:assert.fail,WieldItem:assert.fail,UnwieldItem:assert.fail,
+      TryGetSelfEnchantments:()=>[],
+      TryGetSpellRecord:()=>assert.fail(),has:()=>true};
+    if (mode==="wearable" || mode==="unworn" || mode==="other") {
+      b.self=false;b.targets=mode==="other"?16:2;
+      if (mode==="unworn") helm.equipMask=0;
+    }
+    if (mode==="reverse") ids.reverse();
+    if (mode==="cheapest" || mode==="affordable") {
+      ids.push(397);
+      book.entries.set(397,{...b,id:397,school:mode==="cheapest"?2:3,listed:mode==="cheapest"?14:9});
+    }
+    if (mode==="harmful") b.beneficial=false;
+    if (mode==="instant") b.seconds=0;
+    if (mode==="untrained") stats.skills[inqSkillForSchool(b.school)].training=1;
+    if (mode==="wrong tool") known.get(held.guid).wcid++;
+    if (mode==="no tool change") delete h.WieldItem;
+    if (mode==="effects unknown") h.TryGetSelfEnchantments=()=>null;
+    if (mode==="active") h.TryGetSelfEnchantments=()=>[{spellId:110,family:b.category}];
+    if (mode==="closed") h.has=()=>false;
+    if (mode==="empty") pool.max=pool.current=0;
+    if (mode==="unready") pool.current--;
+    if (mode==="partial") ids.pop();
+    if (mode==="duplicate") ids[1]=ids[0];
+    if (mode==="mismatch") b.id++;
+    if (mode==="poor") record.success=5;
+    if (mode==="stale") record.at=1;
+    if (mode==="future") record.at=3700000;
+    if (mode==="attempted") db.spells[208]={attempts:1};
+    if (mode==="no history") delete db.spells[827];
+    if (mode==="short history") record.paidSamples=2;
+    if (mode==="unknown") delete b.power;
+    if (mode==="too high") b.listed=25;
+    if (mode==="blocked") db.next=3900000;
+    if (mode==="unknown spell") ids[1]++;
+    if (mode==="same school") b.school=a.school;
+    if (mode==="missing price") b.listed=null;
+    const pick=()=>firstLesson(book,h,gear,known,stats,db,3602000);
+    assert.deepEqual(pick(),mode==="cheapest"?{id:397,listed:14}:
+      ["ready","wearable","reverse"].includes(mode)?{id:208,listed:17}:undefined,mode);
+    pool.current=pool.max=17;
+    assert.deepEqual(pick(),mode==="too high"?{id:208,listed:25}:undefined,mode);
+  }
+});
+
+test("a first spell prices the whole mana gap at each quote and shares the existing trial across restarts",()=>{
+  const lesson=()=>({id:872,listed:15});
+  for (const mode of ["ready","reserve","price","prior","penalty","stale","over","bad return","missing","thin","full"]) {
+    const {attach,c,memory:m,stats:s,r}=castingStudent();
+    r.n=0; // The pool trial confers no paid ranks in either school.
+    c.lastPenalty=m.vitae=0;
+    const pool=s.vitals[5]={base:11,max:11,ranks:2,nextCost:100,current:11};
+    if (mode==="price") pool.nextCost=126;
+    if (mode==="prior") m.training.schoolFunds={trial:{initial:500,spent:150,from:600000}};
+    if (mode==="penalty") c.lastPenalty=m.vitae=3;
+    if (mode==="stale") delete m.vitae;
+    if (mode==="over") pool.max=7;
+    if (mode==="bad return") m.training.returns={"vitals:5":{n:4,gain:1}};
+    if (mode==="missing") delete pool.base;
+    if (mode==="thin") m.encounters.paid=23;
+    if (mode==="full") pool.max=15;
+    const p=attach(), needs=p.needs(mode==="reserve"?{"vitals:5":1}:undefined,lesson);
+    assert.deepEqual(needs,mode==="ready"?{"vitals:5":1}:undefined,mode);
+    if (mode!=="ready") continue;
+    const order={kind:"raise",...advance(s,null,()=>false,needs)};
+    p.beforeRaise(order);
+    assert.equal(order.key,"vitals:5");
+    assert.equal(order.schoolTrial,"trial");
+    assert.deepEqual(order.lesson,lesson());
+    assert.deepEqual(m.training.schoolFunds.trial,{from:600000,initial:500,spent:100});
+    pool.nextCost=140;
+    assert.equal(attach().needs({},lesson),undefined);
+    pool.max=12;
+    assert.equal(attach().needs({},lesson),undefined);
+    m.encounters.xp+=1200;
+    assert.deepEqual(attach().needs({},lesson),{"vitals:5":1});
+    pool.max=15;
+    assert.equal(attach().needs({},lesson),undefined);
+    assert.equal(m.training.schoolFunds.trial.spent,100);
+  }
+});
+
+test("the live advancement path can reach a new school then try its self spell after the final receipt",async()=>{
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  const {c,h,step,memory:m,calls,events}=quietCare();
+  Object.assign(c.stats,{totalXp:620000,unspentXp:13400,skills:{}});
+  c.stats.vitals[3].current=100;
+  const pool=c.stats.vitals[5]={current:18,max:18,base:14,ranks:6,nextCost:95};
+  for (const school of [2,4])
+    c.stats.skills[inqSkillForSchool(school)]={training:2,ranks:6,base:17,current:22};
+  Object.assign(m.encounters,{paid:380,xp:610000});
+  m.training={productivity:{}};
+  m.magic.spells={7325:{at:900,attempts:8,success:8,forms:{0:8},paidMana:19,paidSamples:7}};
+  m.magic.effects["7325/self"]={at:900,until:700000};
+  Object.assign(h,{TryGetVitae:()=>1,TryGetSelfEnchantments:()=>[],TryGetKnownSpells:()=>[7325,8732],
+    TryGetSpellRecord:id=>({id,isBeneficial:true,isSelfTargeted:true,category:id+1,power:18,
+      school:id===7325?4:2,metaSpellType:1,duration:500,baseMana:id===7325?7:20,components:[]}),
+    RaiseVital:(id,price)=>!!calls.push(["raise",id,price])});
+  step(1500);step(2000);
+  assert.deepEqual(calls,[["raise",5,95]]);
+  assert.deepEqual(m.pending.lesson,{id:8732,listed:20});
+  for (const now of [2500,3100]) {
+    c.stats.unspentXp-=pool.nextCost;
+    pool.base++;pool.ranks++;pool.max++;pool.current++;pool.nextCost+=15;
+    step(now);
+  }
+  assert.equal(m.training.schoolFunds.trial.spent,205);
+  assert.equal(m.metrics.raises,2);
+  assert.equal(m.training.returns["vitals:5"].gain,2);
+  assert.equal(m.pending,null);
+  c.finish("interrupted");
+  step(20000);step(20500);step(21000);
+  assert.deepEqual(calls,[["raise",5,95],["raise",5,110],["cast",9,8732]]);
+  assert.equal(events.filter(e=>e.type==="practice-start" && e.spell===8732).length,1);
+  c.detach();
+});
