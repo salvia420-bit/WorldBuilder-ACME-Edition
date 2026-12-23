@@ -409,7 +409,7 @@ export function portalVisits(c) {
       ...(search?.key===g.key && start===search.start && search.paid &&
         {approachXp:search.earned,approachPaid:search.paid})});
   }
-  function observe(pose,hp,stamina,quiet,withdrawing=false,defender) {
+  function observe(pose,hp,stamina,quiet,withdrawing=false,defender,visible) {
     if (landing) nearLanding(pose,false,withdrawing && !quiet);
     transfers.follow(pose,hp);
     if (!trip) {
@@ -417,6 +417,7 @@ export function portalVisits(c) {
       if (trip) local=undefined;
     }
     if (lead && outdoors(pose)) measureSearch(pose,hp,stamina,quiet,defender);
+    if (lead?.opening) checkView(pose,visible);
     if (withdrawal) observeWithdrawal(pose,withdrawing,quiet?undefined:defender);
     for (const [key,v] of views) if (!sameInterior(v.cell,pose) || c.now-v.at>1800000) views.delete(key);
     if (!trip) {
@@ -772,6 +773,50 @@ export function portalVisits(c) {
     if (!quiet || !(hp>=.9 && stamina>=.55 && (hp<.95 || stamina<.8))) return;
     reading.restoring=continuous && previous.restoring && hp>=previous.hp && stamina>=previous.stamina ?
       previous.restoring : {since:c.now,stamina,hp};
+  }
+  // Near an old outdoor sighting, a free scout can keep returning from
+  // different sides even when the object never reappears. Stop this
+  // search only. A later live sighting still gets its ordinary checks.
+  function checkView(pose,visible) {
+    const p=lead.opening,a=m.portalFacts?.[lead.key],h=c.bot.host;
+    if (lead.sighted || lead.checks || !outdoors(p) || p.inactiveAt!=null ||
+        p!==m.discovery.openings?.[lead.key] || m.portals[lead.key] || !a?.wcid ||
+        a.at!==lead.appraised) return;
+    if (!outdoors(pose) || pose.cellResolved!==true || !Array.isArray(visible)) {
+      delete lead.view;
+      return;
+    }
+    const range=distance(pose,p);
+    let populated=false;
+    for (const q of visible) {
+      if (q.at!==c.now) continue;
+      if (range<=60 && q.kind==="portal" && (!q.wcid || q.wcid===a.wcid)) {
+        lead.sighted=true;
+        return;
+      }
+      if (q.guid && q.wcid && q.distance>=0 && q.distance<=60) populated=true;
+    }
+    const r=lead.reading;
+    if (!populated || !(h.nearbyRangeM>=60 || h.nearbyRangeM===0) || !h.IsPlayerReady?.() ||
+        r?.at!==c.now || lead.interrupted===c.now || !r.quiet ||
+        !(r.hp>=.95 && r.stamina>=.8) ||
+        m.pending || c.goal && (c.goal.kind!=="scout" || c.goal.retreat)) {
+      delete lead.view;
+      return;
+    }
+    if (!(range<=48 && Math.abs(pose.z-p.z)<=6)) return;
+    const v=lead.view;
+    if (!v || v.at>c.now || c.now-v.at>30000) {
+      lead.view={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,at:c.now,last:c.now,n:1};
+      return;
+    }
+    if (c.now-v.last<500) return;
+    v.last=c.now;
+    v.n++;
+    if (v.n<3 || c.now-v.at<8000) return;
+    const spread=distance({...v,z:pose.z},pose);
+    if (spread>=24)
+      endSearch("unconfirmed",undefined,{views:v.n,span:Math.round(spread),ms:c.now-v.at});
   }
   function recoveringDirection() {
     const r=lead?.reading, start=r?.restoring;

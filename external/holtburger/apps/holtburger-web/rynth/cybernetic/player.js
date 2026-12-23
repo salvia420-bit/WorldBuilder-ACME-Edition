@@ -1044,7 +1044,7 @@ export function drivePlayer(c) {
       !live.some(p=>p.kind==="creature" && p.distance<24),
       !combat.locked && !shop && !!(escape || !c.goal && (rest || m.pending?.trapped ||
         m.pending?.kind==="heal" || !m.pending && combat.underAttack())),
-      !shop && combat.locked && combat.underAttack() ? seen.get(combat.locked) : undefined);
+      !shop && combat.locked && combat.underAttack() ? seen.get(combat.locked) : undefined,live);
     if (provision.seeking()) {
       if (escape || combat.locked || combat.underAttack() || hp()<.9 || c.lastPenalty>=20)
         provision.finish("danger");
@@ -3240,6 +3240,11 @@ export function drivePlayer(c) {
     // An already provisioned search may go around a distant group of
     // assessed weak opponents. A clear next leg is still mandatory.
     const nearby=hazards.filter(p=>p.distance<48);
+    // A new crowd can be in reach before level replies come back.
+    // Price each extra approach on a free walk, as on a retreat.
+    // This never starts a retreat or changes a fight or a portal leg.
+    const uncertainCrowd=!indoor && freePull() && nearby.length>=3 &&
+      nearby.some(p=>p.distance<=12 && !levelOf(p)) && nearby.filter(p=>!levelOf(p)).length>=3;
     const vulnerable=!indoor && hard.length && freePull() && needsSpace();
     const skirting=!escape && !indoor && outward() && nearby.length>0 && !combat.underAttack() &&
       !combat.locked && hp()>=.92 && stam()>=.75 && c.pack().kitUses>=6 &&
@@ -3270,11 +3275,13 @@ export function drivePlayer(c) {
         g.skirt=true;
       }
       const risk=indoor?0:crossings(pose,g,hazards,14,g.challenge && g.guid);
+      const threading=uncertainCrowd && isFreeWalk(g) && fieldWalk(g);
+      if (threading) g={...g,crowdCrossings:risk};
       if (risk && !escape) g={...g,exposed:true};
       if (escape?.crowdedCare && !risk && crossings(pose,g,hard,48)) priority-=64;
       if (risk) {
         if (g.kind==="hunt" && !combat.underAttack()) return;
-        priority-=80+(escape?24*(risk-1):0);
+        priority-=80+(escape || threading ? 24*(risk-1) : 0);
         if (groups.length && exposed(pose,g,groups)) g.crowded=true;
         if (!escape && hard.length && exposed(pose,g,hard)) g.hazard=true;
       }

@@ -32506,3 +32506,144 @@ test("sustained attack indications allow a clear scout heading only after verifi
     c.detach();
   }
 });
+
+function viewTrail(d=450,penalty=0) {
+  const f=searchField(penalty,d), {step,c,pose,record,h,now,key}=f;
+  record.triggerAt=record.at;
+  h.nearbyRangeM=60;
+  step(now);
+  assert.equal(c.voyages.searchKey(),key);
+  const [x,y]=worldXY(record.objCellId,record.x,record.y);
+  const sample=(i,side,other,quiet=true,z=0,resolved=true)=>{
+    const p=worldToOutdoorCell(x+33,y+side,record.z+z);
+    Object.assign(pose,{objCellId:p.lb,x:p.x,y:p.y,z:record.z+z,cellResolved:resolved});
+    c.now=now+i*1000;
+    c.voyages.observe(pose,1,1,quiet,false,undefined,other ?? [
+      {kind:"creature",distance:41,guid:42,wcid:771,at:c.now}]);
+  };
+  return {...f,sample};
+}
+
+test("a populated view from two sides can end an unconfirmed distant search without declaring a portal inactive",()=>{
+  for (const mode of ["clear","all tracked","different portal","single view","nearby","gap","stalled","short range",
+      "matching","unidentified","stale","empty","unresolved","too high","too far","pressed","busy","pending",
+      "reappraised","replaced","visited","checked","too soon"]) {
+    const {c,h,now,key,record,memory:m,sample,calls,events}=viewTrail(mode==="nearby"?120:450);
+    const ready=["clear","all tracked","different portal"].includes(mode);
+    if (mode==="all tracked") h.nearbyRangeM=0;
+    if (mode==="short range") h.nearbyRangeM=47;
+    if (mode==="busy") h.IsPlayerReady=()=>false;
+    for (let i=1;i<=12;i++) {
+      if (i===7) {
+        if (mode==="reappraised") m.portalFacts[key].at=c.now;
+        if (mode==="replaced") m.discovery.openings[key]={...record};
+        if (mode==="visited") m.portals[key]={from:record};
+        if (mode==="checked") c.voyages.checkOpening({...record,kind:"portal",at:c.now,
+          guid:42,wcid:371,distance:36},key,"company");
+      }
+      if (mode==="gap" && i>=5 && i<9) continue;
+      if (mode==="pending" && i===6) m.pending={kind:"loot"};
+      let other;
+      if (mode==="empty") other=[];
+      if (mode==="stale" || mode==="different portal" || i===6 && ["matching","unidentified"].includes(mode))
+        other=[{kind:"portal",guid:42,distance:29,wcid:mode==="matching"?371:mode==="unidentified"?0:641,
+          at:now+1000*i-(mode==="stale"?1:0)}];
+      const side=i<=6 || mode==="single view"?-15:mode==="too far"?42:15;
+      const time=mode==="stalled"?1:mode==="too soon"?i/2:i;
+      sample(time,side,other,mode!=="pressed" || i!==6,mode==="too high"?7:0,mode!=="unresolved");
+      if (mode==="pending") delete m.pending;
+    }
+    const end=events.filter(e=>e.type==="entrance-search-end");
+    assert.equal(end.length,+ready,mode);
+    if (ready) {
+      assert.equal(end[0].reason,"unconfirmed");
+      assert.deepEqual(end[0].review,{views:9,span:30,ms:8000});
+      assert.ok(m.cooldown["seek:"+key]>c.now);
+      assert.equal(m.cooldown[key],undefined);
+      assert.equal(c.voyages.searchKey(),undefined);
+    }
+    assert.equal(record.inactiveAt,undefined);
+    assert.equal(m.portalDenials?.[key],undefined);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("live surveys release a stale entrance bearing and can still inspect a new sighting",()=>{
+  const f=searchField(0,450);
+  const {h,record,step,now,c,pose,rows,view,events,memory:m,calls,key,visible}=f;
+  h.nearbyRangeM=60;
+  record.triggerAt=record.at;
+  step(now);
+  assert.equal(c.voyages.searchKey(),key);
+  const [x,y]=worldXY(record.objCellId,record.x,record.y);
+  rows[74]={flags:0x1000,wcid:701,distance:29};
+  for(let i=1;i<=13;i++) {
+    const p=worldToOutdoorCell(x+33,y+(i-6)*3,record.z);
+    Object.assign(pose,{objCellId:p.lb,x:p.x,y:p.y,z:record.z,cellResolved:true});
+    view(now+1000*i);
+  }
+  const end=events.filter(e=>e.type==="entrance-search-end");
+  assert.equal(end.length,1);
+  assert.equal(end[0].reason,"unconfirmed");
+  assert.ok(end[0].review.span>=24);
+  assert.equal(c.voyages.searchKey(),undefined);
+  assert.ok(m.cooldown["seek:"+key]>c.now);
+  visible(32);
+  const get=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=g=>g===81?record:get(g);
+  h.TryGetObjectState=()=>0;
+  h.CanUseObject=g=>g===81;
+  view(now+15000);
+  assert.equal(m.portalFacts[key].at,c.now);
+  assert.equal(m.discovery.openings[key].triggerAt,c.now);
+  assert.equal(m.discovery.openings[key].inactiveAt,undefined);
+  assert.equal(c.interactions.model.eligibleOpening(key,{...record,kind:"portal",wcid:371,guid:81}),true);
+  assert.equal(m.portals[key],undefined);
+  assert.deepEqual(calls,[]);
+  c.detach();
+});
+
+function crowdedPass(angle=0,d=12,level=0,near=7){
+ const rows={};
+ const points=[[near,0],[-16,0],[0,17],[0,-17],[15,5],[17,-4],[19,-7],[17,9],[24,12],[22,-7],[28,-2],[30,6]];
+ const rot=(x,y)=>({dx:x*Math.cos(angle)-y*Math.sin(angle),dy:x*Math.sin(angle)+y*Math.cos(angle)});
+ points.slice(0,d).forEach(([x,y],i)=>rows[50+i]={...rot(x,y),wcid:720+i,flags:20,distance:Math.hypot(x,y),level});
+ const f=freeExplorer(2,rows),{h,pose,c,now,memory:m,step}=f;
+ h.TryGetObjectPosition=id=>({...pose,x:pose.x+rows[id].dx,y:pose.y+rows[id].dy});
+ m.bearing=angle;
+ step(now);
+ const g=c.goal;
+ const delta=p=>{
+   const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+   const [u,v]=worldXY(p.objCellId,p.x,p.y);
+   return [u-x,v-y];
+ };
+ const [x,y]=delta(g);
+ const crossings=Object.keys(rows).filter(id=>{
+   const [dx,dy]=delta(h.TryGetObjectPosition(id));
+   const t=Math.min(1,(x*dx+y*dy)/(x*x+y*y));
+   return t>0 && Math.hypot(dx-x*t,dy-y*t)<14;
+ }).length;
+ return {...f,g,crossings};
+}
+
+test("an unavoidable approach during a free walk through several unknowns still favors fewer crossings",()=>{
+  for (let i=0;i<16;i++) {
+    const {c,g,crossings,events}=crowdedPass(Math.PI*i/8);
+    assert.equal(g.kind,"scout");
+    assert.ok(g.exposed && g.hazard);
+    assert.ok(crossings>=1 && crossings<=2);
+    assert.equal(g.crowdCrossings,crossings);
+    assert.equal(events.find(e=>e.type==="decision").crowdCrossings,crossings);
+    assert.ok(!events.some(e=>e.type==="retreat"));
+    c.detach();
+  }
+  for (const args of [[0,2],[0,12,37],[0,12,0,17],[0,12,10]]) {
+    const {c,g,events}=crowdedPass(...args);
+    assert.equal(g?.crowdCrossings,undefined);
+    if (args[2]===10) assert.equal(g.kind,"hunt");
+    assert.ok(!events.some(e=>e.type==="retreat"));
+    c.detach();
+  }
+});
