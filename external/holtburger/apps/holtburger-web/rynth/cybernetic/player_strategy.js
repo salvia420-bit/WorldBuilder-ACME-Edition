@@ -19,6 +19,42 @@ const sum=()=>({ms:0,xp:0,paid:0,low:0,retreats:0,deaths:0});
 const windowTotals=()=>({...sum(),newMs:0,visits:0});
 const mean=(s,prior,weight)=>s?.ms>0 ? (s.xp*3600000+prior*weight)/(s.ms+weight) : prior;
 const blend=(a,b,u)=>a+(b-a)*unit(u);
+function confidenceOf(row,now) {
+  const recent=row.last!=null && row.last<=now ? unit(1-(now-row.last)/horizon) : 0;
+  return unit(row.paid/6)*unit(row.ms/MINUTE)*recent;
+}
+
+// Long searches can displace a whole hunting area in much less than
+// the comparison horizon. At eviction only, retain a small sample of
+// sustained paid ground and adverse outcomes. Compare evidence and
+// age independently of the size of a payment. No clocks are renewed.
+function forgetGround(entries,level,now) {
+  const paid=[], losses=[];
+  const recent=at=>Number.isSafeInteger(at) && at>=0 && at<=now && now-at<horizon;
+  for (const key in entries) {
+    const r=entries[key];
+    if (!recent(r.at)) {
+      delete entries[key];
+      return;
+    }
+    if (!(level>0 && r.level===level)) continue;
+    if (r.deaths>0 || r.retreats>0) {
+      if (recent(r.lossAt) && r.lossAt<=r.at) losses.push([key,r.lossAt]);
+    } else if (Number.isSafeInteger(r.paid) && r.paid>=2 && Number.isSafeInteger(r.ms) && r.ms>=MINUTE &&
+        Number.isSafeInteger(r.xp) && r.xp>0 && recent(r.last) && r.last<=r.at &&
+        outdoor(r.p)===Number(key) && r.p.x>=0 && r.p.x<192 && r.p.y>=0 && r.p.y<192)
+      paid.push([key,confidenceOf(r,now)]);
+  }
+  const keep=new Set();
+  for (const group of [paid,losses]) {
+    group.sort((a,b)=>b[1]-a[1]);
+    for (const [key] of group.slice(0,8)) keep.add(key);
+  }
+  let first;
+  for (const key in entries) if (!keep.has(key) && (first==null || entries[key].at<entries[first].at)) first=key;
+  delete entries[first];
+}
+
 // Once several complete choices of one kind have finished, shrink a
 // new quote towards what that strategy actually delivered. The small
 // weight preserves real differences among individual destinations.
@@ -33,8 +69,7 @@ function calibrated(db,mode,quote) {
 // have aged. Only the price of the next journey is still unpaid.
 export function groundQuote(row,prior,now,approach=0) {
   if (!row || row.at>now || now-row.at>=horizon || !(row.ms>0 && approach>=0 && approach<REVIEW_MS)) return;
-  const recent=row.last!=null && row.last<=now ? unit(1-(now-row.last)/horizon) : 0;
-  const confidence=unit(row.paid/6)*unit(row.ms/MINUTE)*recent;
+  const confidence=confidenceOf(row,now);
   const gross=mean(row,prior,2*MINUTE);
   const declining=unit((row.dry || 0)/3);
   const danger=unit(((row.retreats || 0)+3*(row.deaths || 0))/(1+row.paid));
@@ -216,11 +251,7 @@ export function strategy(c) {
   let at=c.now, current, segment, payment, target, tactical;
   function touch(block) {
     const entries=db.blocks;
-    if (!entries[block] && Object.keys(entries).length>=cap) {
-      let first;
-      for (const key in entries) if (first==null || entries[key].at<entries[first].at) first=key;
-      delete entries[first];
-    }
+    if (!entries[block] && Object.keys(entries).length>=cap) forgetGround(entries,m.level,c.now);
     const old=entries[block];
     if (old && (old.at>c.now || c.now-old.at>=horizon || old.level && old.level!==m.level))
       delete entries[block];
@@ -260,7 +291,9 @@ export function strategy(c) {
   function loss(dead=false) {
     if (current) {
       const field=dead?"deaths":"retreats";
-      touch(current.block)[field]++;
+      const row=touch(current.block);
+      row[field]++;
+      row.lossAt=c.now;
       db.window[field]++;
       if (segment) segment[field]++;
     }

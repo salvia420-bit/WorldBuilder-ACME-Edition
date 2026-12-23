@@ -23579,3 +23579,253 @@ test("the live advancement path can reach a new school then try its self spell a
   assert.equal(events.filter(e=>e.type==="practice-start" && e.spell===8732).length,1);
   c.detach();
 });
+
+test("long searches preserve a small sample of sustained field earnings and actual losses without rewarding either",()=>{
+  const {m,db,plan,tick,place,events}=decisionGround();
+  delete m.economy.slot;
+  let xp=0;
+  for (let b=5000;b<5010;b++) {
+    const p=place(b);
+    for (let i=0;i<30;i++) {
+      if (i===3 || i===18) {
+        const gain=b===5000?90000:5010-b;
+        plan.paid({pose:p,wcid:88,gain},8);
+        xp+=gain;
+      }
+      tick(2000,p);
+    }
+  }
+  for (let b=5300;b<5310;b++) {
+    tick(500,place(b));
+    plan.loss(b%2===0);
+    assert.equal(db.blocks[b].lossAt,m.elapsed);
+  }
+  const saved=structuredClone(db.blocks);
+  const passed=()=>Object.keys(saved).filter(k=>db.blocks[k]).map(Number);
+  for (let b=6020;b<6230;b++) tick(1000,place(b));
+  assert.equal(Object.keys(db.blocks).length,128);
+  const expected=[5002,5003,5004,5005,5006,5007,5008,5009,5302,5303,5304,5305,5306,5307,5308,5309];
+  assert.deepEqual(passed(),expected);
+  for (const b of expected) assert.deepEqual(db.blocks[b],saved[b]);
+  assert.equal(db.window.xp,xp);
+  assert.equal(db.window.paid,20);
+  assert.equal(db.window.deaths,5);
+  assert.equal(db.window.retreats,5);
+  assert.equal(events.length,0);
+  assert.ok(JSON.stringify(db).length<52000);
+  m.elapsed+=6*3600000;
+  for (let b=7000;b<7020;b++) tick(500,place(b));
+  assert.deepEqual(passed(),[]);
+  assert.equal(db.window.xp,xp);
+});
+
+test("an old payment or loss cannot renew its retention on a later walk or a new level",()=>{
+  for (const mode of ["paid","retreat","single","burst","empty","wrong block","bad pose","unresolved","expired",
+      "future","new level","stale payment","unrecorded","newer payment","stale loss","future loss","moved on"]) {
+    const {m,db,good,place,tick}=decisionGround();
+    m.elapsed=7*3600000;
+    const at=m.elapsed-450000;
+    const row=db.blocks[4006]={...good(),at,last:at};
+    if (mode.includes("loss") || mode==="retreat" || mode==="unrecorded")
+      Object.assign(row,{retreats:1,lossAt:at});
+    if (mode==="single") row.paid=1;
+    if (mode==="burst") row.ms=59999;
+    if (mode==="empty") row.xp=0;
+    if (mode==="wrong block") row.p=place(4005);
+    if (mode==="bad pose") row.p.x=192;
+    if (mode==="unresolved") row.p.cellResolved=false;
+    if (mode==="expired") row.at=row.last=m.elapsed-6*3600000;
+    if (mode==="future") row.at=row.last=m.elapsed+500000;
+    if (mode==="new level") m.level++;
+    if (mode==="stale payment") row.last=m.elapsed-6*3600000;
+    if (mode==="newer payment") row.last++;
+    if (mode==="unrecorded") delete row.lossAt;
+    if (mode==="stale loss") row.lossAt=m.elapsed-6*3600000;
+    if (mode==="future loss") row.lossAt++;
+    if (mode==="moved on") row.level++;
+    const saved=structuredClone(row);
+    for (let i=0;i<151;i++) tick(500,place(6300+i));
+    assert.equal(Object.keys(db.blocks).length,128);
+    assert.deepEqual(db.blocks[4006],["paid","retreat"].includes(mode)?saved:undefined,mode);
+    assert.equal(db.window.xp,0);
+    assert.equal(db.window.paid,0);
+  }
+});
+
+test("repeat observations protect a field longer than an isolated burst regardless of XP units",()=>{
+  for (const scale of [1,9007]) {
+    const {db,place,good,tick}=decisionGround();
+    for (let b=5000;b<5010;b++) {
+      const r=db.blocks[b]=good(place(b));
+      r.paid=b===5000?6:2;
+      r.xp=scale*(b===5000?6:90000);
+      r.last=r.at-=b===5000?3600000:5010-b;
+    }
+    for (let b=6020;b<6230;b++) tick(500,place(b));
+    assert.equal(db.blocks[5000].paid,6);
+    assert.equal(db.blocks[5000].xp,scale*6);
+    assert.equal(db.blocks[5001],undefined);
+    assert.equal(db.blocks[5002],undefined);
+    assert.equal(db.blocks[5003].paid,2);
+    assert.equal(Object.keys(db.blocks).length,128);
+  }
+});
+
+test("missing components delay only the refused formula and leave the implement and other schools usable",()=>{
+  const {c,h,step,memory:m,calls,events}=quietCare();
+  c.stats.vitals[3].current=100;
+  m.magic.spells={};
+  let ids=[8732];
+  Object.assign(h,{TryGetSelfEnchantments:()=>[],TryGetKnownSpells:()=>ids,
+    TryGetSpellRecord:id=>({id,isBeneficial:true,isSelfTargeted:true,category:id+1,power:17,
+      school:id===8732?4:2,metaSpellType:1,duration:500,baseMana:7,components:[]})});
+  for (const t of [20000,20500,21000]) step(t);
+  assert.deepEqual(calls,[["cast",9,8732]]);
+  c.practice.event({kind:K.USE_FAILED,u32:0x0400});
+  step(21500);step(22000);step(22500);
+  const r=m.magic.spells[8732];
+  assert.equal(m.practice,undefined);
+  assert.ok(events.some(e=>e.type==="practice-end" && e.stop==="components" && e.reason==="restored"));
+  assert.equal(r.next,r.shortage.at+600000);
+  assert.equal(r.attempts,0);
+  assert.equal(r.fizzles,undefined);
+  assert.deepEqual(m.magic.tools,{});
+  assert.ok(m.magic.next>60000 && m.magic.next<70000);
+  ids=[8732,9276];
+  for (const t of [70000,70500,71000]) step(t);
+  assert.deepEqual(calls,[["cast",9,8732],["cast",9,9276]]);
+  c.detach();
+});
+
+test("component refusals preserve previous observations and expire separately from genuine fizzles",async()=>{
+  const {magicPractice}=await import("../rynth/cybernetic/player_magic.js");
+  const c={memory:{},now:4000000,bot:{host:{}}},m=c.memory;
+  const run=magicPractice(c,{entries:new Map()});
+  const id=5854, r=m.magic.spells[id]={at:12,success:4,attempts:4,paidSamples:3,paidMana:10,forms:{0:4},blocked:{}};
+  const fail=(changes={})=>{
+    m.practice={id};
+    run.result({magic:true,id,kind:"cast",refused:true,code:0x400,tool:2877,form:0,
+      sent:c.now-500,listed:9,...changes},false);
+  };
+  fail({interrupted:true});
+  assert.equal(r.shortage,undefined);
+  for (const wait of [10,20,40,60,60]) {
+    fail();
+    assert.deepEqual([r.at,r.attempts,r.success,r.next],[12,4,4,c.now+wait*60000]);
+    assert.equal(m.magic.next,0);
+    c.now=r.next;
+  }
+  fail({code:0x0402});
+  assert.equal(r.shortage,undefined);
+  assert.equal(r.fizzles,1);
+  assert.equal(r.attempts,5);
+  assert.equal(r.lastFizzle,c.now);
+  assert.equal(r.next,c.now+90000);
+  assert.equal(Object.values(m.magic.tools)[0].failures,1);
+});
+
+test("only enough recent uncapped uses of the carried kit can quote treatment time",()=>{
+  for (const mode of ["ready","split","few","spent","blocked","old","capped","weak","failures","partial","variant"]) {
+    const {c}=scene({});
+    c.now=12100000;
+    const {current,kit,urgent,known}=urgentPack(c,20);
+    const q=current().recovery;
+    assert.ok(q.perUse>urgent.time/urgent.ok && q.perPool>=2*q.perUse);
+    if (mode==="split") {kit.charges=5;known.set(92,{...kit,guid:92,charges:15});}
+    if (mode==="few") Object.assign(urgent,{n:5,ok:5});
+    if (mode==="spent") kit.charges=3;
+    if (mode==="blocked") c.memory.cooldown["heal:"+kit.guid]=c.now+1000;
+    if (mode==="old") urgent.at=c.now-7200001;
+    if (mode==="capped") urgent.full=2;
+    if (mode==="weak") urgent.gain=10;
+    if (mode==="failures") urgent.n=15;
+    if (mode==="partial") urgent.n=8.25;
+    if (mode==="variant") kit.boost++;
+    const quote=current().recovery;
+    if (mode==="partial") assert.ok(quote.perUse>q.perUse && quote.perPool>q.perPool);
+    else if (mode==="ready" || mode==="split") assert.deepEqual(quote,q);
+    else assert.equal(quote,undefined,mode);
+    c.detach();
+  }
+});
+
+test("a stocked fight estimate retains whole uses, stamina, overhead, and cheaper passive recovery",()=>{
+  const ledger={paid:10,recovery:20000,loot:10000,resupply:2000};
+  const base={bouts:10,paid:10,ms:90000,xp:10000,health:500,stamina:0,deaths:1};
+  const kit={perUse:4400,perPool:20000}, delay={health:1000000};
+  const quote=(p={},d=delay,q=kit)=>fightQuote({distance:44},{...base,...p},null,ledger,200,10000,d,q).expected;
+  assert.equal(quote().recovery,4400);
+  assert.equal(quote({health:4000}).recovery,8000);
+  assert.equal(quote({health:0}).recovery,0);
+  assert.equal(quote({},{}).recovery,2000);
+  assert.equal(quote({},{health:20000}).recovery,1000);
+  assert.equal(quote({stamina:500},{...delay,stamina:200000}).recovery,10000);
+  const passive=quote({},delay,null);
+  assert.equal(passive.recovery,50000);
+  assert.deepEqual({...quote(),recovery:passive.recovery},passive);
+  ledger.recovery=90000;
+  assert.equal(quote().recovery,9000);
+  assert.equal(quote({},delay,{perUse:0,perPool:20000}).recovery,50000);
+});
+
+test("treatment can reorder eligible fights once per comparison and cannot discount danger or shortage",()=>{
+  function history(xp,health) {
+    const v=Array(33).fill(0);
+    v[0]=v[1]=v[6]=10;
+    v[5]=v[8]=90000;
+    v[7]=xp;v[9]=health;
+    return {level:11,enemy:12,v,at:600000};
+  }
+  const m={elapsed:700000,level:11,lastXp:24000,metrics:{},encounters:{mode:2,
+    profiles:{"1/2":history(11000,0),"2/2":history(31000,1200)},baselines:{2:history(22000,0)}}};
+  let queries=0,ready=true;
+  const c={memory:m,get now(){return m.elapsed;},measuredReserve:()=>{
+    queries++;
+    if (ready) return {charges:12,recovery:{perUse:5200,perPool:20000}};
+  }};
+  const rates=economy(c),db=m.economy;
+  db.recent={reward:3000,time:120000};
+  db.delay.health=1000000;
+  const a={guid:55,wcid:1,kind:"hunt",score:90,distance:24,objCellId:0x11330006,level:12};
+  const b={...a,guid:56,wcid:2,score:45};
+  const state={free:true,health:1,stock:12,walk:210,vitae:0,groupAt:()=>1};
+  const before=structuredClone(db);
+  assert.equal(rates.rank([a,b],state)[0],b);
+  assert.equal(queries,1);
+  assert.equal(rates.prefer([a,b],state),b.guid);
+  assert.equal(queries,2);
+  for (const change of [{stock:2},{health:.7},{vitae:1},{groupAt:()=>2}])
+    assert.equal(rates.prefer([a,b],{...state,...change}),a.guid);
+  m.recentDeaths=[m.elapsed-2000];
+  assert.equal(rates.prefer([a,b],state),a.guid);
+  delete m.recentDeaths;
+  assert.equal(queries,2);
+  assert.equal(rates.prefer([a,b],{...state,stock:10}),a.guid);
+  const v=m.encounters.profiles["2/2"].v;
+  for (const field of [2,3,12]) {
+    v[field]=1;
+    assert.equal(rates.prefer([a,b],state),a.guid);
+    v[field]=0;
+  }
+  ready=false;
+  assert.equal(rates.prefer([a,b],state),a.guid);
+  assert.deepEqual(db,before);
+});
+
+test("passive recovery never prices a whole pool from a full, falling or treated bar",()=>{
+  for (const mode of ["clean","full","dip","treated","interrupted","other full"]) {
+    const m=freshMemory(1),c={get now(){return m.elapsed;},memory:m,emit(){}};
+    m.lastXp=200;
+    const rate=economy(c),delay=m.economy.delay;
+    const tick=(dt,health,stamina,patch={})=>{
+      m.elapsed+=dt;
+      rate.tick({health,stamina,wall:180000+REVIEW_MS*40+m.elapsed,continuous:true,rest:true,...patch});
+    };
+    tick(0,.5,.25,{treated:mode==="treated"});
+    tick(15000,mode==="dip"?.375:.625,.375,{continuous:mode!=="interrupted"});
+    tick(15000,mode==="full"?1:.75,mode==="other full"?1:.5);
+    assert.equal(delay.health,["clean","other full"].includes(mode)?120000:undefined,mode);
+    assert.equal(delay.stamina,["clean","full","dip"].includes(mode)?120000:undefined,mode);
+    assert.equal(m.economy.ledger.recovery,30000,mode);
+  }
+});

@@ -128,7 +128,7 @@ function exposures(m,g,when=m.elapsed) {
 // Retain the approach and the cost of *all* fights in the denominator,
 // including retreats and defeats. Payouts require linked receipts. Use
 // the matching combat style as a weak prior for sparse observations.
-export function fightQuote(g,base,row,ledger,walk,lossMs,delay) {
+export function fightQuote(g,base,row,ledger,walk,lossMs,delay,kit) {
   if (!(base?.paid>0 && base.bouts>=base.paid && base.xp>0 && base.ms>0)) return;
   const n=row?.bouts || 0, paid=row?.paid || 0;
   const pool=(sum,total)=>((sum || 0)+2*total/base.bouts)/(n+2);
@@ -140,7 +140,13 @@ export function fightQuote(g,base,row,ledger,walk,lossMs,delay) {
   const deaths=pool(row?.deaths,base.deaths);
   const cost=key=>ledger[key]/Math.max(1,ledger.paid);
   const xp=chance*gain;
-  const recovery=Math.max(health*(delay?.health || 0),stamina*(delay?.stamina || 0),
+  let healthMs=health*(delay?.health || 0);
+  if (healthMs>0 && kit?.perUse>0 && kit.perPool>0) {
+    // Include at least one whole treatment and keep a floor from
+    // observed recovery overhead. Stamina may still be slower.
+    healthMs=Math.min(healthMs,Math.max(kit.perUse,health*kit.perPool,chance*cost("recovery")));
+  }
+  const recovery=Math.max(healthMs,stamina*(delay?.stamina || 0),
     !delay?.health && !delay?.stamina ? chance*cost("recovery") : 0);
   const travel=g.distance<=engagementRange ? 0 : (g.distance-engagementRange)*walk;
   const expected={xp,travel,combat,loot:chance*cost("loot"),
@@ -216,8 +222,11 @@ function decisionValue(g,m,db,state,goal,beta) {
   let n=s?.n || 0, estimate=prior, risk=0, novelty=1;
   if (kind==="hunt") {
     const {base,row,risk:history}=exposures(m,g);
-    const exposure=dangerEstimate(history,row,state.groupAt ? {...state,group:state.groupAt(g)} : state);
-    const price=fightQuote(g,base,row,db.ledger,state.walk,projectedLoss(m),db.delay);
+    const group=state.groupAt ? state.groupAt(g) : state.group;
+    const exposure=dangerEstimate(history,row,state.groupAt ? {...state,group} : state);
+    const kit=group===1 && row?.paid>=2 && !row.deaths && !row.retreats && !row.danger &&
+      db.delay?.health>0 && state.treatment?.();
+    const price=fightQuote(g,base,row,db.ledger,state.walk,projectedLoss(m),db.delay,kit);
     if (!price || !price.n) return;
     n=price.n;
     const weight=n/(n+3);
@@ -348,12 +357,16 @@ export function economy(c) {
       }
       discount(db.recent,xp,ms,300000);
       discount(db.trend,xp,ms,3*REVIEW_MS);
-      if (continuous && step==="recovery" && !input.combat && !input.treated && last) {
+      if (continuous && step==="recovery" && !input.combat && !input.treated && last && !last.treated) {
         if (!close) close={at,x:last.health,y:last.stamina};
+        if (health<last.health) close.x=undefined;
+        if (stamina<last.stamina) close.y=undefined;
         const dt=c.now-close.at;
         if (dt>=30000) {
-          for (const [k,delta] of [["health",health-close.x],["stamina",stamina-close.y]]) {
-            if (delta>0 && delta<=1) db.delay[k]=smooth(db.delay[k],dt/delta,.2);
+          for (const [k,before,after] of [["health",close.x,health],["stamina",close.y,stamina]]) {
+            // A full bar could have stopped regenerating at any point
+            // during the wait. Its last point cannot price the whole bar.
+            if (before>=0 && after>before && after<1) db.delay[k]=smooth(db.delay[k],dt/(after-before),.2);
           }
           close=undefined;
         }
@@ -365,7 +378,7 @@ export function economy(c) {
     }
     if (db.losses.open) costs.tick({ms,continuous,health,stamina,linked});
     at=c.now;
-    last={health,stamina,xp:m.lastXp,level:m.level};
+    last={health,stamina,xp:m.lastXp,level:m.level,treated:input.treated};
     phase=activity(input);
     linked=payments=0;
     review(wall);
@@ -383,10 +396,26 @@ export function economy(c) {
     return voluntaryRisk(dangerEstimate(row.risk,metrics(row),state),{...state,
       recent:row.level===m.level && c.now-row.at<REVIEW_MS});
   }
+  // A reserve can inform the price of an already available choice.
+  // Do not offer it to challenge, safety or low-payment exceptions.
+  // Inspect the pack at most once per comparison and only on demand.
+  function pricing(state) {
+    if (!(c.measuredReserve && state.health>=.9 && state.vitae===0 && state.stock>=6 &&
+        m.lossAt==null && !m.recentDeaths?.some(t=>c.now-t<600000))) return state;
+    let price;
+    return {...state,treatment:()=>{
+      if (price==null) {
+        const r=c.measuredReserve();
+        price=r?.charges<=state.stock && r.recovery || false;
+      }
+      return price;
+    }};
+  }
   // The combat loop can choose before the route planner. All live
   // candidates must already be allowed, observed and comparable.
   function prefer(pulls,state) {
     if (!(state.walk>0 && pulls.length>=2)) return;
+    state=pricing(state);
     const goal=ambition(m,db);
     let best,top=0,next=0;
     for (const p of pulls) {
@@ -398,7 +427,7 @@ export function economy(c) {
     }
     if (best && top>1.05*next) return best;
   }
-  return {selected,paid,died,end,tick,safe,prefer,costs,rank:(choices,state)=>economical(choices,m,db,state)};
+  return {selected,paid,died,end,tick,safe,prefer,costs,rank:(choices,state)=>economical(choices,m,db,pricing(state))};
 }
 
 // Milliseconds per metre of real movement. Discard transfers, time

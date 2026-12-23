@@ -77,6 +77,7 @@ export function treatments(c) {
     const max=c.stats?.vitals?.[1]?.max;
     if (!(Number.isFinite(max) && max>0)) return;
     let charges=0, successes=0, pools=0;
+    let proven=0, restored=0, perUse=0, perPool=0;
     for (const [guid,row] of known) {
       if (!guid || row?.guid!==guid || row.role!=="kit" || !row.targetedKit ||
           !valid(row) || !allowed(row)) continue;
@@ -94,8 +95,21 @@ export function treatments(c) {
       charges+=row.charges;
       successes+=effective;
       pools+=effective*gain*Math.min(1,1800*a.ok/a.time);
+      // Quote only well measured, currently usable kits. Allow the full
+      // observation deadline for each probable failed charge. Use the
+      // slower supported price when mixing different strengths.
+      if (c.now-a.at<=2*hour && a.n*weight>=6 && a.full*weight>=2 &&
+          reliability.lower>=.65 && gain>0) {
+        const ms=a.time/a.ok+11000*(1/reliability.lower-1);
+        proven+=effective;
+        restored+=effective*gain;
+        perUse=Math.max(perUse,ms);
+        perPool=Math.max(perPool,ms/gain);
+      }
     }
-    return {charges,successes,pools};
+    const r={charges,successes,pools};
+    if (proven>=6 && restored>=1.4 && Number.isFinite(perPool)) r.recovery={perUse,perPool};
+    return r;
   }
   function choose(known,slot,urgent,allowed) {
     const pool=c.stats.vitals[slot], missing=pool.max-pool.current;

@@ -26,7 +26,8 @@ function appraisedEffect(h,t,id) {
 const cap=(obj,n)=>{
   const keys=Object.keys(obj);
   if (keys.length<=n) return;
-  keys.sort((a,b)=>obj[a].at-obj[b].at);
+  const touched=k=>Math.max(obj[k].at,obj[k].shortage?.at ?? 0);
+  keys.sort((a,b)=>touched(a)-touched(b));
   for (let i=0;i<keys.length-n;i++) delete obj[keys[i]];
 };
 
@@ -698,6 +699,19 @@ export function magicPractice(c,book,issue,request) {
       return;
     }
     const r=db.spells[p.id] ??= {attempts:0,success:0,forms:{},blocked:{}};
+    // An explicit, unpaid component refusal is evidence about this
+    // formula alone. It cannot measure the tool, skill or mana cost,
+    // refresh an old success, or prevent other practice after restore.
+    if (!ok && p.refused && p.code===0x0400 && !p.unsent && !p.debit && p.id===t.id) {
+      const n=Math.min(4,(r.shortage?.n || 0)+1);
+      r.at ??=c.now;
+      r.shortage={at:c.now,n};
+      r.next=Math.max(r.next || 0,c.now+Math.min(3600000,600000*2**(n-1)));
+      if (p.travel) travel.result(p,false,r);
+      cap(db.spells,96);
+      return abort("components");
+    }
+    if (ok || p.refused && p.code===0x0402) delete r.shortage;
     const implement=db.tools[toolKey(p.tool,p.modifier)] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
     r.at=implement.at=c.now;
     r.attempts++; implement.attempts++;
@@ -753,7 +767,7 @@ export function magicPractice(c,book,issue,request) {
         r.next=c.now+Math.min(1800000,90000*2**(r.failStreak-1));
       }
       if (p.code===0x0402) {r.fizzles=(r.fizzles || 0)+1; r.lastFizzle=c.now;}
-      if (p.code===0x0400) db.next=c.now+600000;
+      if (p.code===0x0400) r.next=Math.max(r.next,c.now+600000);
       if (!p.travel && p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
         r.blocked[p.form]=c.now+300000;
       if (uncertain) {
