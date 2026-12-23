@@ -624,6 +624,8 @@ function normalizeSpellRecord(r, id) {
     // Preserve the ordinary spellbook's list price and targeting formula.
     // A missing price is unknown. The client may charge less on a cast.
     baseMana: Number.isSafeInteger(r.baseMana) && r.baseMana >= 0 ? r.baseMana : null,
+    formulaVersion: Number.isSafeInteger(r.formulaVersion) && Array.isArray(r.components) &&
+      r.components.length <= 8 ? r.formulaVersion : null,
     components: Object.freeze(Array.isArray(r.components) ? r.components.slice(0, 8) : []),
     duration: finiteOr(r.duration, 0),
     roughLevel: finiteOr(r.roughLevel, 0),

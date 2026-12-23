@@ -599,6 +599,7 @@ export function portalVisits(c) {
       lead.best=d;
       lead.at=c.now;
       lead.defending=0;
+      lead.scoutMs=0;
     }
   }
   function measureSearch(pose,hp,stamina,quiet,defender) {
@@ -613,8 +614,13 @@ export function portalVisits(c) {
       lead.defending+=dt;
       lead.combatMs+=dt;
     }
+    // A stalled heading costs only witnessed quiet scouting time.
+    // Loot, combat, abandoned steps and gaps cannot supply a sample.
+    const scouting=!!lead.opening && quiet && hp>=.95 && stamina>=.8 && !m.pending &&
+      c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key;
+    if (scouting && continuous && previous.scouting) lead.scoutMs+=dt;
     approachDistance(distance(pose,p));
-    const reading=lead.reading={at:c.now,defended,hp,stamina};
+    const reading=lead.reading={at:c.now,defended,hp,stamina,scouting};
     // Crossing the stamina threshold need not break a recovery streak
     // while health is still returning. Neither vital may have dropped.
     if (!quiet || !(hp>=.9 && stamina>=.55 && (hp<.95 || stamina<.8))) return;
@@ -646,18 +652,31 @@ export function portalVisits(c) {
     checks.nearest=Math.min(checks.nearest,Math.round(p.distance));
     checks[reason]=(checks[reason] || 0)+1;
   }
+  // Keep one cost on the exact, still untried entrance. A refreshed
+  // viewpoint replaces the opening. It does not inherit the delay.
+  function stalledWalk() {
+    const p=lead.opening, a=m.portalFacts?.[lead.key];
+    if (!p || p!==m.discovery.openings?.[lead.key] || !a || a.at!==lead.appraised ||
+        m.portals[lead.key] || lead.checks || !(lead.closest>144 && lead.scoutMs>0 &&
+          c.now-lead.at-lead.defending>=90000 && c.now>=lead.start)) return;
+    const ms=Math.min(90000,lead.scoutMs);
+    p.delay={at:c.now,ms,near:lead.closest,appraised:a.at};
+    return ms;
+  }
   function endSearch(reason,foe) {
     if (!lead) return;
     if (reason==="danger" || reason==="unconfirmed") spendInspection();
     const key="seek:"+lead.key;
     m.cooldown[key]=Math.max(m.cooldown[key] || 0,c.now+900000);
     const cost=lead.repeat && !lead.transfer && searchCost(m.expeditions[lead.key],m.portals[lead.key],lead,c.now);
+    const delay=reason==="stalled" && stalledWalk();
     if (cost && reason==="danger")
       withdrawal={key:lead.key,type:m.portals[lead.key].wcid,cell:lead.cell,visit:lead.visit,start:c.now,last:c.now,
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
       ...(lead.checks && {checks:lead.checks}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
+      ...(delay && {scoutDelayMs:delay}),
       ...(cost && {approach:cost})});
     lead=undefined;
   }
@@ -793,7 +812,7 @@ export function portalVisits(c) {
         r.trailMs=lead.budget-(c.now-lead.start);
       return r;
     }
-    let best,score=-Infinity;
+    let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
@@ -806,7 +825,19 @@ export function portalVisits(c) {
       // A similar untried entrance can compete with one up to twice
       // as near. It always remains below measured connections.
       const interest=r.similar ? Math.min(1,r.similar.net/120000) : 0;
-      const rank=r.transfer ? -1/(1+r.transfer.net) : r.repeat ? r.value || 0 : -r.d/(1+interest);
+      let rank=r.transfer ? -1/(1+r.transfer.net) : r.repeat ? r.value || 0 : -r.d/(1+interest);
+      if (!r.inspect && rank>priorScore) {prior=r.key;priorScore=rank;}
+      // Price a recent unproductive stretch in metres at the player's
+      // own pace. Never change distance, eligibility, budget or access.
+      const delay=!r.repeat && !r.allowance && r.d>144 && db.openings[key]?.delay;
+      if (delay && Number.isSafeInteger(delay.ms) && Number.isSafeInteger(delay.at) &&
+          Number.isFinite(delay.near) && delay.appraised===m.portalFacts[key].at && delay.at>=delay.appraised &&
+          delay.at<=c.now && c.now-delay.at<4*REVIEW_MS && delay.near>144 &&
+          r.d>=delay.near-18 && delay.ms>0 && delay.ms<=90000) {
+        msPerMetre ??= walkingCost(track,c.now) || 0;
+        const fade=1-(c.now-delay.at)/(4*REVIEW_MS);
+        if (msPerMetre>0) rank-=Math.min(.5*r.d,fade*delay.ms/msPerMetre)/(1+interest);
+      }
       // A priced return or current appraisal always wins over an
       // older observation, regardless of how close that observation is.
       if (r.inspect && best && !best.inspect) continue;
@@ -817,6 +848,8 @@ export function portalVisits(c) {
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
       initial:best.d,defending:0,combatMs:0,
+      ...(!best.repeat && !best.allowance && best.d>144 &&
+        {opening:db.openings[best.key],appraised:m.portalFacts[best.key].at,scoutMs:0}),
       ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
       ...(best.inspect && {inspect:true}),
       outside:outdoorRate(),
@@ -840,6 +873,7 @@ export function portalVisits(c) {
     }
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(!best.inspect && prior!==best.key && {avoidedDelay:true}),
       ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),

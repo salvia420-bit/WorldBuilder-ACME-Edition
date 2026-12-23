@@ -283,6 +283,28 @@ function worn(items,known) {
     [1,2,4,0x100,CASTER].includes(i.itemType));
 }
 
+// A cast that timed out on one item says little about a different
+// piece of the same type. Keep the longer wait specific to the actual
+// spell, target and power, and only after successes on other forms.
+function waitingOnItem(s,r,t,now) {
+  const form=t.type || 0;
+  if (r?.blocked?.[form]>now) return true;
+  const row=r?.unverified?.[form], probe=row?.probe;
+  return !!(probe && !t.self && !r.forms?.[form] && probe.guid===t.guid && probe.wcid===t.wcid &&
+    probe.power===s.power && row.at<=now && probe.until>now && probe.until-row.at<=86400000);
+}
+function repeatProbe(r,prior,p,target,now) {
+  if (!target || target.self || !target.wcid || !target.guid || p.target!==target.guid ||
+      p.form!==target.type || !p.ack || p.unsent || p.boost || !(p.power>0) ||
+      !(now-p.sent>=12000 && now-p.sent<=20000) || r.forms[p.form] || !(r.success>=3)) return;
+  const old=prior?.probe;
+  const same=old && old.guid===target.guid && old.wcid===target.wcid && old.power===p.power &&
+    prior.at<=now && old.until<=now && now-old.until<10800000;
+  const n=same ? Math.min(6,old.n+1) : 1;
+  const wait=n<3?0:Math.min(86400000,14400000*2**(n-3));
+  return {guid:target.guid,wcid:target.wcid,power:p.power,n,until:now+wait};
+}
+
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
@@ -300,10 +322,10 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing) {
     const targets=s.self?[{self:true,guid:me}]:equipped.filter(i=>i.itemType&s.targets).map(pin);
     for (const t of targets) {
       const form=t.type || 0;
-      if (r?.blocked?.[form]>now) continue;
+      if (waitingOnItem(s,r,t,now)) continue;
       const g=groups.get(family(s));
       const ready=other=>other && other.listed<=mana.current &&
-        !(db.spells[other.id]?.next>now) && !(db.spells[other.id]?.blocked?.[form]>now);
+        !(db.spells[other.id]?.next>now) && !waitingOnItem(other,db.spells[other.id],t,now);
       const preferred=ready(g?.next)?g.next:ready(g?.proven)?g.proven:undefined;
       // A different item enchantment may be absent from the registry.
       // Keep our own duration estimate across versions of the same effect.
@@ -705,13 +727,13 @@ export function magicPractice(c,book,issue,request) {
     if (!ok && p.refused && p.code===0x0400 && !p.unsent && !p.debit && p.id===t.id) {
       const n=Math.min(4,(r.shortage?.n || 0)+1);
       r.at ??=c.now;
-      r.shortage={at:c.now,n};
       r.next=Math.max(r.next || 0,c.now+Math.min(3600000,600000*2**(n-1)));
+      r.shortage={at:c.now,n,until:r.next};
       if (p.travel) travel.result(p,false,r);
       cap(db.spells,96);
       return abort("components");
     }
-    if (ok || p.refused && p.code===0x0402) delete r.shortage;
+    if (ok || p.debit>0 || p.refused && !p.unsent) delete r.shortage;
     const implement=db.tools[toolKey(p.tool,p.modifier)] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
     r.at=implement.at=c.now;
     r.attempts++; implement.attempts++;
@@ -750,6 +772,7 @@ export function magicPractice(c,book,issue,request) {
       }
     } else {
       const uncertain=!p.refused && (p.ack || p.debit>0);
+      if (p.debit>0 && r.unverified?.[p.form]) delete r.unverified[p.form].probe;
       if (uncertain) implement.uncertain=(implement.uncertain || 0)+1;
       else implement.failures++;
       // An acknowledgement without a target effect or observable cost
@@ -759,7 +782,8 @@ export function magicPractice(c,book,issue,request) {
         const forms=r.unverified ??= {};
         const last=forms[p.form];
         const count=last && c.now-last.at<10800000 ? Math.min(4,last.count+1) : 1;
-        forms[p.form]={at:c.now,count};
+        const probe=p.id===t.id && repeatProbe(r,last,p,t.target,c.now);
+        forms[p.form]={at:c.now,count,...(probe && {probe})};
         if (count>=2) r.blocked[p.form]=c.now+Math.min(7200000,Math.max(p.seconds*1000,300000)*2**(count-1));
         r.next=c.now+60000;
       } else {

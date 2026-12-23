@@ -63,8 +63,8 @@ const wearFields=new Map([158,270,273,276].flatMap((base,i)=>
   ["WieldRequirements","WieldSkillType","WieldDifficulty"].map((name,j)=>
     [base+j,name+(i?String(i+1):"")])));
 
-export function inspectItem(h, item) {
-  return inspectSnapshot(h,item,h.TryGetObjectAppraisal(item.guid));
+export function inspectItem(h, item, reply=h.TryGetObjectAppraisal(item.guid)) {
+  return inspectSnapshot(h,item,reply);
 }
 
 // A failed identification can replace the reply without advancing
@@ -92,6 +92,13 @@ export function packInspector(h) {
 
 function inspectSnapshot(h,item,a) {
   if (!a?.identifySuccess || a.guid !== item.guid) return;
+  if (item.itemType===0x1000) {
+    const p=a.properties?.ints;
+    if (a.wcid!=null && a.wcid!==item.wcid || a.name!=null && item.name && a.name!==item.name ||
+        (p?.ItemType ?? p?.[1] ?? item.itemType)!==item.itemType ||
+        item.itemGuid && ((p?.Value ?? p?.[19] ?? item.value)!==item.value ||
+          (p?.StackSize ?? p?.[12] ?? 1)!==1)) return;
+  }
   return itemProperties(h,item,a);
 }
 
@@ -486,6 +493,28 @@ export function receipt(order, items, known, stats, money) {
     case "buy":
     case "sell": {
       if (order.interrupted || order.refused || order.errorCode) return false;
+      if (order.parts || order.materialSpell) {
+        if (order.kind!=="buy" || !order.materialSpell || order.currency!==0 ||
+            !Array.isArray(order.parts) || !order.parts.length || order.parts.length>8 ||
+            !(order.cost>0 && money===order.money-order.cost)) return false;
+        const types=new Set(),guids=new Set();
+        let units=0;
+        for (const {wcid,amount,count} of order.parts) {
+          if (!Number.isSafeInteger(wcid) || wcid<=0 || types.has(wcid) ||
+              !Number.isSafeInteger(amount) || amount<=0 || !Number.isSafeInteger(count) || count<0) return false;
+          types.add(wcid);
+          units+=amount;
+          let received=0;
+          for (const i of items) if (i.wcid===wcid) {
+            if (!i.guid || guids.has(i.guid) || i.itemType!==0x1000 ||
+                !Number.isSafeInteger(i.stackSize) || i.stackSize<=0) return false;
+            guids.add(i.guid);
+            received+=i.stackSize;
+          }
+          if (received!==count+amount) return false;
+        }
+        return units===order.units && units<=8;
+      }
       const changed = order.kind==="buy" ?
         items.filter(i=>i.wcid===order.wcid).reduce((n,i)=>n+i.stackSize,0)===order.count+1 :
         !items.some(i=>i.guid===order.item);

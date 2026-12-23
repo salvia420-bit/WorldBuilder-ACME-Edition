@@ -13299,13 +13299,13 @@ test("wide clearance survives a fresh scout during recovery without reversing a 
   }
 });
 
-function lateExchange(mode) {
+function lateExchange(mode,forecast=.31,condition) {
   const noBar=["unknown bar","missing","end","none"].includes(mode);
   const actor={flags:20,wcid:706,name:"Purple",level:18,distance:4,health:noBar?-1:1};
   const rows={1:actor},f=scene(rows),{combat,h,c,memory:m,tick}=f;
   combat.locked=combat.attacker=1;
   combat.mode=2;
-  let read=["none","spending","borrowed","low opening"].includes(mode)?1:.84;
+  let read=condition ?? (["none","spending","borrowed","low opening"].includes(mode)?1:.84);
   h.TryGetVitae=()=>read;
   if (mode==="estimate" || mode==="borrowed") {delete actor.level;m.types[706]={level:18,at:100};}
   if (mode==="too high") actor.level=22;
@@ -13339,7 +13339,7 @@ function lateExchange(mode) {
   if (mode==="death") m.lossAt=30000;
   if (mode==="pending") m.pending={kind:"equip",key:"wear:3",item:1,sent:34400};
   if (mode==="variable") m.types[706].variable=true;
-  if (!noBar) actor.health=mode==="slow"?.6:mode==="vanished"?-1:.31;
+  if (!noBar) actor.health=mode==="slow"?.6:mode==="vanished"?-1:forecast;
   tick(35000);
   if (!["late damage","few","missing"].includes(mode)) strike();
   if (!["late defence","few replies"].includes(mode)) avoid();
@@ -23827,5 +23827,761 @@ test("passive recovery never prices a whole pool from a full, falling or treated
     assert.equal(delay.health,["clean","other full"].includes(mode)?120000:undefined,mode);
     assert.equal(delay.stamina,["clean","full","dip"].includes(mode)?120000:undefined,mode);
     assert.equal(m.economy.ledger.recovery,30000,mode);
+  }
+});
+
+const materialScopes=new WeakSet();
+async function materialScene(t) {
+  const {componentStudy}=await import("../rynth/cybernetic/player_book.js");
+  if (!materialScopes.has(t)) {
+    materialScopes.add(t);
+    const previous=globalThis.__hbSceneWasm;
+    t.after(()=>{
+      if (previous===undefined) delete globalThis.__hbSceneWasm;
+      else globalThis.__hbSceneWasm=previous;
+    });
+  }
+  const log=[],queries=[],events=[],id=9703,now=20000000;
+  const r={id,power:26,school:2,components:[211,217,218,219,218],formulaVersion:4};
+  const client=globalThis.__hbSceneWasm={getSpellComponentRecord:n=>{
+    queries.push(n);
+    const q={name:"Part "+n,id:n};
+    return n%2?q:new Map(Object.entries(q));
+  }};
+  const h={TryGetKnownSpells:()=>[id],TryGetSpellRecord:k=>{log.push(k);return {...r};}};
+  const book={entries:new Map([[id,{id,power:r.power,school:r.school}]])};
+  const refusal={shortage:{at:now-1000,n:2,until:now+1200000},next:now+1200000,success:0,attempts:0};
+  const m={magic:{spells:{[id]:refusal,314:{shortage:{at:now-1000,n:1}}},next:now+30000}};
+  const items=[211,217,218,219].map(n=>({wcid:n*39,guid:n+900,name:"Part "+n,stackSize:1,itemType:0x1000}));
+  const study=componentStudy(h,book,m,(kind,d)=>events.push({kind,...d}));
+  return {client,h,r,id,now,m,refusal,items,study,events,queries,log,book};
+}
+
+test("the character can read a refused spell's own displayed materials and see complete stock",async t=>{
+  const {id,now,items,m,refusal,study,events,queries,log}=await materialScene(t);
+  study.observe(now,items);
+  assert.deepEqual(log,[id]);
+  assert.deepEqual(queries,[211,217,218,219,218]);
+  assert.deepEqual(events,[{kind:"spell-materials",spells:[{id,missing:[{name:"Part 218",count:2,held:1}]}]}]);
+  study.observe(now+7000,items);
+  assert.equal(log.length,1);
+  study.observe(now+12000,items);
+  assert.equal(events.length,1);
+  assert.ok(refusal.next>now+12000);
+  items.push({...items[2],guid:40012});
+  study.observe(now+22000,items);
+  assert.equal(refusal.next,now+22000);
+  assert.equal(refusal.attempts,0);
+  assert.equal(m.magic.next,now+30000);
+  assert.deepEqual(events[1].spells,[{id,missing:[]}]);
+  assert.ok(!JSON.stringify(m).includes("Part "));
+});
+
+test("component inspection skips absent books, ambiguous personal formulas, bad labels and stale attempts",async t=>{
+  for (const mode of ["no refusal","old","future","missing","forgot","stale","unread","partial","personal",
+      "version","wrong","label","ambiguous","empty","error","duplicate","unknown stack","split","bad identity"]) {
+    const {client,h,r,book,refusal,now,items,study,events,log,queries}=await materialScene(t);
+    if (mode==="no refusal") delete refusal.shortage;
+    if (mode==="old") refusal.shortage.at=now-7200000;
+    if (mode==="future") refusal.shortage.at=now+1;
+    if (mode==="missing") h.TryGetKnownSpells=()=>null;
+    if (mode==="forgot") h.TryGetKnownSpells=()=>[314];
+    if (mode==="stale") book.entries.clear();
+    if (mode==="unread") h.TryGetSpellRecord=()=>null;
+    if (mode==="partial") r.components.pop();
+    if (mode==="personal") r.formulaVersion=3;
+    if (mode==="version") r.formulaVersion=null;
+    if (mode==="wrong") client.getSpellComponentRecord=id=>({id:id+1,name:"Part "+id});
+    if (mode==="label") client.getSpellComponentRecord=id=>({id,name:"\nWrong"});
+    if (mode==="ambiguous") client.getSpellComponentRecord=id=>({id,name:"Duplicate"});
+    if (mode==="empty") items.length=0;
+    if (mode==="error") client.getSpellComponentRecord=()=>{throw Error("unavailable");};
+    if (mode==="duplicate") items.push(items[0]);
+    if (mode==="unknown stack") delete items[1].stackSize;
+    if (mode==="split") items.push({...items[0],guid:9101,wcid:9101});
+    if (mode==="bad identity") r.id++;
+    study.observe(now,items);
+    assert.equal(events.length,0,mode);
+    assert.equal(refusal.next,now+1200000,mode);
+    if (["no refusal","old","future","missing","forgot","stale"].includes(mode))
+      assert.deepEqual(log,[],mode);
+    if (["personal","partial","bad identity","version"].includes(mode)) assert.deepEqual(queries,[],mode);
+  }
+});
+
+test("component prefetch never carries an old book or a stale shortage across the await",async t=>{
+  const {client,h,now,items,study,events,refusal,log}=await materialScene(t);
+  const original=client.getSpellComponentRecord;
+  let loads=0;
+  client.getSpellComponentRecord=()=>null;
+  client.prefetchSpellComponentsTable=async()=>{loads++;client.getSpellComponentRecord=original;};
+  study.observe(now,items);
+  assert.equal(events.length,0);
+  const known=h.TryGetKnownSpells;
+  h.TryGetKnownSpells=()=>[];
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(loads,1);
+  study.observe(now+10000,items);
+  assert.equal(log.length,1);
+  assert.equal(events.length,0);
+  h.TryGetKnownSpells=known;
+  study.observe(now+20000,items);
+  refusal.shortage.at=now+28000;
+  items[2].stackSize++;
+  study.observe(now+31000,items);
+  assert.equal(events.length,2);
+  assert.equal(refusal.next,now+1200000);
+});
+
+test("a named component must match the missing quantity, appraisal and the personal pack again at pickup",async t=>{
+  const {h,now,items,study}=await materialScene(t);
+  const guid=8847,held=items[2];
+  let name=held.name,wcid=held.wcid,a;
+  Object.assign(h,{TryGetObjectName:()=>name,TryGetObjectWcid:()=>wcid,
+    TryGetObjectIntProperty:(_,k)=>k===1?4096:null,TryGetObjectDescFlags:()=>0,
+    TryGetObjectAppraisal:()=>a});
+  const pick=(free=11)=>study.drop(now,guid,items,free);
+  assert.equal(pick(),"pending");
+  a={guid,wcid,identifySuccess:true,properties:{ints:{}}};
+  assert.equal(pick(),"pickup");
+  assert.equal(pick(8),"skip");
+  wcid++;
+  assert.equal(pick(),"skip");
+  wcid--;
+  name="Different";
+  assert.equal(pick(),"skip");
+  name=held.name;
+  a.properties.ints.Bonded=1;
+  assert.equal(pick(),"skip");
+  delete a.properties.ints.Bonded;
+  assert.equal(pick(),"pickup");
+  held.stackSize++;
+  assert.equal(pick(),"skip");
+});
+
+test("one appraised ordinary order can complete one currently blocked formula with exact change",async t=>{
+  const {id,r,items}=await materialScene(t);
+  const held={guid:15,wcid:377,itemType:128,equipMask:0,stackSize:1,flags:0x10000};
+  const money={guid:20,wcid:166,itemType:64,stackSize:600,value:600};
+  const [a,b,one,two]=items;
+  const f=scene({34:{wcid:231,distance:1,flags:516,itemType:16}},[held,money,a,b]);
+  const {c,h,calls,ids,events,memory:m,step}=f;
+  const stock=[one,two].map(({name,wcid,itemType},i)=>({itemGuid:90+i,name,wcid,itemType,stackSize:1,value:4}));
+  const vendor={vendorGuid:34,alternateCurrencyWcid:0,sellMultiplier:2,items:stock};
+  const shortage=m.magic.spells[id]={attempts:0,success:0,forms:{},blocked:{},shortage:{at:99000,n:1,until:699000},next:699000};
+  Object.assign(h,{GetPlayerId:()=>39,TryGetPackRoom:()=>({freeItemSlots:17,main:{free:6}}),
+    TryGetVendorState:()=>vendor,TryGetVendorProfile:()=>null,TryGetKnownSpells:()=>[id],
+    TryGetSpellRecord:k=>k===id?r:assert.fail("unlearned"),
+    TryGetObjectAppraisal:guid=>{
+      if (guid===15) return {guid,identifySuccess:true,properties:{ints:{Structure:17},floats:{HealkitMod:1}}};
+      if ((guid===90 || guid===91) && ids.includes(guid))
+        return {guid,identifySuccess:true,properties:{ints:{ItemType:0x1000}}};
+      if (guid>1000) return {guid,identifySuccess:true,properties:{}};
+    },BuyFromVendor:(g,rows,currency)=>!!calls.push(["buy",g,rows,currency])});
+  step(100000);
+  assert.equal(m.pending?.kind,"shop");
+  m.pending.opened=true;
+  for (const time of [100500,101500,102500,103500]) step(time);
+  assert.deepEqual(calls.filter(x=>x[0]==="buy"),[["buy",34,[{itemGuid:90,amount:2},{itemGuid:91,amount:1}],0]],
+    JSON.stringify({ids,calls,events:events.filter(x=>x.type==="spell-materials")}));
+  assert.equal(m.pending?.cost,24);
+  const order=structuredClone(m.pending);
+  money.value-=24;
+  f.inventory.push({...one,stackSize:2});
+  step(104000);
+  assert.equal(m.metrics.purchases,0);
+  f.inventory.push(two);
+  assert.equal(receipt(order,f.inventory,null,null,money.value+1),false);
+  assert.equal(receipt({...order,interrupted:true},f.inventory,null,null,money.value),false);
+  assert.equal(receipt(order,[...f.inventory,two],null,null,money.value),false);
+  assert.equal(receipt(order,f.inventory.map(i=>i===two?{...two,itemType:128}:i),null,null,money.value),false);
+  step(104500);
+  assert.equal(m.metrics.purchases,1);
+  const event=events.find(e=>e.type==="confirmed" && e.kind==="buy");
+  assert.equal(event.spent,24);
+  assert.equal(event.added,3);
+  step(111000);
+  assert.equal(shortage.next,111000);
+  assert.equal(calls.filter(x=>x[0]==="buy").length,1);
+  assert.equal(m.magic.spells[id].attempts,0);
+  c.detach();
+});
+
+test("component shopping refuses partial, conflicting or expensive lists and requires a fresh matching inspection",async t=>{
+  const {stockInspector}=await import("../rynth/cybernetic/player_policy.js");
+  for (const mode of ["ready","short","expensive","currency","cheap conflict","ambiguous","other class","quantity",
+      "name","unknown","blocked","quest","refused","weak reserve","no change","disagree","new price","failed",
+      "stale","duplicate","unknown price","invalid","changed list","room","main","unrelated","no balance","no reply"]) {
+    const {h,study,items,now,refusal}=await materialScene(t),p=items[2];
+    const i={itemGuid:700,name:p.name,wcid:p.wcid,itemType:4096,stackSize:1,value:3};
+    const v={vendorGuid:88,items:[i],alternateCurrencyWcid:0,sellMultiplier:2};
+    let coins=120;
+    const pack={free:9,main:2,kitUses:17},shop={reserve:60,inspector:stockInspector(h),stats:{requests:0}};
+    let sent=false,asked=0;
+    Object.assign(h,{TryGetObjectDescFlags:()=>0,TryGetObjectIntProperty:()=>null,
+      TryGetObjectWcid:()=>mode==="disagree"?332:0,TryGetObjectAppraisal:id=>{
+        if (!sent || mode==="no reply") return;
+        return {identifySuccess:mode!=="failed",guid:id,wcid:mode==="invalid"?667:i.wcid,
+          properties:{ints:{ItemType:4096,Value:3},strings:mode==="quest"?{Quest:"protected"}:{}}};
+      },BuyFromVendor:assert.fail});
+    const offer=()=>study.offer(now,v,items,pack,coins,shop,()=>mode!=="blocked",()=>{
+      asked++;
+      sent=mode!=="refused";return sent;
+    });
+    study.observe(now,items);
+    assert.equal(study.interested(now,items,pack),true);
+    if (mode==="short") items.pop();
+    if (mode==="expensive") coins=119;
+    if (mode==="currency") v.alternateCurrencyWcid=7744;
+    if (mode==="cheap conflict") v.items.push({...i,value:1,itemGuid:819,wcid:522});
+    if (mode==="ambiguous") v.items.push({...i,itemGuid:819});
+    if (mode==="other class") i.wcid++;
+    if (mode==="quantity") i.stackSize=10;
+    if (mode==="name") i.name+="x";
+    if (mode==="unknown") h.TryGetKnownSpells=()=>[];
+    if (mode==="weak reserve") pack.kitUses=11;
+    if (mode==="no change") shop.reserve=115;
+    if (mode==="duplicate") v.items.push({...i,name:"Other",wcid:900});
+    if (mode==="unknown price") i.value=NaN;
+    if (mode==="room") pack.free=8;
+    if (mode==="main") pack.main=1;
+    if (mode==="unrelated") i.itemType=0x2000;
+    if (mode==="no balance") coins=NaN;
+    assert.equal(offer()?.order,undefined,mode);
+    if (mode==="stale") refusal.shortage.at++;
+    if (mode==="new price") v.sellMultiplier=1;
+    if (mode==="changed list") i.name="Late";
+    const order=offer()?.order;
+    if (mode==="ready") {
+      assert.equal(order.cost,6);
+      assert.equal(order.units,1);
+      assert.deepEqual(order.parts,[{item:700,wcid:p.wcid,amount:1,count:1}]);
+      items[2].stackSize=2;
+      assert.equal(offer()?.order,undefined);
+      assert.equal(study.interested(now,items,pack),false);
+    } else assert.equal(order,undefined,mode);
+    assert.ok(asked<=1,mode);
+  }
+});
+
+test("a critical withdrawal can change treatment after a verified empty result without mistaking identical spares for alternatives",()=>{
+  for (const mode of ["early","one point","ordinary","weak","unseen","same","bonus","blocked","busy",
+      "damaged","partial","no charge","refused","cast","full gain","poor","stale"]) {
+    const main={guid:93,wcid:184,itemType:0x400000,stackSize:1,equipMask:0};
+    const same={...main,guid:94},other={...main,guid:95,wcid:["same","bonus"].includes(mode)?184:185};
+    const f=scene({1:{name:"1",flags:20,wcid:433,level:20,distance:4}},[main]);
+    const {h,combat,step,c,memory:m,events}=f,hp=c.stats.vitals[1],used=[];
+    const charges={93:10,94:10,95:10};
+    const boost=g=>g===95 && mode==="bonus"?33:0;
+    const busy={on:false};
+    Object.assign(h,{GetPlayerId:()=>91,GetBusyState:()=>busy.on,
+      TryGetObjectIntProperty:(g,k)=>k===1?(g in charges ?main.itemType:16):k===92?charges[g]:undefined,
+      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{
+        ints:{Structure:charges[guid],BoostValue:boost(guid)},floats:{HealkitMod:1}}}),
+      UseItemOnTarget:g=>!!used.push(g)});
+    const care=treatments(c);
+    const prior=(r,gain)=>care.remember({...r,role:"kit",targetedKit:true,charges:10,multiplier:1,boost:boost(r.guid)}).urgent=
+      {at:0,ok:10,n:10,time:15000,full:6,gain};
+    const first=prior(main,264);
+    if (!["same","unseen"].includes(mode)) {
+      const a=prior(other,mode==="weak"?12:192);
+      if (mode==="poor") a.n=16;
+      if (mode==="stale") a.at=40000;
+    }
+    const old=structuredClone(first);
+    hp.current=mode==="ordinary"?28:11;
+    combat.attacker=1;step(500);
+    assert.deepEqual(used,[93],mode);
+    f.inventory.push(same,other);
+    if (mode==="refused") m.pending.refused=true;
+    if (mode==="blocked") m.cooldown["heal:95"]=20000;
+    if (mode==="busy") busy.on=true;
+    if (mode==="cast") h.snap.castBusy=true;
+    if (mode==="one point") hp.current++;
+    if (mode==="damaged") hp.current--;
+    if (mode==="full gain") hp.current=58;
+    charges[93]=mode==="no charge"?10:mode==="partial"?8:9;
+    for (const ms of [1800,2600,3500]) step(ms);
+    if (mode==="full gain") {assert.equal(m.metrics.recoveries,1);c.detach();continue;}
+    const early=["early","one point","bonus","damaged"].includes(mode);
+    assert.deepEqual(used,early?[93,95]:[93],mode+" / "+JSON.stringify(events.filter(e=>e.type==="unconfirmed")));
+    if (early) {
+      assert.deepEqual(m.pending.afterSpend,{type:184,wait:3000,early:mode!=="damaged"});
+      assert.ok(m.cooldown["heal:93"]>=123500);
+      assert.equal(m.metrics.recoveries,0);
+      assert.deepEqual(first,old);
+    }
+    if (["ordinary","same","weak","blocked"].includes(mode)) {
+      step(5500);
+      assert.deepEqual(used,[93,mode==="ordinary"?95:94],mode);
+      assert.equal(!!m.pending.afterSpend,mode==="ordinary");
+    }
+    c.detach();
+  }
+});
+
+test("a fresh hit undoing a heal can keep one gap open against the same pursuer even with kits",()=>{
+  for (const mode of ["same","different","far","new","low","spent","drained","healthy","unresolved","timeout"]) {
+    const rows={1:{name:"1",flags:20,wcid:83,level:16,distance:5}};
+    const f=scene(rows), {c,h,memory:m,events}=f, v=c.stats.vitals[1];
+    f.tick(100);
+    m.pending={kind:"heal",key:"heal:90",item:90,count:2,kit:true,vital:1,before:62,sent:200};
+    f.tick(1400);
+    c.now=3000;
+    c.encounters.event({kind:K.CHAT_RECEIVED,u32b:7,text:"Someone burns you for 33 points with heat."});
+    v.current=mode==="low"?55:67;
+    f.step(3200);
+    assert.ok(events.some(e=>e.type==="retreat" && e.exposedCare),mode);
+    h.snap.pose.x+=39;
+    rows[1].distance=mode==="far"?42:29;
+    if (mode==="different") rows[1].wcid++;
+    if (mode==="new") {rows[2]=rows[1];delete rows[1];}
+    if (mode==="spent") v.current=52;
+    if (mode==="healthy") v.current=97;
+    if (mode==="drained") c.stats.vitals[3].current=43;
+    if (mode==="unresolved") h.snap.pose.cellResolved=false;
+    f.tick(6000);
+    const active=["same","timeout"].includes(mode);
+    const count=type=>events.filter(e=>e.type===type).length;
+    assert.equal(events.some(e=>e.type==="retreat-clearance" && e.afterCare),active,mode);
+    assert.equal(count("retreat-end"),Number(!active),mode);
+    if (active) {
+      f.tick(18500);
+      assert.equal(count("retreat-end"),0);
+      if (mode==="same") rows[1].distance=41;
+      f.tick(mode==="same"?19000:31000);
+      assert.equal(count("retreat-end"),1);
+      assert.equal(count("retreat-clearance"),1);
+    }
+    c.detach();
+  }
+});
+
+test("a normal client card supplies the component labels for this inventory without account access",async t=>{
+  const {componentStudy,spellbook}=await import("../rynth/cybernetic/player_book.js");
+  const ui=await import("../ui/ac_spell_formula.js");
+  const {r,id,items,now,m,queries}=await materialScene(t);
+  r.formulaVersion=1;
+  r.components[0]=Array.from(ui.SCARAB_IDS)[0];
+  const requests=[],h=new RynthWebHost({
+    playerKnownSpells:()=>Uint32Array.of(id),
+    getSpellRecord:k=>{requests.push(k);return new Map(Object.entries({...r,id:k}));},
+    accountName:()=>assert.fail("the control never asks for an account")
+  },{noEventTap:true});
+  const book=spellbook(h,()=>{});
+  book.scan(now,items,new Map());
+  assert.deepEqual(requests,[id]);
+  const study=componentStudy(h,book,m,()=>{});
+  assert.deepEqual(study.read(now,items),[]);
+  assert.equal(queries.length,0);
+  items.push({wcid:ui.FOCI_BY_SCHOOL[r.school],itemType:16,guid:1098,stackSize:1});
+  const expected=ui.getEffectiveSpellFormula({spell:r,inventoryWcids:new Set(items.map(i=>i.wcid))});
+  const ready=study.read(now,items);
+  assert.equal(ready.length,1);
+  assert.deepEqual(queries,expected);
+  assert.equal(ready[0].missing.reduce((n,x)=>n+x.count-x.held,0),expected.length);
+  items.pop();
+  assert.deepEqual(study.read(now,items),[]);
+  assert.deepEqual(queries,expected);
+  assert.deepEqual(requests,[id]);
+  const over=new RynthWebHost({getSpellRecord:k=>({...r,id:k,components:Array(9).fill(451)})},{noEventTap:true});
+  assert.equal(over.TryGetSpellRecord(id).formulaVersion,null);
+});
+
+test("changing a treatment advances at most once per escape and preserves the second receipt deadline",()=>{
+  const main={guid:93,wcid:184,itemType:0x400000,stackSize:1,equipMask:0};
+  const same={...main,guid:94},other={...main,guid:95,wcid:185};
+  const f=scene({1:{name:"1",flags:20,wcid:433,level:20,distance:4}},[main]);
+  const {h,combat,step,c,memory:m}=f,hp=c.stats.vitals[1],used=[];
+  const charges={93:10,94:10,95:10};
+  Object.assign(h,{GetPlayerId:()=>91,
+    TryGetObjectIntProperty:(g,k)=>k===1?(g in charges ?main.itemType:16):k===92?charges[g]:undefined,
+    TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:charges[guid]},floats:{HealkitMod:1}}}),
+    UseItemOnTarget:g=>!!used.push(g)});
+  const care=treatments(c);
+  for (const r of [main,other])
+    care.remember({...r,role:"kit",targetedKit:true,charges:10,multiplier:1,boost:0}).urgent=
+      {at:0,ok:10,n:10,time:15000,full:6,gain:r===main?264:192};
+  hp.current=11;
+  combat.attacker=1;step(500);
+  f.inventory.push(same,other);
+  charges[93]--;
+  for (const ms of [1800,2600,3500]) step(ms);
+  assert.deepEqual(used,[93,95]);
+  charges[95]--;
+  for (const ms of [4800,5600,6500,8000]) step(ms);
+  assert.deepEqual(used,[93,95]);
+  assert.equal(m.cooldown.flightCare,8500);
+  step(8500);
+  assert.deepEqual(used,[93,95,94]);
+  assert.equal(m.pending.afterSpend.early,false);
+  assert.equal(m.metrics.recoveries,0);
+  c.detach();
+});
+
+test("repeated paid practice can fund a complete material order while keeping a useful field reserve",async t=>{
+  const {h,study,items,now,m}=await materialScene(t),p=items[2];
+  const item={itemGuid:700,name:p.name,wcid:p.wcid,itemType:4096,stackSize:1,value:12};
+  const v={vendorGuid:88,items:[item],alternateCurrencyWcid:0,sellMultiplier:2};
+  const pack={free:9,main:2,kitUses:24,kits:6,staminaDoses:6};
+  h.BuyFromVendor=assert.fail;
+  const quote=(changes={},cash=120,reserve=60)=>{
+    const q={reserve,stats:{requests:0},inspector:{ask:()=>true,read:i=>({...i,guid:i.itemGuid,stockReply:true})}};
+    const ask=()=>study.offer(now,v,items,{...pack,...changes},cash,q,()=>true,()=>true);
+    assert.equal(ask()?.order,undefined);
+    return ask()?.order;
+  };
+  assert.equal(quote(),undefined);
+  const paid=m.magic.spells[518]={at:now-1100,paidSamples:4,success:4,paidMana:11};
+  assert.equal(quote().cost,24);
+  for (const changes of [{kits:5},{kitUses:23},{staminaDoses:5}]) assert.equal(quote(changes),undefined);
+  assert.equal(quote({},119),undefined);
+  assert.equal(quote({},120,97),undefined);
+  paid.at=now-3600000;
+  assert.equal(quote(),undefined);
+});
+
+function testOpeningOffset(pose,offset) {
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y), p=worldToOutdoorCell(x-offset,y,pose.z);
+  return {objCellId:p.lb,x:p.x,y:p.y,z:pose.z};
+}
+
+test("an untried entrance remembers only quiet scouting on its stalled approach",()=>{
+  for (const mode of ["clear","interrupted","gap","loot","wounded","tired","side","defending","unresolved",
+      "same object","appraisal","replacement","danger","contact","progress","nearby","short budget"]) {
+    const {step,pose,c,now,key,record,events,calls,memory:m}=searchField(0,mode==="nearby"?120:450);
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key,mode);
+    const v=c.voyages;
+    if (mode==="side") c.goal.frontier.entrance=key+"1";
+    for (let i=1;i<(mode==="short budget"?80:90);i++) {
+      c.now=now+i*1000;
+      if (mode==="gap" && i%4) continue;
+      const here=mode==="progress" && i>=60?testOpeningOffset(pose,45):pose;
+      if (mode==="loot") m.pending={kind:"loot"};
+      if (mode==="contact" && i===60)
+        v.checkOpening({...record,at:c.now,kind:"portal",wcid:371,guid:81,distance:42},key,"company");
+      v.observe(mode==="unresolved"?{...pose,cellResolved:false}:here,mode==="wounded"?.8:1,
+        mode==="tired"?.6:1,mode!=="defending" && (mode!=="interrupted" || i<=11 || i>=80));
+      if (mode==="loot") delete m.pending;
+    }
+    if (mode==="appraisal") m.portalFacts[key].at=c.now;
+    if (mode==="replacement") m.discovery.openings[key]={...record};
+    if (mode==="same object") m.portals[key]={from:record,wcid:371};
+    if (mode==="danger") v.caution();
+    if (mode==="short budget") {
+      for (let i=80;i<600;i+=60) {
+        c.now=now+i*1000;
+        v.observe(testOpeningOffset(pose,i/2),1,1,true);
+      }
+      for (let i=561;i<600;i++) {
+        c.now=now+i*1000;
+        v.observe(testOpeningOffset(pose,280),1,1,true);
+      }
+    }
+    c.now=now+(mode==="short budget"?601000:92000);
+    if (mode!=="danger") v.direction(pose,[],c.interactions.model.eligibleOpening);
+    const expected=mode==="clear"?88000:mode==="interrupted"?19000:undefined;
+    assert.equal(record.delay?.ms,expected,mode);
+    assert.equal(events.find(e=>e.type==="entrance-search-end")?.scoutDelayMs,expected,mode);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("an untried stalled approach can yield to a nearby alternate of the same type without losing access",()=>{
+  for (const mode of ["shift","saved","only","no track","fresh","progress","stale","future","bad time","large",
+      "no access","cooldown","expensive","limit","slow","faded","same side","changed level"]) {
+    const {step,pose,c,now,key,record,events,calls,memory:m}=searchField();
+    step(now);
+    const v=c.voyages;
+    for(let i=1;i<90;i++) {
+      c.now=now+i*1000;
+      v.observe(pose,1,1,true);
+    }
+    c.now=now+91000;
+    v.direction(pose,[],c.interactions.model.eligibleOpening);
+    assert.equal(record.delay?.ms,88000,mode);
+    c.finish("success");
+    c.now+=mode==="stale"?4*REVIEW_MS:mode==="faded"?4*REVIEW_MS-10000:901000;
+    const there=testOpeningOffset(pose,mode==="expensive"?890:mode==="limit"?690:532);
+    const other="portal:371:"+tile(there);
+    assert.notEqual(other,key);
+    if (mode!=="only") {
+      m.discovery.openings[other]={...there,at:record.at,min:0,max:0};
+      m.portalFacts[other]={wcid:371,at:record.at};
+    }
+    if (mode==="saved") m.discovery.openings=JSON.parse(JSON.stringify(m.discovery.openings));
+    if (mode==="fresh") m.portalFacts[key].at=c.now;
+    if (mode==="no access") m.discovery.openings[other].min=m.level+1;
+    if (mode==="future") record.delay.at=c.now+1000;
+    if (mode==="bad time") record.delay.ms="88000";
+    if (mode==="large") record.delay.ms=90001;
+    if (mode==="cooldown") m.cooldown["seek:"+other]=c.now+30000;
+    if (mode==="changed level") m.discovery.openings[other].max=m.level-1;
+    const from=mode==="progress"?testOpeningOffset(pose,36):
+      mode==="same side"?testOpeningOffset(pose,10):pose;
+    const track=Array.from({length:9},(_,i)=>({xy:[i*(mode==="slow"?2:15),0],at:c.now+(i-8)*2500}));
+    const before=structuredClone(m.discovery.openings);
+    const lead=v.direction(from,mode==="no track"?[]:track,c.interactions.model.eligibleOpening);
+    const switched=["shift","saved","same side"].includes(mode);
+    assert.equal(lead?.key,switched?other:key,mode);
+    assert.equal(!!events.filter(e=>e.type==="entrance-search").at(-1).avoidedDelay,switched,mode);
+    assert.equal(lead.guid,undefined);
+    assert.equal(lead.repeat,false);
+    assert.deepEqual(m.discovery.openings,before);
+    assert.deepEqual(m.portals,{});
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a field return earns no credit or deferral for an entrance or supplier that took precedence",()=>{
+  for(const mode of ["entrance","supplies","legacy","unrelated","danger","unavailable"]) {
+    const {m,plan,db,good,tick,events,pose}=decisionGround();
+    const row=db.blocks[4006]=good();
+    for(let i=0;i<150;i++) tick(2000);
+    assert.equal(db.plan.mode,"return");
+    assert.equal(db.trial,undefined);
+    plan.selected({kind:"scout",frontier:{entrance:"portal"}});
+    plan.selected({kind:"shop",frontier:{fieldReturn:true}});
+    tick(1500);
+    plan.cancel(["unrelated","legacy"].includes(mode)?"entrance":mode);
+    assert.equal(events.find(e=>e.type==="field-return-end").attempted,false,mode);
+    assert.equal(!!row.deferred,["danger","unavailable"].includes(mode),mode);
+    if (mode==="legacy") db.trial={xp:700000,ms:75000};
+    plan.paid({pose,wcid:12,gain:150000},8);
+    tick(1500);
+    assert.equal(db.window.xp,150000);
+    assert.equal(db.blocks[4002].xp,150000);
+    m.economy.slot++;
+    tick();
+    assert.equal(db.plans.walk,undefined,mode);
+    assert.equal(db.plans.return,undefined,mode);
+    assert.equal(db.last.xp,150000);
+  }
+});
+
+test("a selected field return pays for travel and earns only its own uninterrupted ground receipts",()=>{
+  for (const mode of ["arrived","left","danger","transfer","cut","supplier","other portal",
+      "stalled","stolen","gap","restart","review","wrong block","no destination","death"]) {
+    const {m,c,plan,db,good,tick,pose,other,state,events}=decisionGround();
+    const row=db.blocks[4006]=good();
+    for(let i=0;i<150;i++) tick(2000);
+    assert.equal(db.plan.mode,"return");
+    const select=()=>plan.selected({kind:"scout",frontier:{fieldReturn:true}});
+    select();
+    tick(1000);
+    select();
+    plan.paid({pose,wcid:99,gain:500000},11);
+    tick(2000);
+    assert.deepEqual(db.trial,{ms:3000,xp:0,block:4006},mode);
+    const paid=(p,gain)=>plan.paid({pose:p,wcid:9,gain},14);
+    let expected=0,time=3000;
+    if (mode==="stalled") plan.cancel("stalled");
+    else if(mode==="stolen") plan.cancel("entrance");
+    else if(mode==="death") plan.loss(true);
+    else if(mode==="no destination") plan.cancel("unavailable");
+    else if(mode==="gap") tick(3000,other,false);
+    else if(mode==="review") {
+      m.economy.slot++;
+      tick(1000);
+      assert.equal(db.plans.walk.ms,4000);
+      assert.equal(db.plans.walk.xp,0);
+      continue;
+    } else {
+      if (mode==="wrong block") paid(pose,200000);
+      else paid(other,1500);
+      tick(1000,other);
+      expected=mode==="wrong block"?0:1500;
+      time+=1000;
+      assert.equal(events.find(e=>e.type==="field-return-end")?.reason,"nearby",mode);
+      if (mode==="left") tick(1000,pose);
+      if (mode==="danger") plan.loss();
+      if (mode==="transfer") plan.transfer();
+      if (mode==="cut") tick(500,other,false);
+      if (mode==="supplier") plan.cancel("supplies");
+      if (mode==="other portal") plan.cancel("entrance");
+      if (mode==="arrived") {
+        paid(other,700);
+        tick(2000,other);
+        time+=2000;
+        expected+=700;
+      }
+    }
+    if (mode!=="gap") assert.ok(row.deferred>m.elapsed,mode);
+    assert.ok(events.some(e=>e.type==="field-return-end" && e.attempted),mode);
+    const again=mode==="restart"?strategy(c):plan;
+    m.elapsed+=1000;
+    again.tick(pose,true,[],state);
+    again.paid({pose:other,wcid:111,gain:110000},9);
+    m.elapsed+=1000;
+    again.tick(other,true,[],state);
+    assert.equal(db.trial.ms,time,mode);
+    assert.equal(db.trial.xp,expected,mode);
+    m.economy.slot++;
+    m.elapsed+=500;
+    again.tick(other,true,[],state);
+    assert.equal(db.plans.walk.n,1,mode);
+    assert.equal(db.plans.walk.ms,time,mode);
+    assert.equal(db.plans.walk.xp,expected,mode);
+    assert.equal(db.last.returnXp,expected,mode);
+    assert.equal(db.last.returnMs,time,mode);
+    assert.ok(db.last.xp>=610000,mode);
+    assert.equal(db.blocks[4006].xp>=148000,true,mode);
+  }
+});
+
+async function probeFixture() {
+  const {magicPractice,practiceChoice}=await import("../rynth/cybernetic/player_magic.js");
+  const c={memory:{},now:11000000,bot:{host:{GetPlayerId:()=>720,TryGetEntityEffects:()=>[]}}};
+  const item={itemType:4,equipMask:64,wcid:99941,guid:730};
+  const spell={id:914,listed:5,beneficial:true,kind:1,seconds:1800,school:2,targets:6,power:17,category:9};
+  const book={entries:new Map([[spell.id,spell]])}, m=c.memory, stats={vitals:{5:{current:45,max:45}}};
+  const run=magicPractice(c,book), db=m.magic;
+  const r=db.spells[spell.id]={success:4,attempts:4,forms:{2:4},blocked:{},at:c.now-1};
+  const cast=(changes={},ok=false)=>{
+    m.practice={id:spell.id,target:{guid:item.guid,wcid:item.wcid,type:item.itemType}};
+    run.result({kind:"cast",tool:778,form:item.itemType,target:item.guid,magic:true,
+      id:spell.id,listed:spell.listed,power:spell.power,school:spell.school,seconds:spell.seconds,
+      ack:true,sent:c.now-12500,...changes},ok);
+  };
+  const pick=(patch={},d=db)=>{
+    const i={...item,...patch};
+    return practiceChoice(book,c.bot.host,[i],new Map([[i.guid,{wcid:i.wcid}]]),stats,d,c.now);
+  };
+  return {r,c,db,item,spell,book,cast,pick};
+}
+
+test("repeated full cast timeouts on one item leave different gear and working effects available",async()=>{
+  const {r,c,db,spell,book,cast,pick}=await probeFixture();
+  const hour=3600000;
+  for (const [i,wait] of [0,0,4,8,16,24,24].entries()) {
+    assert.equal(pick()?.spell.id,spell.id);
+    cast();
+    const probe=r.unverified[4].probe;
+    assert.equal(probe.n,Math.min(6,i+1));
+    assert.equal(probe.until,c.now+hour*wait);
+    assert.equal(r.success,4);
+    assert.equal(r.fizzles,undefined);
+    assert.equal(r.failStreak || 0,0);
+    c.now+=2*hour;
+    if (!wait) continue;
+    assert.equal(pick(),undefined);
+    assert.equal(pick({},JSON.parse(JSON.stringify(db))),undefined);
+    assert.equal(pick({guid:801})?.spell.id,spell.id);
+    assert.equal(pick({wcid:291})?.spell.id,spell.id);
+    assert.equal(pick({itemType:2,guid:734})?.spell.id,spell.id);
+    const other={...spell,id:spell.id+1,power:4};
+    book.entries.set(other.id,other);
+    assert.equal(pick()?.spell.id,other.id);
+    book.entries.delete(other.id);
+    c.now=probe.until;
+  }
+  cast({},true);
+  assert.equal(r.unverified[4],undefined);
+  assert.equal(r.blocked[4],undefined);
+  c.now+=hour;
+  assert.equal(pick()?.spell.id,spell.id);
+});
+
+test("an extra item delay requires a proven spell and repeated matching unpaid timeouts",async()=>{
+  for (const mode of ["earlier success","too few","new piece","debit","different type","target","too quick",
+      "no ack","refusal","missing","interrupted","unsent","long gap","power","stale"]) {
+    const {r,c,spell,cast}=await probeFixture();
+    if (mode==="too few") r.success=2;
+    if (mode==="earlier success") r.forms[4]=1;
+    for (let i=0;i<3;i++) {
+      const change={};
+      if (i===2) {
+        if (mode==="new piece" && r.unverified[4].probe) r.unverified[4].probe.guid++;
+        if (mode==="power") spell.power++;
+        if (mode==="stale") c.now+=4*3600000;
+        if (mode==="debit") change.debit=1;
+        if (mode==="different type") change.form=1;
+        if (mode==="target") change.target=731;
+        if (mode==="too quick") change.sent=c.now-9000;
+        if (mode==="long gap") change.sent=c.now-60000;
+        if (mode==="no ack") change.ack=false;
+        if (mode==="interrupted") change.interrupted=true;
+        if (mode==="unsent") change.unsent=true;
+        if (mode==="refusal" || mode==="missing") {
+          change.refused=true;change.code=mode==="refusal"?0x402:0x400;
+        }
+      }
+      cast(change);
+      if (i<2) c.now+=7200000;
+    }
+    assert.ok(!(r.unverified[4]?.probe?.until>c.now),mode);
+    if (mode==="debit") assert.equal(r.unverified[4]?.probe,undefined);
+  }
+});
+
+test("a small health bar uptick can use only time left on a well supported finish",()=>{
+  for (const mode of ["small","recovery","again","larger","too early","old","wounded","crowded","depleted",
+      "ambiguous","switched","unknown","no reserve","spent","one strike","gone","expired","hit"]) {
+    const {actor,rows,tick,c,strike,avoid,wound,combat,events,retreated,memory:m}=
+      lateExchange(mode==="recovery"?"strong":"spending");
+    const forecast=events.find(e=>e.type==="fight-progress");
+    assert.ok(forecast,mode);
+    const deadline=36200+forecast.extra;
+    const at=mode==="no reserve"?deadline-4000:37500;
+    if (mode==="no reserve") {
+      for(let j=38000;j<at;j+=2500) {
+        strike();avoid();actor.health*=.9;tick(j);
+      }
+    }
+    strike();avoid();
+    actor.health=mode==="too early"?.24:mode==="no reserve"?.06:.07;
+    tick(at);
+    assert.equal(retreated(),false,mode);
+    if (mode==="hit") wound();
+    if (mode==="wounded") c.stats.vitals[1].current=93;
+    if (mode==="crowded") rows[2]={flags:20,wcid:597,name:"Other",level:8,distance:9};
+    if (mode==="depleted") c.stats.vitals[3].current=64;
+    if (mode==="ambiguous") m.types[706].variable=true;
+    if (mode==="switched") combat.mode=4;
+    if (mode==="unknown") {delete actor.level;delete m.types[706];}
+    if (mode==="spent") m.pending={kind:"equip",key:"wear:3",item:1,sent:at};
+    if (mode==="one strike") for (let i=0;i<60;i++) strike();
+    actor.health+=mode==="larger"?.06:.01;
+    if (mode==="gone") actor.health=-1;
+    tick(mode==="expired"?deadline:at+(mode==="old"?2500:1200));
+    const pass=["small","again"].includes(mode);
+    assert.equal(!retreated(),pass,mode);
+    if (pass) {
+      const accepted=events.filter(e=>e.type==="fight-recheck");
+      assert.equal(accepted.length,1);
+      assert.equal(accepted[0].riseBp,100);
+      assert.equal(accepted[0].remainingMs,deadline-c.now);
+      strike();avoid();tick(at+2000);
+      assert.equal(retreated(),false,mode);
+      if(mode==="small") {actor.health=.035;tick(at+2700);assert.equal(retreated(),false);}
+      else {tick(at+2700);assert.equal(retreated(),true);}
+      assert.equal(events.filter(e=>e.type==="fight-recheck").length,1);
+    }
+    assert.equal(events.filter(e=>e.type==="fight-progress").length,1);
+  }
+});
+
+test("a fresh small correction under mild vitae still needs a stable opponent and continuing replies",()=>{
+  for(const [bottom,read,pass] of [[.06,.99,true],[.066,.96,true],[.02,.99,false],[.06,.91,false]]) {
+    const {actor,tick,strike,avoid,events,retreated,c}=lateExchange("estimate",.19,read);
+    const start=events.find(e=>e.type==="fight-progress");
+    assert.equal(start.left,19);
+    c.stats.vitals[3].current=70;
+    for(let i=0;i<3;i++) {
+      for(let j=0;j<4;j++) strike();
+      avoid();
+      actor.health=[.162,.12,bottom][i];
+      tick([37300,39000,40700][i]);
+      assert.equal(retreated(),false);
+    }
+    actor.health=.07;
+    tick(42200);
+    assert.equal(!retreated(),pass);
+    if (pass) assert.equal(events.find(e=>e.type==="fight-recheck")?.remainingMs,start.extra-6000);
+    else assert.ok(events.find(e=>e.type==="retreat").exchange.riseBp>0);
   }
 });

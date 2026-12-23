@@ -271,8 +271,30 @@ await check("R1 TryGetSpellRecord normalises isSelfTargeted / flags.selfTargeted
   assert.equal(e.isSelfTargeted, false);
   assert.equal(e.isUntargeted, false);
   // `power` (the spell's difficulty) since 2026-10-19: SpellDiffExcessThreshold-Hunt / ReadUnknownScrolls read it
-  assert.deepEqual(Object.keys(c).sort(), ["baseRangeConstant", "baseRangeMod", "bitfield", "category", "duration", "id", "isBeneficial", "isSelfTargeted", "isUntargeted", "metaSpellType", "name", "power", "roughLevel", "school"].sort());
+  assert.equal(c.baseMana, null);
+  assert.equal(c.formulaVersion, null);
+  assert.deepEqual(c.components, []);
+  assert.ok(Object.isFrozen(c.components));
+  assert.deepEqual(Object.keys(c).sort(), ["baseMana", "baseRangeConstant", "baseRangeMod", "bitfield", "category", "components", "duration", "formulaVersion", "id", "isBeneficial", "isSelfTargeted", "isUntargeted", "metaSpellType", "name", "power", "roughLevel", "school"].sort());
   assert.ok(Object.isFrozen(c));
+});
+
+await check("a spell card retains its list price and a bounded immutable copy of its formula", () => {
+  const components = [11, 9, 4, 6, 3];
+  const h = mk({ getSpellRecord: (id) => asMap({ id, baseMana: id === 1 ? 8 : -1,
+    formulaVersion: id === 3 ? "4" : 4,
+    components: id === 2 ? [...components, ...components] : components }) });
+  const a = h.TryGetSpellRecord(1);
+  assert.equal(a.baseMana, 8);
+  assert.equal(a.formulaVersion, 4);
+  assert.ok(Object.isFrozen(a.components));
+  assert.notEqual(a.components, components);
+  assert.deepEqual(a.components, components);
+  const b = h.TryGetSpellRecord(2);
+  assert.equal(b.baseMana, null);
+  assert.equal(b.formulaVersion, null);
+  assert.equal(b.components.length, 8);
+  assert.equal(h.TryGetSpellRecord(3).formulaVersion, null);
 });
 
 await check("R2 TryGetSpellRecord caches hits per id; a miss (no WorldBootstrap yet) is NOT cached", () => {

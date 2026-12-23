@@ -58,8 +58,11 @@ function forgetGround(entries,level,now) {
 // Once several complete choices of one kind have finished, shrink a
 // new quote towards what that strategy actually delivered. The small
 // weight preserves real differences among individual destinations.
+// Older return records included everything earned after a proposal,
+// even when another walk won the first decision. Keep them separate.
+const sampleKey=mode=>mode==="return"?"walk":mode;
 function calibrated(db,mode,quote) {
-  const s=db.plans?.[mode];
+  const s=db.plans?.[sampleKey(mode)];
   if (!(s?.n>=3 && s.ms>=2*REVIEW_MS)) return quote;
   return blend(quote,Math.min(2*quote,hourly(s.xp,s.ms)),.2*unit(s.n/8));
 }
@@ -248,7 +251,7 @@ export function familiarBudget(m,now) {
 export function strategy(c) {
   const m=c.memory;
   const db=m.strategy ??= {blocks:{},fresh:{},familiar:{},window:windowTotals(),plans:{}};
-  let at=c.now, current, segment, payment, target, tactical;
+  let at=c.now, current, segment, payment, target, tactical, walking;
   function touch(block) {
     const entries=db.blocks;
     if (!entries[block] && Object.keys(entries).length>=cap) forgetGround(entries,m.level,c.now);
@@ -273,11 +276,20 @@ export function strategy(c) {
     segment=undefined;
     if (leave) current=undefined;
   }
+  // A proposal is not an attempt. Start timing only after the first
+  // selected step. A restart can close a sample, never resume credit.
+  function selected(g) {
+    if (target && !db.trial && g?.kind==="scout" && g.frontier?.fieldReturn===true)
+      walking=db.trial={block:target.block,ms:0,xp:0};
+  }
   function cancel(reason) {
+    if (reason!=="nearby" || walking?.block!==current?.block) walking=undefined;
     if (!target) return;
     const row=db.blocks[target.block];
-    if (row) row.deferred=c.now+(reason==="nearby"?SPAN:REVIEW_MS);
-    c.emit("field-return-end",{reason,ms:c.now-target.start});
+    const attempted=db.trial?.block===target.block;
+    if (row && (attempted || reason!=="entrance" && reason!=="supplies"))
+      row.deferred=c.now+(reason==="nearby"?SPAN:REVIEW_MS);
+    c.emit("field-return-end",{reason,attempted,ms:c.now-target.start});
     target=undefined;
     if (db.plan?.mode==="return") db.plan.ended=true;
   }
@@ -329,6 +341,7 @@ export function strategy(c) {
     const receipt=payment;
     payment=undefined;
     if (!continuous || ms<0 || ms>2500 || b==null) {
+      walking=undefined;
       if (b==null) cancel("interior");
       close(true);
       return;
@@ -344,7 +357,12 @@ export function strategy(c) {
     segment ??= {...current,...sum()};
     row.ms+=ms; segment.ms+=ms; w.ms+=ms;
     if (current.unseen) w.newMs+=ms;
-    if (db.trial) db.trial.ms+=ms;
+    // Count the approach even on failure. Once nearby, leaving the
+    // observed block ends the link. All other payments keep their own
+    // ground and ledger credit without changing the return estimate.
+    if (walking && !target && b!==walking.block) walking=undefined;
+    const trial=db.plan?.mode==="return"?walking:db.trial;
+    if (trial) trial.ms+=ms;
     if (receipt?.block===b) {
       for (const r of [row,w]) {
         r.xp+=receipt.gain;
@@ -357,7 +375,7 @@ export function strategy(c) {
       row.dry=0;
       segment.xp+=receipt.gain;
       segment.paid++;
-      if (db.trial) db.trial.xp+=receipt.gain;
+      if (trial && (!walking || walking.block===b)) trial.xp+=receipt.gain;
     }
     if (segment.ms>=MINUTE) close();
   }
@@ -386,17 +404,21 @@ export function strategy(c) {
     if (due) {
       close();
       const prior=db.plan;
-      if (prior && db.trial?.ms>0) measureRate(db.plans[prior.mode] ??= {},db.trial.xp,db.trial.ms);
+      const walked=prior?.mode==="return" && Number.isInteger(db.trial?.block) && db.trial.block===prior.block;
+      if (prior && db.trial?.ms>0 && (prior.mode!=="return" || walked))
+        measureRate(db.plans[sampleKey(prior.mode)] ??= {},db.trial.xp,db.trial.ms);
+      walking=undefined;
       if (boundary && w.ms>0) {
         const {ms,xp,paid,low,newMs,visits,retreats,deaths}=w;
         db.last={ms,xp,paid,low,newMs,visits,retreats,deaths,rate:Math.round(hourly(xp,ms)),
           ...(w.obstacles && {obstacles:w.obstacles}),
+          ...(walked && {returnMs:db.trial.ms,returnXp:db.trial.xp}),
           ...(prior && {mode:prior.mode,expected:prior.value})};
         c.emit("strategy-review",db.last);
       }
       if (boundary) db.slot=slot;
-      const walking=walkingCost(track,c.now);
-      const plan=current && w.ms>=MINUTE && opportunity(m,db,pose,walking,state,c.now);
+      const msPerMetre=walkingCost(track,c.now);
+      const plan=current && w.ms>=MINUTE && opportunity(m,db,pose,msPerMetre,state,c.now);
       if (target) cancel("review");
       if (plan) {
         db.plan=plan;
@@ -407,7 +429,7 @@ export function strategy(c) {
         }
         c.emit("field-plan",plan);
       } else delete db.plan;
-      db.trial=plan?{ms:0,xp:0}:undefined;
+      db.trial=plan && plan.mode!=="return"?{ms:0,xp:0}:undefined;
       if (boundary) db.window=windowTotals();
     }
     if (due || tactical && c.now-tactical.at>=15000) tactical=undefined;
@@ -451,5 +473,5 @@ export function strategy(c) {
       local:score,expansion,search:Math.max(0,p.estimate-p.risk),returning:!!target};
     return tactical;
   }
-  return {tick,paid,loss,transfer,direction,intent,cancel,obstruct};
+  return {tick,paid,loss,transfer,direction,intent,cancel,obstruct,selected};
 }

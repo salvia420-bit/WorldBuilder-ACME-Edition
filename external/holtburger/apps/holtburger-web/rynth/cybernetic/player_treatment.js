@@ -125,6 +125,31 @@ export function treatments(c) {
     }
     if (best) return {row:best.row,count,q:best.q};
   }
+  // A charge can disappear with no clear net recovery under attack.
+  // Repeating that treatment risks losing the same time again. Price
+  // one retry including that wait without calling it a skill failure.
+  function spent(row,sent) {
+    const pool=c.stats.vitals[1], wait=c.now-sent;
+    if (!valid(row) || !row.targetedKit || row.role!=="kit" ||
+        !(wait>=3000 && wait<=6000 && pool.current>0 && pool.current<pool.max)) return;
+    const q=estimate(row,true,pool.max-pool.current);
+    if (!(q?.score>0)) return;
+    return {item:key(row),type:row.wcid,at:c.now,wait,sent,hp:pool.current,max:pool.max,
+      floor:q.score*(1800+q.ms)/(1800+q.ms+wait)};
+  }
+  function replacement(prior,known,allowed,early) {
+    const pool=c.stats.vitals[1];
+    if (!prior || !(c.now>=prior.at && c.now-prior.at<=5000 && pool.max===prior.max &&
+        pool.current>0 && pool.current<=prior.hp+1 && pool.current<.52*pool.max)) return;
+    const other=choose(known,1,true,r=>allowed(r) && key(r)!==prior.item);
+    if (!(other?.q.score>prior.floor)) return;
+    if (early) {
+      const a=m.treatment?.profiles?.[key(other.row)]?.urgent, q=other.q;
+      if (!(a?.ok>=1 && a.at<=c.now && c.now-a.at<=2*hour && q.reliability>=.7 &&
+          q.ms<=prior.wait && q.power>=.2*pool.max)) return;
+    }
+    return other;
+  }
   function begin(row,urgent,count=1) {
     const slot=vitalOf(row), pool=c.stats.vitals[slot];
     const q=estimate(row,urgent,pool.max-pool.current);
@@ -275,5 +300,6 @@ export function treatments(c) {
     }
     return Math.round(best);
   }
-  return {remember,estimate,reserve,choose,begin,finish,pack,quotes,preference,reset:()=>{pending=undefined;}};
+  return {remember,estimate,reserve,choose,spent,replacement,begin,finish,pack,quotes,preference,
+    reset:()=>{pending=undefined;}};
 }
