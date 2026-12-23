@@ -2321,6 +2321,22 @@ export function drivePlayer(c) {
         {left:Math.round(100*left),expectedMs:Math.round(remaining)}),...(c.lastPenalty && {vitae:c.lastPenalty})});
     }
   }
+  // Compare health across an immediate change of target in the same
+  // close group. Only the interruption can be inferred from the loss.
+  function lossOnSwitch(locked,surrounded,continuous,health,max) {
+    const start=fight?.crowd;
+    if (!start) return;
+    if (!surrounded || !continuous || start.max!==max || c.now<fight.start ||
+        c.now-fight.start>6000 || combat.kills!==lastKills) {
+      delete fight.crowd;
+      return;
+    }
+    if (locked.guid===fight.guid || fight.challenge || fight.repel ||
+        !(locked.level>0 && locked.level<=1.2*m.level && hp()>=.52 && hp()<=.7)) return;
+    const loss=start.hp-health;
+    if (loss>=.32*max && live.some(p=>p.guid===fight.guid && p.wcid===fight.wcid &&
+        nearbyFoe(p) && p.distance<=12)) return loss;
+  }
   function losing(locked) {
     const age=c.now-fight.start;
     if (locked.targetHp>=0 && locked.targetHp<=1) {
@@ -2502,7 +2518,13 @@ export function drivePlayer(c) {
     if (m.pending && c.now-m.pending.sent<0) settle(false);
     const locked=live.find(p=>p.kind==="creature" && p.guid===combat.locked);
     const group=locked ? groupAt(locked) : 1;
-    study.track(binding()?undefined:locked,group);
+    const surrounded=group>=3 && locked?.wcid && locked.distance<=12 && !escape && !m.pending &&
+      !shop && combat.underAttack() && pose.cellResolved!==false && isOutdoorCell(pose.objCellId) &&
+      isOutdoorCell(locked.objCellId) && live.filter(p=>nearbyFoe(p) && p.distance<=12).length>=3;
+    const switchLoss=lossOnSwitch(locked,surrounded,continuous,health,viewMax);
+    // Preserve the prior exchange's cost. A new lock alone cannot
+    // identify the attacker or establish another failed fight.
+    study.track(binding() || switchLoss ? undefined : locked,group);
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
@@ -2522,6 +2544,7 @@ export function drivePlayer(c) {
     interruptedScouts(locked);
     if (locked && (locked.guid!==lastLock || fight && fight.wcid!==locked.wcid)) {
       fight={...locked,start:c.now,startHp:hp(),probe:!levelOf(locked)};
+      if (surrounded && health<=viewMax) fight.crowd={hp:health,max:viewMax};
       if (canRepel(locked)) {
         fight.repel=true;
         trap.countered=true;
@@ -2584,20 +2607,21 @@ export function drivePlayer(c) {
       study.hitAfter(c.now-3000);
     const caught=failedRest(pose,continuous);
     const outmatched=overmatched(pose,cleared);
-    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || outmatched || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
+    const areaRisk=outmatched || switchLoss;
+    if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || areaRisk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
           threat.distance<6 && combat.underAttack()))) {
       const local=!!(fight && c.now-fight.start>35000 && hp()>=.9 && stam()>=.7 &&
         !isEnvCellId(pose.objCellId) && study.harmlessTimeout(locked));
-      warn(exposedCare || crowdedCare || caught || outmatched ? pose : fight || threat,local);
+      warn(exposedCare || crowdedCare || caught || areaRisk ? pose : fight || threat,local);
       recovery=undefined;
       const timeout=risk && !fight.challenge && !fight.probe && c.now-fight.start>35000 &&
         isEnvCellId(pose.objCellId) && !m.pending && stam()>=.7 &&
         !live.some(p=>p.kind==="creature" && p.distance<=24 && levelOf(p)>1.2*m.level);
-      visits.caution(false,outmatched ? undefined : locked || threat,timeout?study.lockCost(locked,fight.start):undefined);
+      visits.caution(false,areaRisk ? undefined : locked || threat,timeout?study.lockCost(locked,fight.start):undefined);
       model.caution();
       pinned=undefined;
-      escape={until:c.now+15000,from:coord(pose),foe:outmatched?undefined:(fight || threat)?.guid,crowdedCare};
+      escape={until:c.now+15000,from:coord(pose),foe:areaRisk?undefined:(fight || threat)?.guid,crowdedCare};
       if (isOutdoorCell(pose.objCellId) && pose.cellResolved!==false) {
         if (typeof h.s?.entityIsProjectile==="function")
           escape.launches={before:launchCount(h.s),active:recentFlights(h.s)?.length || 0,checks:0};
@@ -2638,7 +2662,7 @@ export function drivePlayer(c) {
         if (fight.finishBy) exchange.remainingMs=Math.max(0,fight.finishBy-c.now);
       }
       fieldPlan.loss();
-      const cause=failed?"challenge":risk ?
+      const cause=switchLoss?"switch":failed?"challenge":risk ?
         (levelOf(locked)>Math.max(m.level+1,1.2*m.level)?"level":"exchange") :
         exposedCare?"treatment":crowdedCare?"crowd":unprotected?"unprotected":caught?"caught":outmatched?"outmatched":
         hp()<.52?"health":stam()<.2?"stamina":"stronger attacker";
@@ -2654,6 +2678,7 @@ export function drivePlayer(c) {
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
+        ...(switchLoss && {loss:switchLoss}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),
         ...(local && {local:true}),...(exchange && {exchange})});
@@ -4177,7 +4202,7 @@ export function drivePlayer(c) {
   }
   // The router still owns movement. A low jump may release a collision
   // at the feet, but never resets the stall clock or extends the walk.
-  function walkHop(pose,leg,g,noTurn=false,boxed=false) {
+  function walkHop(pose,leg,g,noTurn=false,boxed) {
     const pressed=!escape && leg?.escapeStep && pressedScout(pose,g);
     const quiet=!escape && !pressed, owner=escape || g, key=quiet?"walkHop":"flightHop";
     if (quiet && !g.stationary) return;
@@ -4230,7 +4255,7 @@ export function drivePlayer(c) {
     delete owner.aligning;
     const reblocked=retry && hopLanding.long;
     if (retry) hopLanding=undefined;
-    const proof={...(boxed && {boxed:true}),...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
+    const proof={...(boxed && {boxed:true,boxReason:boxed}),...(aligning && {alignedMs:c.now-aligning.at}),...(retry && {retry:true}),
       ...(reblocked && {reblocked:true}),...(noTurn && {noTurn:true})};
     if (!clearHop(h.s,feet,leg,live,quiet,!quiet && heldUnderFire(),proof)) {
       emit(event,{clear:false,...proof});
@@ -4535,8 +4560,16 @@ export function drivePlayer(c) {
             escape.firstStop.leg===remaining[0] && c.now-escape.firstStop.at<=4100) {
           if (escape.hop?.step===remaining[0] && c.now-escape.hop.at<1000) return;
           const close=live.filter(p=>nearbyFoe(p) && p.distance<=12);
-          if (close.length>=3 && close.some(p=>levelOf(p)>Math.max(m.level+1,1.2*m.level)) &&
-              walkHop(pose,remaining[0],g,false,true)) return;
+          if (close.length>=3) {
+            // A group can overwhelm the player even when each opponent
+            // looks manageable. Count a drop from the best health seen
+            // during this pinned retreat, including after treatment.
+            const r=escape.run;
+            const boxed=close.some(p=>levelOf(p)>Math.max(m.level+1,1.2*m.level)) ? "level" :
+              r?.at===c.now && !escape.moved && r.range<.5 && r.held>=2000 &&
+              r.max>0 && r.loss>=.2*r.max && hp()<.52 && "loss";
+            if (boxed && walkHop(pose,remaining[0],g,false,boxed)) return;
+          }
         }
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");

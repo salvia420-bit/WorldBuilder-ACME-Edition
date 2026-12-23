@@ -1140,6 +1140,17 @@ export function portalVisits(c) {
       const rec=m.portals[lead.key];
       const returning=advancingReturn(rec) && r.d<lead.initial-18;
       const since=Math.max(lead.at,lead.interrupted ?? lead.at);
+      // A short search can keep circling just outside the range at which
+      // a live portal can be considered. A recent contact-capable sighting
+      // can justify screening one shorter step after a measured loop.
+      const vicinity=db.openings?.[lead.key];
+      if (!rec && !lead.repeat && !lead.fieldSurvey && !lead.inspect && !lead.similar &&
+          !lead.sidestepped && !lead.checks && lead.closest>48 && r.d<=72 &&
+          outdoors(vicinity) && vicinity.triggerAt===vicinity.at && vicinity.inactiveAt==null &&
+          vicinity.at<=c.now && c.now-vicinity.at<=60000 && c.now-since>=12000 &&
+          c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
+          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
+          c.lastPenalty===0 && m.vitae===0 && !m.pending) r.viewSince=since;
       if ((r.retraceSince!=null || returning || advanced) && !lead.sidestepped && !lead.checks &&
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&

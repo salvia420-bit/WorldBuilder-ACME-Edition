@@ -1262,6 +1262,26 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer-cost;
   }
+  // Share the existing limit on extra headings and all ordinary safety
+  // checks. Far from an entrance, sidestep only on familiar ground.
+  // Close to it, a shorter leg must end in the observation band.
+  function offsetStep(from,near) {
+    const turns=context.offsetSteps?.(from);
+    if (!turns) return;
+    let selected,value=-Infinity;
+    for (const g of turns) {
+      if (g.relief || g.emptySearch || g.streetStep || g.departure || g.frontier ||
+          !near && !knownBlock(map,landblockOf(g.objCellId)) || m.visits[tileOf(g)]>now-90000) continue;
+      const point=permitted(g);
+      if (!point) continue;
+      const [a,b]=point, d=gap(a,b), gain=before-d;
+      if (!(Math.hypot(x-a,y-b)<=36.01) || onTrail(a,b)) continue;
+      if (near ? !(d>=24 && d<=48 && gain>=8) : gain< -36) continue;
+      const score=near ? gain : gain+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+      if (score>value) {selected=g;value=score;}
+    }
+    return selected;
+  }
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
@@ -1273,22 +1293,30 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       // Check between them only if the ordinary side steps all failed.
       const refine=!alternate && approachTurn && !lead.inspect && detail?.gain<=12 &&
         !choice.relief && !choice.emptySearch && !choice.departure && !choice.streetStep &&
-        context.offsetSteps?.(choice);
-      if (refine) for (const g of refine) {
-        if (g.relief || g.emptySearch || g.streetStep || g.departure || g.frontier ||
-            !knownBlock(map,landblockOf(g.objCellId)) || m.visits[tileOf(g)]>now-90000) continue;
-        const point=permitted(g);
-        if (!point) continue;
-        const [a,b]=point, gain=before-gap(a,b);
-        if (Math.hypot(x-a,y-b)>36.01 || gain< -36 || onTrail(a,b)) continue;
-        const score=gain+Math.max(-10,Math.min(10,(g.score || 0)*.3));
-        if (score>sideScore) {alternate=g;sideScore=score;}
-      }
+        offsetStep(choice,false);
+      if (refine) alternate=refine;
       if (alternate) {
         choice=alternate;
         detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
           changed:choice!==first,retrace:true,circuit:true,...(refine && {offset:true})};
       }
+    }
+  }
+  // A full step can take the walker out of sight, then the next one
+  // brings it back to the same spot. Only consider a shorter step
+  // into viewing range when ordinary headings made no headway.
+  if (lead?.viewSince>=0 && lead.key && !lead.repeat && !lead.continuing && !lead.transfer &&
+      !lead.inspect && !lead.supplier && !lead.fieldReturn && !lead.allowance && !bend && !line &&
+      before>48 && before<=72 && !detail?.crossing &&
+      (!choice || detail.gain<8 && gap(...position(choice))>48) &&
+      first.kind==="scout" && !first.relief && !first.emptySearch && !first.streetStep && !first.departure &&
+      context.offsetSteps && walkedCircuit(track,now,Math.max(lead.viewSince,m.metrics?.lastXpMs || 0),x,y)) {
+    const closer=offsetStep(first,true);
+    if (closer) {
+      const d=gap(...position(closer));
+      choice=closer;
+      detail={entrance:lead.key,gain:Math.round(before-d),changed:true,retrace:true,circuit:true,
+        offset:true,viewStep:Math.round(d)};
     }
   }
   if (!choice) return first;

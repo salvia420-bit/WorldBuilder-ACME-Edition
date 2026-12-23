@@ -23396,6 +23396,7 @@ test("a group pinning the same feet can prompt one checked hop on the first stal
     assert.deepEqual(jumps,tried?[.01]:[],mode);
     const accepted=events.filter(e=>e.type==="escape-hop" && e.boxed && e.sent);
     assert.equal(accepted.length,+(mode==="sent"),mode);
+    if (mode==="sent") assert.equal(accepted[0].boxReason,"level");
     if (mode==="roof" || mode==="turning") {
       // A closed first arc or an unsettled facing consumes no jump.
       const second=c.bot.router.route[0];
@@ -31358,6 +31359,311 @@ test("a street deferral stops the matching approach clock once and leaves the or
     }
     assert.deepEqual([m.portalFacts,m.discovery.openings,m.portals,m.places[key]],before);
     assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a short search needs fresh trigger evidence and uninterrupted time before considering a viewing step",()=>{
+  for (const mode of ["clear","already used","walked up","no trigger","old","inactive","penalty","unclear","refreshed",
+      "hit","busy","combat","tired","gap","late","early","far","denied","unknown","height","lost"]) {
+    const {c,pose,now,step,record,key,calls,events,memory:m}=searchField(0,mode==="far"?77:64);
+    record.at=record.triggerAt=now-2000;
+    m.portalFacts[key].at=record.at;
+    step(now);
+    const v=c.voyages;
+    const direction=()=>v.direction(pose,[],c.interactions.model.eligibleOpening);
+    assert.equal(v.searchKey(),key,mode);
+    const n=mode==="early"?12:mode==="late"?71:19;
+    for (let i=1;i<=n;i++) {
+      c.now=now+1000*i;
+      if (mode==="gap" && i>n-6 && i<n) continue;
+      if (mode==="busy" && i===n) m.pending={kind:"equip"};
+      if (mode==="already used" && i===2) c.goal.frontier={entrance:key,retrace:true};
+      if (mode==="walked up" && i===3)
+        v.checkOpening({...record,kind:"portal",guid:77,distance:46,at:c.now},key,"company");
+      if (mode==="unclear" && i===n) pose.cellResolved=false;
+      const late=i>n-6;
+      v.observe(pose,mode==="hit" && late?.91:1,mode==="tired" && late?.62:1,!(mode==="combat" && late));
+    }
+    if (mode==="no trigger") delete record.triggerAt;
+    if (mode==="old") record.triggerAt=record.at=c.now-60001;
+    if (mode==="inactive") record.inactiveAt=c.now-1000;
+    if (mode==="penalty") m.vitae=5;
+    if (mode==="denied") m.portalDenials={[key]:{at:c.now,reason:"quest-required"}};
+    if (mode==="unknown") delete m.portalFacts[key];
+    if (mode==="height") record.z+=64;
+    if (mode==="lost") delete m.discovery.openings[key];
+    if (mode==="refreshed") record.at=c.now;
+    const lead=direction();
+    assert.equal(lead?.viewSince,mode==="clear"?now+1000:undefined,mode+JSON.stringify(lead));
+    if (mode==="clear") {
+      c.goal.frontier={entrance:key,retrace:true,viewStep:33};
+      c.now+=1000;
+      v.observe(pose,1,1,true);
+      assert.equal(direction()?.viewSince,undefined);
+      c.now=now+91000;
+      assert.equal(direction(),undefined);
+      const end=events.find(e=>e.type==="entrance-search-end");
+      assert.equal(end.reason,"stalled");
+      assert.equal(end.duration,91000);
+    }
+    assert.deepEqual(calls,[]);
+    assert.equal(m.portals[key],undefined);
+    c.detach();
+  }
+});
+
+test("a full loop outside approach range can try a clear viewing step without permission to touch the portal",async()=>{
+  const {fieldRoutes}=await import("../rynth/cybernetic/terrain.js");
+  for (const mode of ["circle","no heading","forward","no loop","time gap","fresh","payment","used","guide",
+      "close","far","paid","transfer","survey","supply","recovery","unresolved","blocked","wait","recent",
+      "occupied","warning","approach","danger","long","short","interaction","wall","slope","narrow","stale"]) {
+    const {m,pose,now}=openMargins(),[x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const d=mode==="close"?48:mode==="far"?73:64;
+    const lead={key:"observed",repeat:false,x:x-d,y,d,viewSince:now-18000};
+    const back={...pose,kind:"scout",y:pose.y+54,bearing:Math.PI/2,score:8,distance:54};
+    const options=[back],a=interruptedApproaches();
+    const track=Array.from({length:13},(_,i)=>({at:now-12000+i*1000,xy:[x,y+8*Math.min(i,12-i)]}));
+    if (mode==="forward") options.push({...pose,kind:"scout",x:pose.x-27,score:2});
+    if (mode==="no heading") delete back.bearing;
+    if (mode==="no loop") track.splice(0,6);
+    if (mode==="time gap") track[8].at-=8000;
+    if (mode==="fresh") lead.viewSince=now-11000;
+    if (mode==="payment") m.metrics.lastXpMs=now-6000;
+    if (mode==="used") delete lead.viewSince;
+    if (mode==="guide") lead.fieldReturn=true;
+    if (mode==="paid") lead.repeat=true;
+    if (mode==="transfer") lead.transfer=true;
+    if (mode==="survey") lead.allowance=10000;
+    if (mode==="supply") lead.supplier=true;
+    if (mode==="recovery") lead.continuing=true;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="wait") a.offsetSteps(now-14000,pose,back,()=>[]);
+    let calls=0,extra;
+    const refine=points=>{
+      calls++;
+      assert.ok(points.length<=12);
+      extra={...points[2],kind:"scout",distance:36,score:3};
+      if (mode==="recent") m.visits[tile(extra)]=now-12000;
+      if (mode==="occupied") extra.guid=777;
+      if (mode==="warning") m.danger[tile(extra)]=now+1000;
+      if (mode==="approach") extra.hazard=true;
+      if (mode==="long") extra.x-=2;
+      if (mode==="short") extra.x+=23;
+      if (mode==="interaction") extra.interaction=true;
+      if (mode==="narrow") extra.narrow=true;
+      if (mode==="stale") extra.frontier={entrance:"old"};
+      const walls=mode==="wall"?[[[x-10,y-8],[x-10,y+8]]]:[];
+      const height=mode==="slope"?u=>4*u:()=>4;
+      return fieldRoutes([extra],pose,height,walls,null,null,undefined,{strict:true});
+    };
+    const offsetSteps=g=>a.offsetSteps(now,pose,g,refine);
+    const threat=mode==="danger"?[{...pose,x:pose.x-59}]:[];
+    const before=structuredClone(lead);
+    const result=frontierChoice(back,options,m,pose,now,g=>mode!=="blocked" || g!==extra,
+      lead,undefined,threat,{track,offsetSteps});
+    assert.equal(result,mode==="circle"?extra:mode==="forward"?options[1]:back,mode);
+    assert.deepEqual(lead,before);
+    assert.equal(!!result.frontier?.viewStep,mode==="circle",mode);
+    if (mode==="circle") {
+      assert.equal(result.kind,"scout");
+      assert.equal(result.frontier.entrance,lead.key);
+      assert.equal(result.frontier.retrace,true);
+      assert.ok(result.frontier.viewStep>=24 && result.frontier.viewStep<=48);
+      assert.equal(offsetSteps(back),undefined);
+    }
+    const sampled=["circle","blocked","recent","occupied","warning","approach","danger",
+      "long","short","interaction","wall","slope","narrow","stale"].includes(mode);
+    assert.equal(calls,+sampled,mode);
+  }
+});
+
+test("a pinned group can justify one early jump check by observed health loss at any creature level",()=>{
+  for (const mode of ["loss","healed","boundary","refused","mild","recovered","moved","lost pressure","few",
+      "capacity","gap","thin","turning","airborne","no clearance","portal","busy","cooldown","fatigued","unknown load"]) {
+    const rows={};
+    for (let i=1;i<=3;i++) rows[i]={name:String(i),flags:20,wcid:441+i,level:9,distance:i*2};
+    const {c,h,combat,events,step,memory:m}=scene(rows);
+    const {s}=flightFixture(),pose=h.snap.pose,jumps=[],health=c.stats.vitals[1];
+    pose.cellResolved=true;
+    s.terrainHeightAt=()=>1;
+    s.canJumpNow=()=>true;
+    Object.assign(h,{s,TryGetBurden:()=>mode==="unknown load"?undefined:100,
+      Jump:power=>{jumps.push(power);return mode!=="refused";}});
+    combat.attacker=1;
+    health.current=mode==="healed"?12:48;
+    step(1000);
+    if (mode==="healed" || mode==="recovered") health.current=78;
+    if (mode==="thin") {
+      combat.attacker=undefined;
+      step(2200);
+      combat.attacker=1;
+    }
+    step(2500);
+    const route=c.bot.router.route,leg=route[0];
+    assert.ok(leg.escapeStep,mode);
+    const yaw=Math.atan2(pose.x-leg.x,leg.y-pose.y);
+    h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:mode!=="airborne",landblockId:pose.objCellId,
+      heading:mode==="turning"?yaw+1:yaw});
+    if (mode==="no clearance") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>2.65?{t:.5}:undefined;
+    if (mode==="portal") rows[99]={flags:0x40000,wcid:99,itemType:65536,distance:4};
+    if (mode==="capacity") health.max=99;
+    if (mode==="moved") pose.y+=.8;
+    if (mode==="few") rows[3].distance=19;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="cooldown") m.cooldown.flightHop=7000;
+    if (mode==="fatigued") c.stats.vitals[3].current=35;
+    if (mode==="lost pressure") combat.attacker=undefined;
+    health.current=mode==="mild"?29:mode==="recovered"?52:mode==="boundary"?28:19;
+    step(3500);
+    assert.deepEqual(jumps,[],mode);
+    if (mode==="moved") pose.y-=.8;
+    step(mode==="gap"?5300:4000);
+    const tried=["loss","healed","boundary","refused"].includes(mode);
+    assert.deepEqual(jumps,tried?[.01]:[],mode);
+    const checks=events.filter(e=>e.type==="escape-hop" && e.boxed);
+    assert.equal(checks.length,+(tried || mode==="no clearance" || mode==="portal"),mode);
+    if (mode==="portal") assert.equal(checks[0].obstacle,"nearby");
+    if (checks.length) assert.equal(checks[0].boxReason,"loss",mode);
+    if (tried && mode!=="refused") {
+      assert.equal(c.bot.router.route,route);
+      step(4500);
+      assert.equal(jumps.length,1);
+      assert.equal(m.cooldown.flightHop,124000);
+    }
+    c.detach();
+  }
+});
+
+test("level one melee characters use the same controller with isolated evidence from their own first login",t=>{
+  const root=mkdtempSync(join(tmpdir(),"fresh-players-"));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  let clock=40000;
+  t.mock.method(Date,"now",()=>clock);
+  function play(i,resume=false) {
+    const credentials={...login,name:"Player "+i};
+    const {id,digest}=playerProfile(world,credentials);
+    if (!resume) createCampaign(root,id,{profile:digest,variant:"player"});
+    const store=new Store(root,id);
+    let c;
+    try {
+      store.claim(credentials);
+      const rows={}, f=scene(rows), {bot}=f.c;
+      f.c.detach();
+      bot.kernel.status={looted:0};bot.kernel.aux.slots=[];
+      const attributes={};
+      for (const k of [1,2,3,4,5,6]) {
+        const base=[1,3,4].includes(k)?100:10;
+        attributes[k]={base,current:base,ranks:0};
+      }
+      const stats={level:1,totalXp:0,unspentXp:0,attributes,skills:{},
+        vitals:{1:{current:15,max:15},3:{current:25,max:25},5:{current:10,max:10}}};
+      let tick;
+      const {host:h,combat}=bot;
+      combat.mode=2;
+      Object.assign(h,{GetPlayerId:()=>55+i,onTick:fn=>tick=fn,onEvent:()=>{},
+        TryGetPlayerStats:()=>stats,TryGetKnownSpells:()=>[],TryGetSkillCredits:()=>0});
+      h.snap.pose.objCellId=(0x30100001+i*65536)>>>0;
+      const experience=store.playerExperience("test");
+      c=installController(bot,{...store.config,memory:store.memory,experience});
+      const m=c.memory,earned=30+i,kind=6000+i;
+      const advance=()=>{clock+=500;tick();};
+      if (resume) {
+        assert.equal(m.firstLevel,1);
+        assert.equal(m.lastXp,earned);
+        assert.equal(m.metrics.kills,1);
+        assert.equal(m.types[kind].level,1);
+        assert.equal(m.types[6000+1-i],undefined);
+        return;
+      }
+      assert.equal(m.experience.count,0);
+      assert.equal(m.metrics.kills,0);
+      for (const field of ["places","seen","quests","types","vendors","portals","portalFacts","sites"])
+        assert.deepEqual(Object.keys(m[field] || {}),[],field);
+      assert.equal(m.sanctuary,undefined);
+      advance();
+      bot.kernel.aux.slots[0].tick();
+      assert.equal(m.level,1);
+      assert.equal(m.firstLevel,1);
+      assert.equal(m.initialXp,0);
+      assert.equal(m.metrics.xp,0);
+      assert.equal(c.goal?.kind,"scout");
+      assert.ok(bot.router.route.length);
+      c.finish("interrupted");
+      const target=300+i;
+      rows[target]={name:"Encounter "+i,flags:20,itemType:16,wcid:kind,level:1,distance:2};
+      advance();
+      assert.equal(combat.allowTarget(target,2),true);
+      assert.equal(m.types[kind]?.level,1);
+      assert.equal(m.types[6000+1-i],undefined);
+      combat.locked=target;
+      advance();
+      combat.kills=1;combat.lastKillGuid=target;combat.locked=0;
+      delete rows[target];
+      stats.totalXp=earned;
+      advance();
+      const result=c.sample();
+      assert.deepEqual(result.events.filter(e=>e.type==="error"),[]);
+      assert.equal(m.metrics.xp,earned);
+      assert.equal(m.metrics.kills,1);
+      assert.ok(result.events.some(e=>e.type==="combat-yield" && e.wcid===kind && e.gain===earned));
+      store.save(result,true);
+      return id;
+    } finally {
+      c?.dispose();
+      store.release();store.db.close();
+    }
+  }
+  assert.notEqual(play(0),play(1));
+  play(0,true);
+  play(1,true);
+});
+
+test("switching live targets cannot hide a sudden group health loss or blame the new opponent",()=>{
+  for (const mode of ["switch","same type","boundary","minor","pair","spread","no pressure","gap",
+      "new maximum","win","settled","missing","distant","earlier break","replacement","long"]) {
+    const rows={};
+    for (let i=1;i<=(mode==="pair"?2:4);i++)
+      rows[i]={name:String(i),flags:20,wcid:mode==="same type"?492:490+i,level:13,distance:1+i};
+    const {c,combat,memory:m,events,retreated,h}=scene(rows);
+    combat.locked=1;
+    combat.mode=2;
+    combat.attacker=1;
+    const health=c.stats.vitals[1], pose=h.snap.pose;
+    pose.cellResolved=true;
+    const tick=(t,hp,continuous=true)=>{
+      c.now=m.elapsed=t;
+      health.current=hp;
+      c.observe({continuous});
+    };
+    const last=mode==="long"?8500:4500;
+    tick(1000,96);
+    if (mode==="earlier break") combat.attacker=undefined;
+    tick(2000,89);
+    combat.attacker=1;
+    for (let t=3000;t<last;t+=1000) tick(t,88);
+    assert.equal(retreated(),false,mode);
+    if (mode==="new maximum") health.max=108;
+    if (mode==="win") {combat.kills=1;combat.lastKillGuid=1;}
+    if (mode==="no pressure") combat.attacker=undefined;
+    if (mode==="spread") rows[3].distance=rows[4].distance=27;
+    if (mode==="missing") delete rows[1];
+    if (mode==="replacement") rows[1].wcid=790;
+    if (mode==="distant") rows[2].distance=27;
+    if (mode==="settled") pose.cellResolved=false;
+    combat.locked=2;
+    tick(last,mode==="minor"?65:mode==="boundary"?64:58,mode!=="gap");
+    const triggered=["switch","same type","boundary"].includes(mode);
+    assert.equal(retreated(),triggered,mode);
+    if (triggered) {
+      const ev=events.filter(e=>e.type==="retreat");
+      assert.equal(ev.length,1);
+      assert.equal(ev[0].cause,"switch");
+      assert.equal(ev[0].loss,mode==="boundary"?32:38);
+      assert.equal(m.cooldown["risk:"+rows[2].wcid],undefined);
+      assert.ok(m.danger[tile(pose)]>c.now);
+      if (mode!=="same type") assert.equal(m.encounters.profiles[rows[2].wcid+"/2"],undefined);
+    }
     c.detach();
   }
 });
