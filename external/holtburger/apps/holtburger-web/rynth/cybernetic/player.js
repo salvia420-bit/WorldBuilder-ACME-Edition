@@ -23,7 +23,7 @@ import { challengeRange, challengeFor, canAssess, recoveryChallenge, recoveryInq
 import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
-import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonRoom, spellbook, waitingLesson } from "./player_book.js";
+import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonReserve, lessonRoom, spellbook, studyWaits, waitingLesson } from "./player_book.js";
 import { castingDrop, magicPractice } from "./player_magic.js";
 import { skillTraining } from "./player_training.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
@@ -102,6 +102,8 @@ export function drivePlayer(c) {
   const inspectCarried=packInspector(h);
   const care=treatments(c);
   let studyAfter=c.now+60000;
+  const scrolls=studyWaits(c);
+  let inspectStacksUntil=0;
   const practice=c.practice=magicPractice(c,book,issue,request);
   const armor=armorTrial(c,issue);
   const passage=playerPassage(c);
@@ -348,7 +350,7 @@ export function drivePlayer(c) {
       staminaDoses:stock.staminaDoses};
   };
   c.measuredReserve=()=>care.reserve(known,row=>!blocked("heal:"+row.guid));
-  c.clearForReturnTurn=()=>readPenalty()===c.lastPenalty &&
+  c.clearForReturnTurn=()=>hp()>=.98 && stam()>=.8 && readPenalty()===c.lastPenalty &&
     !live.some(p=>p.kind==="creature" && p.distance<=48);
   function warn(p,local=false) {
     if (!p) return;
@@ -910,7 +912,8 @@ export function drivePlayer(c) {
     known.clear();
     stock=supplyStock();
     carriedHealth=carriedStamina=false;
-    const combining=h.MergeStacks && h.has?.("MergeStacks")!==false && packRoom()?.freeItemSlots<=12;
+    const combining=h.MergeStacks && h.has?.("MergeStacks")!==false &&
+      (packRoom()?.freeItemSlots<=12 || c.now<inspectStacksUntil);
     // A long pack can take over a minute to appraise after login. Let
     // the client's healer flag order requests, never certify a charge.
     let candidate, priority=0;
@@ -940,6 +943,7 @@ export function drivePlayer(c) {
       }
     }
     if (priority>=2) request(candidate);
+    scrolls.review(items,known);
     // Use the current pack, even when the last charge just disappeared.
     // Neither price applies to an active lock or close defence.
     if (outdoorFoes.length && freePull() && !rest) {
@@ -1710,7 +1714,7 @@ export function drivePlayer(c) {
       if (reserveOnly && c.now>=expectedUntil && !social.lootTask()) {
         if (sample!==e || sample==null) {
           if (blocked("lessonSearch") || !book.entries.size || hp()<.95 || stam()<.7 ||
-              !model.nearbyFind(g) || !lessonRoom(h,items,known,c.pack().free,blocked)) {
+              !model.nearbyFind(g) || !lessonRoom(h,items,known,c.pack().free,blocked,scrolls)) {
             if (!passed.has(e)) { passed.add(e); emit("search-reserve"); }
             return false;
           }
@@ -1795,7 +1799,7 @@ export function drivePlayer(c) {
       if (wanted!=null) return wanted?"pickup":"skip";
       const type=h.TryGetObjectIntProperty(guid,1);
       if (type===0x2000)
-        return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked);
+        return lessonDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,blocked,scrolls);
       if (type===0x1000)
         return materials.drop(c.now,guid,h.TryGetPlayerInventory(),room);
       if (type===0x8000)
@@ -1911,7 +1915,7 @@ export function drivePlayer(c) {
     if (p.kind==="study") {
       if (Array.isArray(items)) p.retained=items.some(i=>i.guid===p.guid && i.wcid===p.wcid);
       if (ok) book.refresh();
-      else delayLesson(m.cooldown,p,c.now);
+      else delayLesson(m.cooldown,p,c.now,scrolls);
     }
     practice.result(p,ok);
     training.result(p,ok);
@@ -3030,7 +3034,7 @@ export function drivePlayer(c) {
       }
       if (share && !order) supplyEnquiry();
       if (spare && written && !order && !stats.orders && !blocked("marketLesson")) {
-        const lesson=lessonOffer(h,v,items,known,c.stats,pack,money,shop,blocked,due,m.magic,c.now);
+        const lesson=lessonOffer(h,v,items,known,c.stats,pack,money,shop,blocked,due,m.magic,c.now,scrolls);
         const ask=lesson?.sample;
         if (ask) {
           const {item,...quote}=ask;
@@ -3346,7 +3350,7 @@ export function drivePlayer(c) {
             !social.seeking() && !social.lootTask() && safeEnquiry(p) && balance(h,items,0)>0 &&
             (!blocked("marketMaterials") && materials.interested(c.now,items,c.pack()) ||
              !blocked("marketLesson") && lessonInterest(c.pack(),m.magic,c.now) &&
-             lessonRoom(h,items,known,c.pack().free,blocked)));
+             lessonRoom(h,items,known,c.pack().free,blocked,scrolls)));
           const v=m.vendors[key];
           // A street geometry refusal before the first step spends no
           // travel. Permit one different unopened stall on the same clock.
@@ -4743,9 +4747,11 @@ export function drivePlayer(c) {
     const {main,free}=c.pack();
     if (recovering && (main!==0 || !Number.isSafeInteger(free) || roomForDrops(free))) return false;
     stackAfter=c.now+15000;
+    const reserve=lessonReserve(h,items,known,free,blocked,scrolls);
+    inspectStacksUntil=reserve>12 ? stackAfter:0;
     const active=model.active();
     const order=stackPlan(items,known,free,
-      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked);
+      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked,reserve);
     if (!order) return false;
     issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
     return true;
@@ -4841,7 +4847,7 @@ export function drivePlayer(c) {
     if (mode===1 && c.now>=studyAfter && quietLesson() && !social.lootTask() && h.UseObject) {
       studyAfter=c.now+30000;
       const lesson=lessonFromPack(h,items,known,c.stats,
-        i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked);
+        i=>model.active().some(t=>t.wanted.includes(i.wcid)),blocked,scrolls);
       if (lesson) return issue(lesson,()=>h.UseObject(lesson.guid));
     }
     if (mode===1 && consolidate()) return;
@@ -4857,11 +4863,13 @@ export function drivePlayer(c) {
     } else if (freeWalk && g.kind==="scout" && isFreeWalk(g) && !g.checkedIngredients &&
         !g.issued && !g.outing && !g.relief && !g.departure && !g.forSupplies && !g.frontier?.entrance &&
         !g.frontier?.fieldReturn && !m.discovery.outing && !loading && !preparing &&
-        !blocked("market") && !blocked("marketMaterials") && !blocked("materialWalk") &&
-        live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) && ingredientStop(p,pose))) {
+        !blocked("market") && !blocked("marketMaterials") &&
+        live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) &&
+          (g.frontier?.materials ? merchants.active(objectKey(p)):!blocked("materialWalk")) &&
+          ingredientStop(p,pose))) {
       // A card or the first inventory appraisal may arrive after the
-      // walk starts. Reconsider once. The same seller still has to win
-      // the normal choice before the current walk can be interrupted.
+      // walk starts. During a search only its own seller can do this
+      // on the original clock. Reconsider once and rank normally.
       g.checkedIngredients=true;
       choose(pose,"ingredients");
     }

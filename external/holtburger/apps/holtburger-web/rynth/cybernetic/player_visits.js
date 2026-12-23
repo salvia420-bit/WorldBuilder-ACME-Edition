@@ -1026,9 +1026,9 @@ export function portalVisits(c) {
     const p=lead?.inspect && m.discovery.openings?.[lead.key];
     if (p && p.checked===lead.start) p.inspectionSpent=true;
   }
-  function canTurn(returning,sample) {
+  function canTurn(advanced,sample) {
     if (c.lastPenalty===0) return m.vitae===0;
-    return returning && lead.turnPenalty>0 && c.lastPenalty===lead.turnPenalty &&
+    return advanced && lead.turnPenalty>0 && c.lastPenalty===lead.turnPenalty &&
       m.vitae===lead.turnPenalty && sample.hp>=.98 && m.recoveringSince==null &&
       c.pack?.().kitUses>=12 && c.clearForReturnTurn?.();
   }
@@ -1116,23 +1116,28 @@ export function portalVisits(c) {
       // distant untried approach. Preserve the original stall clock,
       // inspection, price and budget even if the new leg goes nowhere.
       const sample=lead.reading;
-      if (lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] && !r.allowance &&
+      const scouting=lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] && !r.allowance &&
           m.portalFacts[r.key].at===lead.appraised && !lead.sidestepped && !lead.checks &&
           !lead.defending && lead.closest>144 && lead.scoutMs>=12000 && c.now-lead.at<=70000 &&
-          c.now-lead.start+20000<lead.budget && c.lastPenalty===0 && m.vitae===0 &&
-          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending)
-        r.retraceSince=lead.at;
+          c.now-lead.start+20000<lead.budget && sample?.at===c.now && sample.quiet &&
+          sample.hp>=.95 && sample.stamina>=.8 && !m.pending;
+      if (scouting && c.lastPenalty===0 && m.vitae===0) r.retraceSince=lead.at;
+      // At a stable mild penalty require a real advance and the entire
+      // measured circuit. A reversal alone cannot change the heading.
+      const advanced=scouting && lead.turnPenalty>0 && lead.turnPenalty<=5 &&
+        r.d<=lead.initial-36 && lead.best<=lead.initial-36 && !lead.combatMs &&
+        m.metrics.lastXpMs<=lead.start && m.cooldown.examineArea===lead.start+600000;
       // Only a continuing search in good standing can price a circuit.
       // Include an already productive return, with the same trip and
       // receipt, only after real progress. A transfer cannot qualify.
       const rec=m.portals[lead.key];
       const returning=advancingReturn(rec) && r.d<lead.initial-18;
       const since=Math.max(lead.at,lead.interrupted ?? lead.at);
-      if ((r.retraceSince!=null || returning) && !lead.sidestepped && !lead.checks &&
+      if ((r.retraceSince!=null || returning || advanced) && !lead.sidestepped && !lead.checks &&
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
           sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending &&
-          canTurn(returning,sample)) {
+          canTurn(returning || advanced,sample)) {
         r.circuitSince=since;
         r.bestGap=lead.best;
       }
@@ -1222,9 +1227,9 @@ export function portalVisits(c) {
       ...(!best.repeat && !best.allowance && best.d>144 &&
         {opening:db.openings[best.key],appraised:m.portalFacts[best.key].at,scoutMs:0}),
       ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
-      // Only a paid return already justified at this penalty can
-      // change course under it. Never upgrade a survey or transfer.
-      ...(best.repeat && !best.transfer && !best.allowance && c.lastPenalty>0 &&
+      // Remember the original penalty. Never upgrade a survey or transfer.
+      ...(!best.transfer && !best.allowance && c.lastPenalty>0 &&
+        (best.repeat || !best.similar && best.d>144 && c.lastPenalty<=5) &&
         m.vitae===c.lastPenalty && {turnPenalty:c.lastPenalty}),
       ...(best.inspect && {inspect:true}),
       outside:outdoorRate(),

@@ -6,11 +6,44 @@ import { inspectItem, supplyTarget } from "./player_policy.js";
 import { vendorPurchasePrice } from "../../plugins/commerce_logic.js";
 
 // A silent study timeout does not imply a permanent skill restriction.
-// Keep the item and the normal retry. Only this exact attempt can defer
-// a carried lesson while looking for one different lesson.
+// A confirmed lack of training can explain a longer wait for the same
+// item. This never changes the normal retry, funds a rank or grants use.
+export function studyWaits(c) {
+  const m=c.memory;
+  const untrained=id=>{
+    const state=c.stats?.skills?.[id]?.training;
+    return state===0 || state===1;
+  };
+  const current=row=>Number.isSafeInteger(row?.at) && row.at>=0 && row.at<=c.now &&
+    c.now-row.at<7200000 && Number.isSafeInteger(row.skill) && row.skill>0 && untrained(row.skill);
+  function held(i,id) {
+    return !!m.training?.unread?.some(row=>row?.guid===i.guid && row.wcid===i.wcid &&
+      row.id===id && current(row));
+  }
+  function record(p) {
+    if (!Number.isSafeInteger(p.sent) || !Number.isSafeInteger(c.now) || !untrained(p.untrained)) return;
+    const db=m.training ??= {};
+    const rows=(db.unread || []).filter(r=>current(r) && r.guid!==p.guid && r.id!==p.id);
+    rows.push({guid:p.guid,wcid:p.wcid,id:p.id,skill:p.untrained,at:c.now});
+    db.unread=rows.slice(-8);
+  }
+  function review(items,known) {
+    const rows=m.training?.unread;
+    if (!rows?.length) return;
+    for (let n=rows.length-1;n>=0;n--) {
+      const r=rows[n];
+      if (!current(r) || !items.some(i=>i.guid===r.guid && i.wcid===r.wcid && i.itemType===0x2000 &&
+          !i.equipMask && !i.attuned && !i.bonded && !(i.stackSize>1)) ||
+          known.has(r.guid) && known.get(r.guid)?.lesson!==r.id) rows.splice(n,1);
+    }
+    if (!rows.length) delete m.training.unread;
+  }
+  return {held,record,review};
+}
+
 const waitingKey=(i,id)=>"study-wait:"+i.guid+":"+i.wcid+":"+id;
 const limitedKey=(i,id)=>"study-limit:"+i.guid+":"+i.wcid+":"+id;
-export function delayLesson(cooldown,p,now) {
+export function delayLesson(cooldown,p,now,waits) {
   if (p.interrupted) return;
   const until=now+1800000;
   cooldown[p.key]=until;
@@ -19,16 +52,18 @@ export function delayLesson(cooldown,p,now) {
       p.sent>=0 && now-p.sent>9000 && now-p.sent<=12000) {
     cooldown[waitingKey(p,p.id)]=until;
     // Acknowledged use plus a single personal skill shortfall explains
-    // why this particular lesson is still here. Retain no skill label
-    // or requirement, just the same retry deadline on the exact item.
+    // why this particular lesson is still here. Missing training can be
+    // rechecked from the sheet without guessing the required rank.
     const skill=p.studySkill ?? p.untrained;
     if (p.useDone && p.retained && p.studyNotice && p.mentionsSkill &&
-        (p.studySkill==null)!==(p.untrained==null) && Number.isSafeInteger(skill) && skill>0)
+        (p.studySkill==null)!==(p.untrained==null) && Number.isSafeInteger(skill) && skill>0) {
       cooldown[limitedKey(p,p.id)]=until;
+      if (p.untrained!=null) waits?.record(p);
+    }
   }
 }
 
-function lessonSpace(h,items,known,free,blocked) {
+function lessonSpace(h,items,known,free,blocked,waits) {
   if (!(free>=8) || !h.TryGetKnownSpells || h.has?.("GetKnownSpells")===false ||
       !h.CanUseObject || !h.UseObject) return false;
   const ids=h.TryGetKnownSpells();
@@ -42,23 +77,33 @@ function lessonSpace(h,items,known,free,blocked) {
     // Preserve four more slots per waiting lesson. One unexplained
     // timeout is tolerable alone. With several scrolls, every one must
     // have its own live evidence, independent of inventory order.
-    if (waiting.has(a.lesson) || !(free>8+4*(waiting.size+1)) ||
+    const held=waits?.held(i,a.lesson);
+    if (waiting.has(a.lesson) ||
         i.equipMask || i.attuned || i.bonded || i.stackSize>1 ||
         a.flags==null || a.protectedItem && !a.studyOnly ||
-        !blocked?.("study:"+a.lesson) || !blocked(waitingKey(i,a.lesson))) return false;
-    explained &&=blocked(limitedKey(i,a.lesson));
+        !held && (!blocked?.("study:"+a.lesson) || !blocked(waitingKey(i,a.lesson)))) return false;
+    explained &&=held || blocked(limitedKey(i,a.lesson));
     if (waiting.size && !explained) return false;
     waiting.add(a.lesson);
   }
-  return {waiting};
+  return {waiting,minimum:waiting.size?9+4*waiting.size:8};
 }
-export function lessonRoom(h,items,known,free,blocked) {
-  return !!lessonSpace(h,items,known,free,blocked);
+export function lessonRoom(h,items,known,free,blocked,waits) {
+  const space=lessonSpace(h,items,known,free,blocked,waits);
+  return !!space && free>=space.minimum;
 }
 
-export function lessonDrop(h,guid,items,known,stats,free,blocked) {
-  const space=lessonSpace(h,items,known,free,blocked);
-  if (!space) return "skip";
+// Reclaim up to the same reserve used by pickup and trade. Only consider
+// ordinary transfers when a carried, checked lesson explains the gap.
+export function lessonReserve(h,items,known,free,blocked,waits) {
+  if (!Number.isSafeInteger(free) || free<=12 || !items.some(i=>i.itemType===0x2000)) return 12;
+  const space=lessonSpace(h,items,known,free,blocked,waits);
+  return space && free<space.minimum ? space.minimum-1:12;
+}
+
+export function lessonDrop(h,guid,items,known,stats,free,blocked,waits) {
+  const space=lessonSpace(h,items,known,free,blocked,waits);
+  if (!space || free<space.minimum) return "skip";
   const wcid=h.TryGetObjectWcid(guid);
   if (!wcid || h.TryGetObjectIntProperty(guid,1)!==0x2000 ||
       items.some(i=>i.wcid===wcid)) return "skip";
@@ -90,12 +135,12 @@ export function lessonInterest(pack,db,now) {
 // Only from an already open shop. Use ordinary coins, keep a reserve,
 // and remember at most two quotes for the lifetime of this window.
 // An appraisal can identify a lesson without authorizing its use.
-export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db,now) {
+export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db,now,waits) {
   if (v.alternateCurrencyWcid!==0 || !(v.sellMultiplier>0 && Number.isFinite(v.sellMultiplier)) ||
       !Number.isSafeInteger(money) || money<=0 || !h.BuyFromVendor ||
       !(pack.kitUses>=12 && pack.main>=2 && pack.free>8)) return;
-  const space=lessonSpace(h,items,known,pack.free,blocked);
-  if (!space) return;
+  const space=lessonSpace(h,items,known,pack.free,blocked,waits);
+  if (!space || pack.free<space.minimum) return;
   const held=new Set(items.map(i=>i.wcid));
   const {lessons:quotes,inspector}=shop, interested=!space.waiting.size && lessonInterest(pack,db,now);
   const budget=Math.min(money-shop.reserve,interested?money/2:money/20);
@@ -134,12 +179,13 @@ export function lessonOffer(h,v,items,known,stats,pack,money,shop,blocked,due,db
 // a verified lesson and exclude protected or requested objects.
 // Do not look up an unknown spell. Only a changed live spellbook can
 // count as learning it, even when the object disappears.
-export function lessonFromPack(h,items,known,stats,wanted,blocked) {
+export function lessonFromPack(h,items,known,stats,wanted,blocked,waits) {
   if (!h.TryGetKnownSpells || h.has?.("GetKnownSpells")===false || !h.CanUseObject) return;
   for (const i of items) {
     if (i.itemType!==0x2000 || i.equipMask || !i.guid || !i.wcid || i.bonded || i.attuned) continue;
     const row=known.get(i.guid);
-    if (row?.wcid!==i.wcid || !eligibleLesson(row,stats,blocked) || wanted(i)) continue;
+    if (row?.wcid!==i.wcid || !eligibleLesson(row,stats,blocked) ||
+        waits?.held(i,row.lesson) || wanted(i)) continue;
     const ids=h.TryGetKnownSpells();
     if (!Array.isArray(ids) || ids.includes(row.lesson) || h.CanUseObject(i.guid)!==true) continue;
     return {kind:"study",key:"study:"+row.lesson,id:row.lesson,guid:i.guid,wcid:i.wcid};

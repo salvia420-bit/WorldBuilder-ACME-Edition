@@ -30761,3 +30761,304 @@ test("one brief skirmish can interrupt a committed ingredient search without gra
     assert.equal(m.metrics.purchases,0);
   }
 });
+
+test("a personal missing-training receipt spares only the same carried lesson from repeat use",async()=>{
+  const {studyWaits,delayLesson,lessonFromPack,lessonRoom,lessonReserve,lessonDrop}=await import("../rynth/cybernetic/player_book.js");
+  const end=24000, base=end+1800000, last=end+7200000;
+  for (const mode of ["valid","training zero","other","relog","partial appraisal","no notice","unacknowledged",
+      "absent","late","too soon","conflict","ambiguous","different skill","failure","error","interrupted",
+      "proficiency","trained","changed","replacement","other class","other lesson","removed","expired",
+      "future","stacked","attuned","lost skill","unknown skill","after training"]) {
+    const c={memory:{cooldown:{}},now:end,stats:{skills:{61:{training:mode==="training zero"?0:1}}}};
+    const cd=c.memory.cooldown, key="study:91", blocked=k=>cd[k]>c.now;
+    const p={kind:"study",key,id:91,guid:313,wcid:432,sent:end-9300,useDone:true,retained:true,
+      studyNotice:true,mentionsSkill:true,untrained:61};
+    const i={guid:p.guid,wcid:p.wcid,itemType:0x2000,stackSize:1};
+    const item={lesson:p.id,flags:1,wcid:p.wcid,requirements:[]};
+    const items=[i], known=new Map([[i.guid,item]]);
+    const h={TryGetKnownSpells:()=>[],TryGetObjectWcid:()=>777,TryGetObjectIntProperty:(_,k)=>k===1?0x2000:undefined,
+      TryGetObjectAppraisal:()=>({guid:82,identifySuccess:true,identifyFlags:16,spellBook:[92],
+        properties:{ints:{},strings:{Use:"Read to learn this spell."},bools:{},dids:{}}}),
+      TryGetObjectDescFlags:()=>1,CanUseObject:()=>true,UseObject:()=>assert.fail(),
+      TryGetSpellRecord:()=>assert.fail()};
+    let waits=studyWaits(c);
+    if (mode==="unacknowledged") delete p.useDone;
+    if (mode==="no notice") delete p.studyNotice;
+    if (mode==="absent") p.retained=false;
+    if (mode==="late") p.sent-=3000;
+    if (mode==="too soon") p.sent+=300;
+    if (mode==="conflict") p.studySkill=61;
+    if (mode==="ambiguous") delete p.mentionsSkill;
+    if (mode==="different skill") p.untrained=33;
+    if (mode==="failure") p.refused=true;
+    if (mode==="error") p.errorCode=72;
+    if (mode==="interrupted") p.interrupted=true;
+    if (mode==="proficiency") {delete p.untrained;p.studySkill=61;}
+    if (mode==="trained") c.stats.skills[61].training=2;
+    if (mode==="unknown skill") delete c.stats.skills[61];
+    delayLesson(cd,p,c.now,waits);
+    assert.equal(cd[key],mode==="interrupted"?undefined:base,mode);
+    if (mode==="relog") {
+      c.memory=JSON.parse(JSON.stringify(c.memory));
+      waits=studyWaits(c);
+    }
+    c.now=mode==="expired"?last:last-1;
+    if (mode==="future") c.memory.training.unread[0].at=c.now+1;
+    if (mode==="changed" || mode==="after training") c.stats.skills[61].training=2;
+    if (mode==="lost skill") delete c.stats.skills[61];
+    if (mode==="other") c.stats.skills[9]={training:3};
+    if (mode==="replacement") {known.delete(i.guid);known.set(++i.guid,item);}
+    if (mode==="other class") item.wcid=++i.wcid;
+    if (mode==="other lesson") item.lesson++;
+    if (mode==="stacked") i.stackSize=2;
+    if (mode==="attuned") i.attuned=true;
+    if (mode==="removed") waits.review([],new Map());
+    if (mode==="partial appraisal") waits.review(items,new Map());
+    waits.review(items,known);
+    if (mode==="after training") c.stats.skills[61].training=1;
+    const paused=["valid","training zero","other","relog","partial appraisal"].includes(mode);
+    assert.equal(waits.held(i,item.lesson),paused,mode);
+    assert.equal(lessonRoom(h,items,known,13,blocked,waits),paused,mode);
+    assert.equal(lessonReserve(h,items,known,13,blocked,waits),12,mode);
+    const order=lessonFromPack(h,items,known,c.stats,()=>false,blocked,waits);
+    if (!paused) {
+      if (mode!=="attuned") assert.equal(order?.id,item.lesson,mode);
+      continue;
+    }
+    assert.equal(order,undefined,mode);
+    assert.equal(lessonRoom(h,items,known,12,blocked,waits),false,mode);
+    assert.equal(lessonDrop(h,82,items,known,c.stats,13,blocked,waits),"pickup",mode);
+    assert.equal(lessonDrop(h,82,items,known,c.stats,12,blocked,waits),"skip",mode);
+    c.now=last;
+    assert.equal(lessonFromPack(h,items,known,c.stats,()=>false,blocked,waits).id,91,mode);
+  }
+});
+
+test("an appraised reading backlog justifies exact stack transfers up to its ordinary pickup reserve",async()=>{
+  const {studyWaits,delayLesson,lessonRoom,lessonReserve,lessonFromPack}=await import("../rynth/cybernetic/player_book.js");
+  const {stackPlan,receipt}=await import("../rynth/cybernetic/player_policy.js");
+  const h={TryGetKnownSpells:()=>[],CanUseObject:()=>true,UseObject:()=>assert.fail()};
+  for (const n of [2,3,5,7,8,9]) {
+    const c={memory:{cooldown:{}},stats:{skills:{14:{training:0}}},now:17000};
+    const waits=studyWaits(c), blocked=k=>c.memory.cooldown[k]>c.now;
+    const items=[], known=new Map();
+    for (let j=0;j<n;j++) {
+      const i={guid:80+j,wcid:400+j,itemType:0x2000,stackSize:1};
+      const id=700+j;
+      items.push(i);
+      known.set(i.guid,{lesson:id,flags:1,wcid:i.wcid,requirements:[]});
+      delayLesson(c.memory.cooldown,{kind:"study",key:"study:"+id,id,guid:i.guid,wcid:i.wcid,
+        sent:c.now-9500,useDone:true,retained:true,studyNotice:true,mentionsSkill:true,untrained:14},c.now,waits);
+      c.now+=10000;
+    }
+    c.now+=1800000;
+    assert.equal(c.memory.training.unread.length,Math.min(8,n));
+    const a={guid:40,wcid:34,itemType:32,stackSize:1,maxStackSize:6,flags:1},
+      b={...a,guid:42,stackSize:5,containerId:5};
+    items.push(a,b);
+    for (const i of [a,b]) known.set(i.guid,{...i});
+    const free=8+4*n;
+    const reserve=()=>lessonReserve(h,items,known,free,blocked,waits);
+    if (n>8) {
+      assert.equal(reserve(),12);
+      assert.equal(lessonFromPack(h,items,known,c.stats,()=>false,blocked,waits).id,700);
+      continue;
+    }
+    const plan=(wanted=()=>false,deny=blocked)=>stackPlan(items,known,free,wanted,deny,reserve());
+    assert.equal(reserve(),free);
+    assert.equal(lessonReserve(h,items,known,free+1,blocked,waits),12);
+    assert.equal(lessonRoom(h,items,known,free,blocked,waits),false);
+    assert.equal(lessonRoom(h,items,known,free+1,blocked,waits),true);
+    assert.equal(stackPlan(items,known,free,()=>false,blocked),undefined);
+    const result=plan();
+    assert.equal(result.src,a.guid);
+    assert.equal(result.dst,b.guid);
+    assert.equal(result.amount,1);
+    assert.equal(receipt(result,items),false);
+    assert.equal(receipt(result,[{...b,stackSize:6}]),true);
+    assert.equal(plan(()=>true),undefined);
+    assert.equal(plan(()=>false,k=>k==="merge:34"),undefined);
+    known.get(a.guid).protectedItem=true;
+    assert.equal(plan(),undefined);
+    known.get(a.guid).protectedItem=false;
+    known.get(items[0].guid).protectedItem=true;
+    assert.equal(reserve(),12);
+    assert.equal(plan(),undefined);
+    known.delete(items[0].guid);
+    assert.equal(reserve(),12);
+  }
+});
+
+test("a player following an ingredient lead recognizes that same live seller in mid stride",async t=>{
+  for (const mode of ["met","other seller","no buyer","untrained","unavailable","danger","late","refilled",
+      "low health","no room","changed clock","interrupted","new contact","diverted"]) {
+    const {c,h,m,events,calls,step,pose,rows,seller,key,r,held}=await spellStall(t,"unknown");
+    const live=rows[81], start=30001000;
+    delete rows[81];
+    const view={...pose,x:31};
+    m.sites={};
+    m.discovery ??= {};
+    m.discovery.sellers={[key]:{...seller,view,at:start-40000,distance:20,wcid:live.wcid}};
+    m.metrics.lastXpMs=start-240000;
+    for (let n=0;n<=4;n++) {
+      pose.y=55+n*22;
+      if(c.goal) c.finish("success");
+      step(start+4000*n);
+    }
+    const deadline=m.cooldown.materialWalk;
+    assert.equal(events.filter(e=>e.type==="material-search").length,1,mode+JSON.stringify([c.goal,events.slice(-5)]));
+    assert.ok(c.goal?.frontier?.materials && c.goal.moving,mode+JSON.stringify(c.goal));
+    for(let n=1;n<=4;n++) {
+      pose.x=10+5*n;
+      pose.y=143-28*n;
+      c.finish("success");
+      step(start+16000+n*4500);
+      assert.ok(c.goal?.frontier?.materials && c.goal.moving,mode+JSON.stringify(c.goal));
+    }
+    const errand=c.goal;
+    rows[81]=live;
+    pose.x=32;
+    pose.y=10;
+    if(mode==="other seller") live.wcid++;
+    if(mode==="no buyer") delete h.BuyFromVendor;
+    if(mode==="untrained") Object.values(c.stats.skills)[0].training=1;
+    if(mode==="unavailable") m.cooldown[key]=start+60000;
+    if(mode==="danger") rows[82]={flags:20,wcid:823,distance:27,level:35};
+    if(mode==="refilled") for (const n of new Set(r.components))
+      held.push({guid:500+n,wcid:900+n,stackSize:2,name:"Part "+n,itemType:4096});
+    if(mode==="low health") c.stats.vitals[1].current=86;
+    if(mode==="no room") h.TryGetPackRoom=()=>({freeItemSlots:8,main:{free:1}});
+    if(mode==="changed clock") m.cooldown.materialWalk++;
+    if(mode==="interrupted") errand.frontier={entrance:true};
+    if(mode==="new contact") errand.contact=true;
+    if(mode==="diverted") errand.frontier={fieldReturn:true};
+    const now=start+(mode==="late"?145000:37100);
+    step(now);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+650);
+    const met=mode==="met";
+    assert.equal(!!c.goal?.ingredients,met,mode+JSON.stringify([c.goal,events.slice(-5)]));
+    assert.equal(events.filter(e=>e.type==="material-search").length,1,mode);
+    assert.equal(events.filter(e=>e.kind==="shop" && e.passing && e.ingredients).length,+met,mode);
+    assert.equal(m.cooldown.materialWalk,deadline+(mode==="changed clock"?1:0));
+    assert.deepEqual(calls,[]);
+    if(met) {
+      assert.equal(c.goal.guid,81);
+      Object.assign(pose,{...seller,x:seller.x-1});
+      step(now+2400);
+      assert.deepEqual(calls,[["use",81]]);
+      assert.equal(m.pending?.kind,"shop");
+      assert.equal(m.metrics.purchases,0);
+      // Opening is a separate receipt. Show an ordinary listing only now,
+      // then make the currency change arrive before the complete order.
+      const got=h.TryGetObjectAppraisal, asked=new Set();
+      const stock=[...new Set(r.components)].map((n,j)=>({itemGuid:801+j,wcid:n*11,
+        name:"Part "+n,itemType:0x1000,stackSize:1,value:1,packSlot:false}));
+      Object.assign(h,{
+        TryGetVendorProfile:()=>null,
+        TryGetVendorState:()=>({vendorGuid:81,alternateCurrencyWcid:0,sellMultiplier:1,items:stock}),
+        RequestId:g=>{asked.add(g);return true;},
+        TryGetObjectAppraisal:g=>stock.some(i=>i.itemGuid===g) ?
+          asked.has(g)?{guid:g,identifySuccess:true,properties:{ints:{ItemType:4096}}}:undefined : got(g),
+        BuyFromVendor:(g,order,money)=>!!calls.push(["buy",g,order,money])
+      });
+      m.pending.opened=true;
+      let at=now+2400;
+      while (m.pending?.kind!=="buy" && at<now+13900) step(at+=500);
+      assert.equal(m.pending?.materialSpell,r.id,JSON.stringify([calls,events.slice(-4)]));
+      assert.equal(m.pending.cost,r.components.length);
+      assert.equal(m.pending.units,r.components.length);
+      assert.equal(m.metrics.purchases,0);
+      assert.equal(calls.length,2);
+      assert.deepEqual(calls[1],["buy",81,stock.map(({itemGuid},n)=>({itemGuid,amount:n===2?2:1})),0]);
+      const coins=held.find(i=>i.itemType===64);
+      coins.value-=m.pending.cost;
+      coins.stackSize-=m.pending.cost;
+      const delivery=stock.map(({wcid,name,itemType},n)=>({wcid,name,itemType,guid:1501+n,stackSize:n===2?2:1}));
+      held.push(...delivery.slice(0,-1));
+      step(at+=600);
+      assert.equal(m.metrics.purchases,0);
+      assert.equal(m.pending?.kind,"buy");
+      held.push(delivery.at(-1));
+      step(at+=600);
+      assert.equal(m.metrics.purchases,1);
+      assert.equal(m.vendors[key].lastTrade.materials,5);
+      assert.equal(calls.length,2);
+    }
+    assert.equal(m.metrics.purchases,+met);
+    c.detach();
+  }
+});
+
+test("a mild unchanged penalty still permits one measured loop correction on an advancing untried walk",()=>{
+  for(const mode of ["clear","edge","worse","different","missing","read","transient","camp","low","rest",
+      "tired","hurt","interrupted","contact","notice","replacement","spent","near","not advanced","recovery",
+      "late","short","paid","moving away","unresolved","clock","closed","quest","dead","low during turn"]) {
+    const penalty=mode==="worse"?6:mode==="edge"?5:2;
+    const {step,pose,c,h,now,key,record,memory:m,calls,events}=searchField(penalty,mode==="near"?178:530);
+    const origin={...pose}, v=c.voyages;
+    step(now);
+    if(mode==="worse") {
+      assert.equal(c.goal?.frontier?.entrance,undefined);
+      assert.equal(v.searchKey(),undefined);
+      c.detach();
+      continue;
+    }
+    assert.equal(c.goal?.frontier?.entrance,key,mode+JSON.stringify(c.goal));
+    c.pack=()=>({kitUses:mode==="low"?11:12});
+    const target=testOpeningOffset(origin,mode==="not advanced"?21:48);
+    for (let i=1;i<=(mode==="late"?74:25);i++) {
+      c.now=now+i*1000;
+      if(mode==="transient" && i===5) delete m.vitae;
+      if(mode==="transient" && i===6) m.vitae=c.lastPenalty;
+      if(mode==="spent" && i===18) c.goal.frontier.retrace=true;
+      if(mode==="contact" && i===20)
+        v.checkOpening({...record,at:c.now,kind:"portal",guid:16,distance:42},key,"busy");
+      if(mode==="short" && i>=9 && i<24) c.goal.frontier.entrance="other";
+      if(mode==="short" && i===24) c.goal.frontier.entrance=key;
+      Object.assign(pose,target);
+      if(mode==="unresolved") pose.cellResolved=false;
+      if(mode==="moving away" && i>21) Object.assign(pose,testOpeningOffset(origin,-40));
+      v.observe(pose,mode==="hurt"?.96:1,mode==="tired"?.78:1,mode!=="interrupted" || i!==21);
+    }
+    if(mode==="different") m.vitae=c.lastPenalty=4;
+    if(mode==="missing") delete h.TryGetVitae;
+    if(mode==="read") h.TryGetVitae=()=>.97;
+    if(mode==="camp") c.clearForReturnTurn=()=>false;
+    if(mode==="rest") m.recoveringSince=c.now-10000;
+    if(mode==="notice") m.portalFacts[key].at=c.now;
+    if(mode==="replacement") m.discovery.openings[key]={...record};
+    if(mode==="clock") m.cooldown.examineArea++;
+    if(mode==="closed") m.cooldown[key]=c.now+180000;
+    if(mode==="quest") m.portalFacts[key].requiresQuest=true;
+    if(mode==="dead") m.lossAt=c.now;
+    if(mode==="paid") m.metrics.lastXpMs=c.now-2300;
+    if(mode==="low during turn") c.stats.vitals[1].current=75;
+    const aim=()=>v.direction(pose,[],c.interactions.model.eligibleOpening,mode==="recovery");
+    const r=aim(), yes=["clear","edge"].includes(mode);
+    assert.equal(r?.circuitSince,yes?now+1000:undefined,mode+JSON.stringify(r));
+    assert.equal(r?.retraceSince,undefined,mode);
+    if(yes) {
+      assert.equal(Math.round(r.bestGap),482);
+      const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+      const path=[0,8,16,24,32,40,48,40,32,24,16,8,0].map((dy,i)=>({xy:[x,y+dy],at:c.now+(i-12)*1000}));
+      const back={...pose,kind:"scout",y:pose.y+48};
+      const turn={...pose,kind:"scout",x:pose.x+24,y:pose.y-36};
+      const next=(track,threats=[])=>frontierChoice(back,[back,turn],m,pose,c.now,()=>true,r,undefined,threats,{track});
+      assert.equal(next(path.slice(-8)),back);
+      assert.equal(next(path,[{...turn,y:turn.y-18}]),back);
+      assert.equal(next(path),turn);
+      assert.equal(turn.frontier.circuit,true);
+      assert.equal(turn.frontier.entrance,key);
+      c.goal=turn;
+      c.now+=1000;
+      v.observe(pose,1,1,true);
+      assert.equal(aim()?.circuitSince,undefined);
+      c.now=now+91000;
+      assert.equal(aim(),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});

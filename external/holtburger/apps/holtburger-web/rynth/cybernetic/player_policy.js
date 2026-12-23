@@ -453,8 +453,8 @@ export function partialStack(i) {
     i.stackSize<i.maxStackSize && i.maxStackSize<=0x7fffffff);
 }
 
-export function stackPlan(items,known,free,wanted,blocked) {
-  if (!Number.isSafeInteger(free) || free<0 || free>12) return;
+export function stackPlan(items,known,free,wanted,blocked,reserve=12) {
+  if (!Number.isSafeInteger(free) || free<0 || !Number.isSafeInteger(reserve) || free>reserve) return;
   const smallest=new Map();
   let fallback;
   for (const i of items) {
