@@ -721,7 +721,18 @@ export function portalVisits(c) {
     }
     if (c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key && c.goal.frontier.retrace)
       lead.sidestepped=true;
-    approachDistance(distance(pose,p));
+    const range=distance(pose,p),guard=lead.guard;
+    if (guard) {
+      // A second look needs an actual departure and a fresh return
+      // under the same heading. Waiting in place cannot consume it.
+      if (lead.interrupted===c.now || guard.level!==m.level || guard.penalty!==c.lastPenalty ||
+          !(distance(p,guard)<1) || c.now<guard.at) delete lead.guard;
+      else {
+        if (range>=guard.range+18) guard.far=Math.max(guard.far || 0,range);
+        if (scouting && guard.far>=range+18) guard.returned=true;
+      }
+    }
+    approachDistance(range);
     const reading=lead.reading={at:c.now,defended,hp,stamina,scouting,quiet};
     // Crossing the stamina threshold need not break a recovery streak
     // while health is still returning. Neither vital may have dropped.
@@ -743,7 +754,7 @@ export function portalVisits(c) {
   // Measure only decisions about the live object we set out to find.
   // A room's outdoor viewpoint can be much nearer than its portal.
   // The counters are private to this walk and never change a bid.
-  function checkOpening(p,key,reason="clear") {
+  function checkOpening(p,key,reason="clear",traffic) {
     if (!lead || lead.key!==key || lead.checkedAt===c.now || staleLead() ||
         p?.at!==c.now || p.kind!=="portal" || !p.guid || !p.objCellId ||
         !(p.distance>=0 && p.distance<=(isEnvCellId(p.objCellId)?96:48)) ||
@@ -753,6 +764,25 @@ export function portalVisits(c) {
     const checks=lead.checks ??= {nearest:Math.round(p.distance)};
     checks.nearest=Math.min(checks.nearest,Math.round(p.distance));
     checks[reason]=(checks[reason] || 0)+1;
+    if (reason==="company" && traffic) lead.traffic=traffic;
+    if (!lead.opening || lead.repeat || lead.fieldSurvey || m.portals[key] || !outdoors(p) ||
+        reason!=="company" || !(traffic?.there>0) || traffic.here || !lead.reading?.quiet ||
+        lead.reading.at!==c.now || lead.interrupted===c.now ||
+        !p.wcid || p.wcid!==m.portalFacts?.[key]?.wcid || key!=="portal:"+p.wcid+":"+tile(p)) {
+      delete lead.guard;
+      return;
+    }
+    // A nearby creature at the far end can make the walker repeatedly
+    // leave sight and turn straight back. Stop steering to the memory
+    // after a second blocked pass without a substantially closer view.
+    // This is not a refusal. A clear live entrance remains usable.
+    const guard=lead.guard;
+    if (!guard || guard.guid!==p.guid || !(distance(p,guard)<1) ||
+        guard.marker!==m.portalFacts[key].advertised || p.distance<guard.range-6) {
+      lead.guard={objCellId:p.objCellId,x:p.x,y:p.y,z:p.z,guid:p.guid,at:c.now,
+        range:p.distance,marker:m.portalFacts[key].advertised,level:m.level,penalty:c.lastPenalty};
+    } else if (guard.returned && c.now>guard.at)
+      endSearch("occupied");
   }
   // Keep one cost on the exact, still untried entrance. A refreshed
   // viewpoint replaces the opening. It does not inherit the delay.
@@ -838,6 +868,7 @@ export function portalVisits(c) {
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
       ...(review && {review}),
       ...(lead.checks && {checks:lead.checks}),
+      ...(lead.traffic && {traffic:lead.traffic}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
       ...(delay && {scoutDelayMs:delay}),
       ...(detour && {detourMs:detour}),
@@ -1198,6 +1229,14 @@ export function portalVisits(c) {
         best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;
   }
+  // The time of the last outdoor payment can predate this whole
+  // visit. Use the witnessed landing to price a short first look.
+  function firstLook(pose) {
+    if (!trip?.seen || trip.exit || trip.rejoined!=null || trip.paid || trip.risk ||
+        trip.level!==m.level || trip.low<.9 || !sameInterior(trip.cell,pose) ||
+        pose.cellResolved===false || c.now<trip.entered || leave()) return;
+    return {ms:c.now-trip.entered,hub:!!trip.hub};
+  }
   function leave() {
     if (!trip && local?.paid) {
       if (local.risk) return "costly interior";
@@ -1311,7 +1350,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     searchKey:()=>lead && !staleLead() ? lead.key : undefined,
-    betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
+    firstLook,betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,obstruct,shopped:transfers.shopped,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,

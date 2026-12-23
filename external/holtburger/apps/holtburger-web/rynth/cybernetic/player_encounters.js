@@ -613,6 +613,14 @@ export function encounters(c,onAttack) {
     // cannot renew a warning about a previous damaging withdrawal.
     if (result==="retreats" && f.struck && !f.switched && local.enemy>0)
       Object.assign(local.withdrewAt ??= {},f.struck);
+    // Without a level reading, keep the cost of breaking off separate
+    // from measured withdrawals. A known type cannot fill in the level.
+    if (row.enemy || result==="wins" || result==="deaths") delete row.unreadHit;
+    else if (result==="retreats" && f.struck && !f.switched) {
+      const known=m.types?.[f.wcid];
+      if (known?.level>0 && !known.variable && known.at>=0 && known.at<=f.at && c.now-known.at<86400000)
+        Object.assign(row.unreadHit ??= {},f.struck);
+    }
     if (result==="wins" || result==="deaths") {
       delete row.withdrewAt;
       if (local!==row) delete local.withdrewAt;
@@ -798,12 +806,36 @@ export function encounters(c,onAttack) {
     const row=withdrawals(actor);
     return !!(row && c.now-row.at<1800000 && row.sources?.[channel]?.[0]>0);
   }
+  // Only the decision to interrupt a walk can use this evidence.
+  // A level gain can split several recent retreats across two rows.
+  function unreadCost(actor,known,horizon,travelling) {
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || db.mode;
+    const row=db.profiles[keyOf(actor.wcid,mode)], level=c.stats?.level;
+    const pool=c.stats?.vitals?.[1]?.max;
+    if (!(mode && pool>0 && row?.unreadHit && row.enemy===0 &&
+        (row.level===level || row.level+1===level) && valid(row,c.now,level) &&
+        known.at>=0 && c.now-known.at<86400000)) return;
+    const v=row.v, retreats=v[index.retreats];
+    if (v[index.wins] || v[index.deaths] || v[index.paid] ||
+        retreats+v[index.lost]!==v[index.bouts] || !(posterior(0,retreats)?.upper<.4)) return;
+    for (const kind in row.sources) {
+      const at=row.unreadHit[kind];
+      if (!(known.at<=at && at<=row.at && c.now-at<Math.min(2*horizon,STALE))) continue;
+      const [hits,evades,resists,misses,damage]=row.sources[kind];
+      if (hits>=4 && damage>=.75*pool && damage>=.15*pool*hits &&
+          posterior(hits,hits+evades+resists+misses)?.lower>.5 && travelling()) return kind;
+    }
+  }
   // Rank comparisons reset as equipment and effects change. The time
   // needed to recover from several failed fights is still a cost when
   // the character is depleted. Use only hits matched during the lock.
   function retreatCost(actor,depleted,horizon,travelling) {
     const level=actor.level ?? actor.estimate, known=m.types?.[actor.wcid];
     if (!(level>0) || known?.level!==level || known.variable) return;
+    if (travelling && !actor.level) {
+      const cost=unreadCost(actor,known,horizon,travelling);
+      if (cost) return cost;
+    }
     const age=travelling?6*STALE:STALE;
     const row=withdrawals(actor,true,age), pool=c.stats?.vitals?.[1]?.max;
     if (!row || row.v[index.retreats]<2 || !(pool>0)) return;

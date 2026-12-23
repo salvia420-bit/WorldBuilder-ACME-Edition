@@ -28849,3 +28849,229 @@ test("a personal death records only the last fresh anonymous view, separate from
     c.dispose();now+=10000;
   }
 });
+
+function guardedApproach(mode) {
+  const f=searchField(),{step,c,now,key,h,rows,visible,record,pose,memory:m,tick}=f;
+  const [x,y]=worldXY(record.objCellId,record.x,record.y);
+  const away=r=>{
+    const p=worldToOutdoorCell(x+r,y,record.z);
+    return {objCellId:p.lb,x:p.x,y:p.y,z:record.z,cellResolved:true};
+  };
+  const move=r=>Object.assign(pose,away(r));
+  step(now);
+  assert.equal(c.goal?.frontier?.entrance,key,mode);
+  c.finish("success");
+  move(43);visible(43);
+  rows[14]={flags:20,wcid:120,distance:61,level:70};
+  const pos=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=id=>id===81?record:id===14?away(mode==="self"?64:-18):pos(id);
+  for (let t=500;t<=2500;t+=500) tick(now+t);
+  step(now+3000);
+  assert.notEqual(c.goal?.kind,"portal",mode);
+  assert.equal(c.voyages.searchKey(),key,mode);
+  return {...f,move,away};
+}
+
+test("a second blocked return stops only the remote bearing and preserves a clear live entrance",()=>{
+  for (const mode of ["stop","self","stayed","closer","other walk","break","new marker","loss","cleared","level"]) {
+    const f=guardedApproach(mode),{step,c,now,key,h,rows,record,pose,calls,events,memory:m,move,tick}=f;
+    if (c.goal) c.finish("success");
+    const back=mode==="stayed"?[45,46,44,43,43,43]:[50,60,72,82,74,64,54,46,43];
+    if (mode==="closer") back.push(35);
+    if (mode==="loss") delete rows[14];
+    if (mode==="level") m.level=++c.stats.level;
+    if (mode==="new marker") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+      properties:{ints:{MinLevel:10},strings:{AppraisalPortalDestination:"Different"}}});
+    let t=now+3000;
+    for (const d of back) {
+      move(d);
+      if (d===82) c.goal={kind:"scout",key:"scout:test",start:t,...f.away(35),
+        frontier:mode==="other walk"?{}:{entrance:key}};
+      t+=mode==="break" && d===64?2500:1000;
+      tick(t);
+    }
+    if (c.goal) c.finish("success");
+    if (mode==="cleared") delete rows[14];
+    step(t+500);
+    const end=events.find(e=>e.type==="entrance-search-end");
+    if (mode==="stop") {
+      assert.equal(end?.reason,"occupied",JSON.stringify(end));
+      assert.equal(end.checks.company,2);
+      assert.deepEqual(end.traffic,{there:1,here:0,high:1,metres:18});
+      assert.ok(m.cooldown["seek:"+key]>c.now);
+      assert.ok(!m.cooldown[key] && !m.places[key] && !m.portals[key] && !m.portalDenials?.[key]);
+      assert.deepEqual(calls,[]);
+      if (c.goal) c.finish("success");
+      delete rows[14];
+      step(t+1500);
+      assert.equal(c.goal?.key,key,"a later clear local observation");
+    } else {
+      assert.notEqual(end?.reason,"occupied",mode);
+      if (mode==="cleared" || mode==="loss") assert.equal(c.goal?.key,key,mode);
+    }
+    c.detach();
+  }
+});
+
+test("outdoor time without XP cannot rush a fresh quiet landing past an unvisited neighbouring room",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if(before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  for (const mode of ["look","ordinary","unmatched","old","spent","thin","hazard","warning","one way","exit ahead",
+      "room portal","far","known","moving portal","late danger","landing only","paid","arrived","hub"]) {
+    const f=interior(mode==="unmatched"?"distant":"measured");
+    const {c,h,pose,rows,step,now,memory:m,landing:a,calls,events}=f;
+    const b=a+1, target={...pose,objCellId:b,x:pose.x+(mode==="far"?28:12)};
+    const cell=(p,list)=>{
+      const [cellOriginX,cellOriginY]=worldXY(p.objCellId,p.x,p.y);
+      return {cellId:p.objCellId,cellOriginX,cellOriginY,cellOriginZ:p.z,
+        takePortalCellIds:()=>list,takePortalDoorways:()=>[]};
+    };
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>mode==="landing only"?
+      [cell(pose,[])]:[cell(pose,[b]),cell(target,mode==="one way"?[]:[a])]};
+    rows[76]={wcid:997,flags:0x40000,itemType:65536,distance:10};
+    const gate={...pose,x:pose.x+(mode==="exit ahead"?7:-10)};
+    if (mode==="room portal") gate.objCellId=b;
+    const pos=h.TryGetObjectPosition;
+    if (mode==="hub") for (const id of [77,78])
+      rows[id]={wcid:950+id,flags:0x40000,itemType:65536,distance:18+(id-77)*10};
+    h.TryGetObjectPosition=id=>id===76?gate:pos(id);
+    h.TryGetObjectState=()=>0x0c;
+    pose.cellResolved=true;
+    const start=now+(mode==="old"?127000:9000);
+    m.progress=start-(mode==="ordinary"?5000:160000);
+    if (mode==="known") m.visits[b]=start-20000;
+    if (mode==="spent") c.stats.vitals[3].current=70;
+    if (mode==="warning") m.danger[b]=start+50000;
+    if (mode==="hazard") c.voyages.caution(false);
+    if (mode==="thin") c.pack=()=>({free:16,kitUses:4});
+    if (mode==="paid") c.award({pose,wcid:670,creatureLevel:18,gain:700});
+    step(start);
+    if (mode==="look") assert.ok(!c.goal,"wait for the room graph");
+    await new Promise(resolve=>setImmediate(resolve));
+    step(start+1200);
+    const promoted=["look","moving portal","late danger","arrived"].includes(mode);
+    assert.equal(!!c.goal?.firstRoom,promoted,mode+" "+JSON.stringify(c.goal));
+    if (mode==="hub") {
+      assert.ok(events.some(e=>e.type==="transfer-options"));
+      assert.equal(c.goal,undefined);
+      step(start+2500);
+      assert.equal(c.goal?.departure,"connections");
+    }
+    if (promoted) {
+      assert.equal(c.goal.objCellId,b);
+      assert.equal(c.goal.kind,"scout");
+      assert.ok(!m.visits[b]);
+      if (mode==="moving portal") gate.x=pose.x+7;
+      if (mode==="late danger") rows[9]={flags:20,wcid:902,distance:35,level:17};
+      if (mode==="arrived") Object.assign(pose,target);
+      step(start+2200);
+      if (mode!=="look") {
+        assert.ok(!c.goal?.firstRoom);
+        const outcome=events.filter(e=>e.type==="outcome").at(-1);
+        assert.equal(outcome.outcome,mode==="arrived"?"success":"interrupted",mode);
+        assert.equal(!!m.visits[b],mode==="arrived",mode);
+      }
+    }
+    assert.ok(!calls.some(v=>v[0]==="use" && v[1]===76),mode);
+    c.detach();
+  }
+});
+
+test("unread levels can warn against a costly interruption without creating measured evidence",()=>{
+  for (const mode of ["ready","edge","expired","fresh level","two levels","wins","deaths","lost",
+      "no trip","ineligible","age","missing","new type","unknown","variable","inconsistent","different style",
+      "switched","light","resisted","future","other source","few hits","lost only","direct","read later",
+      "unmatched","delayed","big pool","paid","late evidence"]) {
+    const {c,h,memory:m,tick,combat}=scene({4:{name:"Azure",wcid:381,flags:20,distance:19}});
+    const study=c.encounters, start=90020000, last=start+15000;
+    combat.mode=2;
+    const actor={guid:4,wcid:381,estimate:13};
+    const known={level:13,at:mode==="age"?0:start-80000,variable:false};
+    if (mode!=="late evidence") m.types[381]=known;
+    for (let i=0;i<4;i++) {
+      const at=start+i*5000;
+      if (i===3 && mode==="fresh level") c.stats.level++;
+      tick(at);
+      study.track({...actor,at});
+      if (mode==="switched") {
+        combat.mode=8;study.track({...actor,at});combat.mode=2;study.track({...actor,at});
+      }
+      if (i!==1) {
+        const damage=mode==="light"?14:20;
+        const label=mode==="unmatched" && i===3?"Another":"Azure";
+        const times=i===3 && mode!=="few hits"?2:1;
+        for (let j=0;j<times;j++) study.event({kind:K.CHAT_RECEIVED,u32b:5,
+          text:label+" burns you for "+damage+" points with a spark."});
+        if (mode==="resisted") study.event({kind:K.CHAT_RECEIVED,u32b:5,text:"You resist the spell cast by Azure."});
+      }
+      c.now+=500;
+      study.finish(i===1 || mode==="lost only" || mode==="lost" && i===3?"lost":"retreats");
+    }
+    const row=m.encounters.profiles["381/2"];
+    assert.equal(row.enemy,0,mode);
+    assert.equal(row.withdrewAt,undefined,mode);
+    if (mode==="late evidence") m.types[381]=known;
+    if (mode==="two levels") c.stats.level+=2;
+    if (mode==="unknown") delete m.types[381];
+    if (mode==="new type") known.at=last+200;
+    if (mode==="variable") known.variable=true;
+    if (mode==="inconsistent") actor.estimate++;
+    if (mode==="different style") h.GetCurrentCombatMode=()=>8;
+    if (mode==="missing") delete row.unreadHit;
+    if (mode==="paid") row.v[6]++;
+    if (mode==="big pool") c.stats.vitals[1]={current:150,max:150};
+    if (mode==="future") row.unreadHit.magic=last+600;
+    if (mode==="other source") row.unreadHit={melee:last};
+    if (mode==="direct") actor.level=13;
+    if (["wins","deaths","read later","delayed"].includes(mode)) {
+      tick(last+60000);
+      study.track({...actor,at:c.now,...(mode==="read later" && {level:13})});
+      c.now+=500;
+      study.finish(mode==="wins" || mode==="deaths"?mode:"lost");
+      if (mode!=="delayed") assert.equal(row.unreadHit,undefined,mode);
+    }
+    c.now=last+(mode==="edge"?2*REVIEW_MS-1:mode==="expired" || mode==="delayed"?2*REVIEW_MS:125000);
+    const expect=["ready","fresh level","edge"].includes(mode);
+    assert.equal(study.retreatCost(actor,false,REVIEW_MS),undefined,mode);
+    let checks=0;
+    const result=study.retreatCost(actor,false,REVIEW_MS,mode==="no trip"?false:()=>{checks++;return mode!=="ineligible";});
+    assert.equal(result,expect?"magic":undefined,mode);
+    assert.equal(checks,+(expect || mode==="ineligible"),mode);
+    if (mode!=="read later") assert.equal(row.enemy,0,mode);
+    c.detach();
+  }
+});
+
+test("a travel warning from attributed hits on unmeasured opponents leaves defence and normal pulls alone",()=>{
+  for (const channel of ["melee","missile","magic"]) for (const reason of ["active","open","denied","close","defence"]) {
+    const {c,h,memory:m,rows,combat,view,step,key,now}=searchField(0,348), study=c.encounters;
+    h.entityMap={getStance:()=>channel==="missile"?0x003f:0x003c};
+    const opponent={guid:7,estimate:13,wcid:811,kind:"creature"};
+    m.types[811]={at:now-160000,level:13,variable:false};
+    for (let i=0;i<6;i++) {
+      c.now=now-90000+8000*i;
+      const p={...opponent,at:c.now};
+      study.begin();study.see(p,"aster");study.track(p);
+      if (i%2) for (let j=0;j<2;j++) study.event(channel==="magic"?
+        {kind:K.CHAT_RECEIVED,u32b:5,text:"Aster burns you for 20 points with a spark."}:
+        {kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:"Aster",damage:20})});
+      c.now+=1000;
+      study.finish(i%2?"retreats":"lost");
+    }
+    if (reason!=="open") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,reason);
+    }
+    if (reason==="denied") m.portalFacts[key].requiresQuest=true;
+    if (reason==="defence") combat.attacker=7;
+    const distance=reason==="close"?4:20;
+    rows[7]={name:"Aster",wcid:811,flags:20,distance};
+    view(now+500);
+    assert.equal(!!c.fieldContext().costly,reason==="active",channel+"/"+reason);
+    if (reason==="active") assert.equal(combat.allowTarget(7,distance),false);
+    if (reason==="defence" || reason==="open") assert.equal(combat.allowTarget(7,distance),true);
+    assert.equal(study.retreatCost(opponent,false,REVIEW_MS),undefined);
+    assert.equal(m.encounters.profiles["811/2"].enemy,0);
+    c.detach();
+  }
+});

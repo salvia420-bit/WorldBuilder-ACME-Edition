@@ -5,6 +5,7 @@ import { treatments } from "./player_treatment.js";
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
+import { firstBlockingDisk } from "../portal_hazards.js";
 import { approach, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
 import { launchCount, recentFlights } from "./player_motion.js";
 import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
@@ -1261,7 +1262,23 @@ export function drivePlayer(c) {
   }
   function openForTrial(p,key) {
     const reason=entranceDelay(p,key);
-    visits.checkOpening(p,key,reason);
+    // Report which end of this walk is occupied. No identity or
+    // attacker is inferred from proximity to an entrance.
+    let traffic;
+    if (reason==="company" && visits.searchKey()===key) {
+      let here=0,there=0,high=0,nearest=Infinity;
+      for (const t of live) if (t.kind==="creature") {
+        const range=distance(t,p);
+        if (t.distance<30) here++;
+        if (range<24) {
+          there++;
+          nearest=Math.min(nearest,range);
+          if (levelOf(t)>1.2*m.level) high++;
+        }
+      }
+      traffic={here,there,high,...(there && {metres:Math.ceil(nearest)})};
+    }
+    visits.checkOpening(p,key,reason,traffic);
     return !reason;
   }
   function returnRoutes(pose) {
@@ -3054,6 +3071,20 @@ export function drivePlayer(c) {
       spareItems(items,known,earnedItems()).some(i=>main==null || main>1 || !i.containerId);
   }
   const sessionStart=c.now;
+  function firstRoomReady(pose) {
+    if (escape || rest || shop || m.pending || returns.length || combat.locked || combat.underAttack() ||
+        busyLoot() || interested() || social.seeking() || social.lootTask() || crossingsSeen.stranded() ||
+        c.lastPenalty || m.vitae || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<600000) ||
+        !(hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6) || !clearSpot(pose) ||
+        live.some(p=>p.kind==="creature" && p.distance<=48)) return;
+    return visits.firstLook(pose);
+  }
+  function firstRoomPath(pose,g,rooms,exclude) {
+    return isEnvCellId(g.objCellId) && g.objCellId>>>16===pose.objCellId>>>16 &&
+      nextRoomOpen(rooms,exclude,pose.objCellId,g.objCellId) && clearSpot(g) &&
+      !live.some(p=>p.kind==="portal" && (p.objCellId===g.objCellId ||
+        firstBlockingDisk(portalDisk(pose),portalDisk(g),[portalDisk(p)])));
+  }
   function choose(pose,redirect=false) {
     const indoor=isEnvCellId(pose.objCellId);
     const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
@@ -3545,6 +3576,21 @@ export function drivePlayer(c) {
       trivial:run && c.now-run.at<120000 && run.kills>0 ? run.lower/run.kills : 0,
       familiar:Math.min(1,(c.now-(m.discovery.blocks?.last ?? c.now))/180000)}) : choices;
     let g=optional ? study.compare(ranked) : ranked[0];
+    // A long outdoor dry spell can make a speculative onward portal
+    // win as soon as the first room loads. Let a fresh interior offer
+    // its own evidence before taking that particular fallback.
+    if (indoor && !street && !redirect && !c.goal && g?.kind==="portal" &&
+        !g.departure && !g.untried && !g.returnPortal &&
+        !g.repeatVisit && !g.recheck && !g.enter && !g.objective && !g.interaction && !g.contact &&
+        !g.plan && !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck || q.kind==="hunt")) {
+      const look=firstRoomReady(pose);
+      if (look && look.ms<8000 && (loading || look.hub)) return;
+      if (look && !look.hub && rooms && !loading) {
+        const room=ranked.find(q=>q.kind==="scout" && !q.guid && !q.refuge &&
+          !m.visits[q.objCellId] && q.distance<=24 && firstRoomPath(pose,q,rooms,exclude));
+        if (room) g={...room,firstRoom:true};
+      }
+    }
     // Retain a lone way out. When another reachable departure has
     // already qualified, try it before a recently dangerous landing.
     if (indoor && g?.departure && visits.exposedLanding(g.lookForPortal || g.key))
@@ -4079,6 +4125,9 @@ export function drivePlayer(c) {
     // pursue it long after entry. Use the observed cell in both cases.
     if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
+    if (g.firstRoom && pose.objCellId!==g.objCellId && (firstRoomReady(pose)?.hub!==false ||
+        !firstRoomPath(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
+      return c.finish("interrupted");
     if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !visits.roomReady() ||
         g.pairedRoom && (m.danger[g.pairedRoom]>c.now || live.some(p=>p.objCellId===g.pairedRoom &&
           (p.kind==="creature" || p.kind==="portal"))) ||
