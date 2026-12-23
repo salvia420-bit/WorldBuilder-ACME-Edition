@@ -536,12 +536,28 @@ export function portalVisits(c) {
   function returnValue(q) {
     return c.lastPenalty>5 ? Math.min(q.lower,q.value)*(1-c.lastPenalty/100) : q.value;
   }
+  // A fresh comparison on a paid return can count the distance already
+  // covered. Never use elapsed time alone. Bound the adjustment by the
+  // original estimate and quiet walking observed on this search.
+  function returnQuote(key,walk) {
+    const rec=m.portals[key], pose=c.bot.host.snap?.pose;
+    let advanced=0;
+    if (lead?.key===key && lead.repeat && !lead.transfer && !lead.fieldSurvey && lead.paid>0 &&
+        lead.walkMs>0 && lead.walk>0 && lead.initial>0 && lead.best<lead.initial-18 &&
+        lead.cell===rec?.cell && lead.visit===rec?.visit?.at && !staleLead() &&
+        c.lastPenalty===0 && m.vitae===0 && !m.discovery?.outing && outdoors(pose) && pose.cellResolved!==false) {
+      const view=portalView(rec.from), d=view && distance(pose,view);
+      if (Number.isFinite(d) && d>=0 && d<lead.initial-18 && (d<=72 || walk>0))
+        advanced=Math.min(lead.walkMs,lead.walk*(1-d/lead.initial));
+    }
+    return expeditions.quote(key,walk,advanced);
+  }
   // A safe, well sampled interior need not lose its value forever
   // because the outdoor run five minutes before it happened to pay well.
   // Compare against a new window, including the cost of getting there.
   function pays(key,p,walk=0) {
     if (profitable(key,p) && !walk) return true;
-    return qualified(key,p,walk,expeditions.quote(key,walk),alternative(key));
+    return qualified(key,p,walk,returnQuote(key,walk),alternative(key));
   }
   function transfer(key,p,walk=0) {
     if (!m.transfers?.[key]) return;
@@ -600,6 +616,7 @@ export function portalVisits(c) {
       lead.at=c.now;
       lead.defending=0;
       lead.scoutMs=0;
+      delete lead.sidestepped;
     }
   }
   function measureSearch(pose,hp,stamina,quiet,defender) {
@@ -616,11 +633,17 @@ export function portalVisits(c) {
     }
     // A stalled heading costs only witnessed quiet scouting time.
     // Loot, combat, abandoned steps and gaps cannot supply a sample.
-    const scouting=!!lead.opening && quiet && hp>=.95 && stamina>=.8 && !m.pending &&
+    const scouting=(!!lead.opening || lead.repeat && !lead.transfer && !lead.fieldSurvey) &&
+      quiet && hp>=.95 && stamina>=.8 && !m.pending &&
       c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key;
-    if (scouting && continuous && previous.scouting) lead.scoutMs+=dt;
+    if (scouting && continuous && previous.scouting) {
+      if (lead.opening) lead.scoutMs+=dt;
+      else lead.walkMs+=dt;
+    }
+    if (c.goal?.kind==="scout" && c.goal.frontier?.entrance===lead.key && c.goal.frontier.retrace)
+      lead.sidestepped=true;
     approachDistance(distance(pose,p));
-    const reading=lead.reading={at:c.now,defended,hp,stamina,scouting};
+    const reading=lead.reading={at:c.now,defended,hp,stamina,scouting,quiet};
     // Crossing the stamina threshold need not break a recovery streak
     // while health is still returning. Neither vital may have dropped.
     if (!quiet || !(hp>=.9 && stamina>=.55 && (hp<.95 || stamina<.8))) return;
@@ -714,8 +737,9 @@ export function portalVisits(c) {
       const similar=resemblance(key,p,cost);
       if (similar) return {key,x,y,d,repeat:false,similar};
     }
-    const quote=rec && expeditions.quote(key,walk);
+    const quote=rec && returnQuote(key,walk);
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
+      ...(quote.advancedMs && {advancedMs:quote.advancedMs}),
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
   }
   // A witnessed return earns priority over another optional stop only
@@ -777,6 +801,9 @@ export function portalVisits(c) {
         m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
     const db=m.discovery;
     if (lead) {
+      // A late reading cannot restore a lapsed price by reporting
+      // movement after the observation window has already closed.
+      if (lead.repeat && !lead.transfer && staleLead()) return endSearch("stalled");
       const r=bearing(lead.key,pose,track,eligible);
       if (!r || !!r.transfer!==!!lead.transfer || lead.similar && !r.similar)
         return endSearch("unavailable");
@@ -794,6 +821,10 @@ export function portalVisits(c) {
           return;
         }
       }
+      if (r.advancedMs && !lead.recounted) {
+        lead.recounted=true;
+        c.emit("entrance-advance",{remaining:Math.round(r.d),advancedMs:r.advancedMs,walk:r.walk,value:r.value});
+      }
       if (lead.repeat && lead.paid && !lead.repriced && r.value>0) {
         const field=60*alternative(lead.key);
         const required=requiredReturn(lead.key,m.portals[lead.key].from,field);
@@ -808,11 +839,22 @@ export function portalVisits(c) {
       // Once in sighting range ordinary local choices handle the last
       // few metres. Never turn the old position into a contact leg.
       if (r.d<=48) return;
+      // One clear side step can break an observed out-and-back on a
+      // distant untried approach. Preserve the original stall clock,
+      // inspection, price and budget even if the new leg goes nowhere.
+      const sample=lead.reading;
+      if (lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] && !r.allowance &&
+          m.portalFacts[r.key].at===lead.appraised && !lead.sidestepped && !lead.checks &&
+          !lead.defending && lead.closest>144 && lead.scoutMs>=12000 && c.now-lead.at<=70000 &&
+          c.now-lead.start+20000<lead.budget && c.lastPenalty===0 && m.vitae===0 &&
+          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending)
+        r.retraceSince=lead.at;
       if (!lead.repeat && !lead.fieldSurvey && db.openings?.[r.key]?.foot && r.d>72 && r.d<=384)
         r.trailMs=lead.budget-(c.now-lead.start);
       return r;
     }
     let best,score=-Infinity,prior,priorScore=-Infinity,msPerMetre;
+    let active,activeScore=-Infinity;
     const dry=c.now-db.blocks.last>=180000 || c.now-m.metrics.lastXpMs>=120000;
     const slow=!dry && !(m.cooldown.examineArea>c.now) && slowProgress();
     for (const key of new Set([...Object.keys(m.portals),...Object.keys(db.openings || {})])) {
@@ -838,12 +880,28 @@ export function portalVisits(c) {
         const fade=1-(c.now-delay.at)/(4*REVIEW_MS);
         if (msPerMetre>0) rank-=Math.min(.5*r.d,fade*delay.ms/msPerMetre)/(1+interest);
       }
+      // A click or contact observation belongs to this position only.
+      const p=db.openings?.[key];
+      if (!r.repeat && !r.allowance && !r.inspect && p && p.inactiveAt==null &&
+          Number.isSafeInteger(p.at) && p.at>=0 && p.at<=c.now && c.now-p.at<86400000 &&
+          (isEnvCellId(p.objCellId)?p.roomSeen:p.triggerAt)===p.at && rank>activeScore) {
+        active=r;activeScore=rank;
+      }
       // A priced return or current appraisal always wins over an
       // older observation, regardless of how close that observation is.
       if (r.inspect && best && !best.inspect) continue;
       if (!r.inspect && best?.inspect || rank>score) {best=r;score=rank;}
     }
     if (!best) return;
+    // A passive sighting can expire without becoming positive evidence.
+    // Allow one extra walk's worth of distance for a competing opening
+    // with its own observed trigger. Never grant access or start a retry.
+    const p=db.openings?.[best.key], off=p?.inactiveAt;
+    const avoidedInactive=!!(active && !best.repeat && !best.allowance && !best.inspect &&
+      best.d>144 && Number.isSafeInteger(off) && off>=0 && c.now-off>=1800000 &&
+      c.now-off<86400000 && p.triggerAt==null && p.roomSeen==null &&
+      active.d<=2*best.d && activeScore>=2*score);
+    if (avoidedInactive) best=active;
     const budget=best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
@@ -855,7 +913,7 @@ export function portalVisits(c) {
       outside:outdoorRate(),
       ...(best.transfer && {transfer:true}),
       ...(best.similar && {similar:true}),
-      ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,earned:0,paid:0,
+      ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,walkMs:0,earned:0,paid:0,
         reference:baseline()})};
     const distant=!best.repeat && best.d>144;
     if (best.allowance) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
@@ -873,7 +931,7 @@ export function portalVisits(c) {
     }
     if (distant) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
-      ...(!best.inspect && prior!==best.key && {avoidedDelay:true}),
+      ...(avoidedInactive ? {avoidedInactive:true} : !best.inspect && prior!==best.key && {avoidedDelay:true}),
       ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),

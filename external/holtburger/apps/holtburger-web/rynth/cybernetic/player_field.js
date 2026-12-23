@@ -956,6 +956,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   const line=!bend && sightLine(m,x,y,now,lead,avoid,session,track);
   const goal=bend || lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
   if (!goal) return first;
+  const approachTurn=lead?.key && !bend && !line && !lead.repeat && !lead.continuing &&
+    !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
+    lead.retraceSince>=0 && now-lead.retraceSince>=12000 && now-lead.retraceSince<=70000;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
   let best=-Infinity,choice,detail,avoided=0;
@@ -988,7 +991,8 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
-    if (!lead && !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
+    if ((!lead || approachTurn && gain>=-36 && !g.relief && !g.emptySearch) &&
+        !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
         score>sideScore && Math.hypot(x-u,y-v)<=54.01 &&
         !track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
       alternate=g; sideScore=score;
@@ -1016,8 +1020,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   if (!lead && goal.skirtSea) detail.skirtSea=true;
   if (!lead && goal.backCost!=null) detail.backCost=goal.backCost;
   if (!lead && goal.wet) detail.beyondSea=true;
+  const start=approachTurn ? lead.retraceSince : goal.start;
   if (alternate && alternate!==choice && !detail.crossing && detail.gain<=12 &&
-      retraced(track,now,Math.max(goal.start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
+      retraced(track,now,Math.max(start,m.metrics?.lastXpMs || 0),x,y,...position(choice))) {
     choice=alternate;
     detail.gain=Math.round(before-gap(...position(alternate)));
     detail.changed=choice!==first;

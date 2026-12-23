@@ -185,25 +185,33 @@ const label=s=>typeof s==="string" && s.length<=96 && s.trim()===s &&
 function visibleFormula(record,owned) {
   if (!record || !(record.school>0 && record.power>0) ||
       !Array.isArray(record.components) || record.components.length>8 ||
-      !record.components.every(positiveId) || !isFormulaComplete(record.components)) return;
+      !record.components.every(positiveId) || !isFormulaComplete(record.components)) return "formula";
   const version=record.formulaVersion;
-  if (![1,2,3,4].includes(version)) return;
+  if (![1,2,3,4].includes(version)) return "version";
   // Older personalized lists are ambiguous. Only use one if the
   // character's equipment supplies the UI's alternative formula.
   // No account, guessed ingredient or fallback list is consulted.
   const spell=version===4?record:{...record,formulaVersion:0};
   const ids=getEffectiveSpellFormula({spell,inventoryWcids:owned});
   if (version!==4 && ids.length===spell.components.length &&
-      ids.every((x,i)=>x===spell.components[i])) return;
-  if (ids.length && ids.length<=8 && ids.every(positiveId)) return ids;
+      ids.every((x,i)=>x===spell.components[i])) return "personal";
+  return ids.length && ids.length<=8 && ids.every(positiveId) ? ids : "formula";
 }
 
 export function componentStudy(h,book,m,emit) {
   let loading=false,prefetched=false,retry=0,next=0,shown="";
-  const cards=new Map();
-  function read(now,items) {
+  const cards=new Map(), deferred=new Map();
+  // Report one fixed reason per affected card per refusal. No raw
+  // errors, inventory, account data or speculative ingredient names.
+  function report({id,at},reason) {
+    if (deferred.get(id)===at) return;
+    if (deferred.size>=4 && !deferred.has(id)) deferred.delete(deferred.keys().next().value);
+    deferred.set(id,at);
+    emit("spell-card-deferred",{id,reason});
+  }
+  function read(now,items,diagnose) {
     const client=globalThis.__hbSceneWasm;
-    if (!client?.getSpellComponentRecord || loading || now<retry ||
+    if (loading || now<retry ||
         !Array.isArray(items) || !items.length || !book.entries.size) return;
     const needs=[];
     for (const [key,r] of Object.entries(m.magic?.spells || {})) {
@@ -214,29 +222,36 @@ export function componentStudy(h,book,m,emit) {
     if (!needs.length || h.has?.("GetKnownSpells")===false) return;
     const known=h.TryGetKnownSpells?.();
     if (!Array.isArray(known) || known.length>4096) return;
+    const recent=needs.sort((a,b)=>b.at-a.at).slice(0,4).filter(x=>known.includes(x.id));
+    if (!recent.length) return;
+    if (typeof client?.getSpellComponentRecord!=="function") return diagnose?.(recent[0],"client");
     const owned=new Set(),held=new Map(),seen=new Set();
     for (const i of items) {
-      if (!positiveId(i.guid) || seen.has(i.guid) || !positiveId(i.wcid)) return;
+      if (!positiveId(i.guid) || seen.has(i.guid) || !positiveId(i.wcid))
+        return diagnose?.(recent[0],"pack");
       owned.add(i.wcid); seen.add(i.guid);
       if (i.itemType!==0x1000) continue;
-      if (!label(i.name) || !positiveId(i.stackSize)) return;
+      if (!label(i.name) || !positiveId(i.stackSize)) return diagnose?.(recent[0],"stack");
       const a=held.get(i.name);
-      if (a && a.wcid!==i.wcid) return;
+      if (a && a.wcid!==i.wcid) return diagnose?.(recent[0],"ambiguous");
       held.set(i.name,{wcid:i.wcid,count:(a?.count || 0)+i.stackSize});
     }
     const out=[];
-    for (const {id,at} of needs.sort((a,b)=>b.at-a.at).slice(0,4)) {
-      if (!known.includes(id)) continue;
+    for (const card of recent) {
+      const {id,at}=card;
       const r=h.TryGetSpellRecord?.(id), entry=book.entries.get(id);
-      if (r?.id!==id || entry.id!==id || r.power!==entry.power || r.school!==entry.school) continue;
+      if (r?.id!==id || entry.id!==id || r.power!==entry.power || r.school!==entry.school) {
+        diagnose?.(card,"record");continue;
+      }
       const formula=visibleFormula(r,owned);
-      if (!formula) continue;
+      if (!Array.isArray(formula)) {diagnose?.(card,formula);continue;}
       const parts=new Map();
       let complete=true;
       for (const n of formula) {
         let v;
-        try {v=client.getSpellComponentRecord(n);} catch {return;}
+        try {v=client.getSpellComponentRecord(n);} catch {return diagnose?.(card,"unavailable");}
         if (v==null) {
+          if (prefetched || retry || !client.prefetchSpellComponentsTable) diagnose?.(card,"unavailable");
           if (!prefetched && client.prefetchSpellComponentsTable) {
             loading=true;
             retry=now+60000;
@@ -253,7 +268,7 @@ export function componentStudy(h,book,m,emit) {
         a.count++;
         parts.set(name,a);
       }
-      if (!complete) continue;
+      if (!complete) {diagnose?.(card,"label");continue;}
       const missing=[];
       for (const {name,count} of parts.values()) {
         const have=held.get(name);
@@ -267,7 +282,7 @@ export function componentStudy(h,book,m,emit) {
   function observe(now,items) {
     if (now<next) return;
     next=now+10000;
-    const rows=read(now,items);
+    const rows=read(now,items,report);
     if (!rows) return;
     const summary=[];
     for (const x of rows) {

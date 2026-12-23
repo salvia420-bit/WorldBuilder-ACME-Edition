@@ -71,6 +71,27 @@ function interval(kind,s,now) {
   return {kind,...s,start:now,at:now,n:0,tasks:{}};
 }
 
+// Keep proof of regular use across recovery separate from the matched
+// performance intervals. Only the same purchased skill can carry a
+// streak. Equipment bonuses alone cannot join two intervals.
+function recoveryCasts(c,prior,s,work) {
+  const {now,memory:m,lastPenalty:penalty}=c, deaths=m.metrics?.deaths;
+  if (work!==1 || !whole(deaths) || !whole(penalty) || penalty!==m.vitae ||
+      m.lossAt!=null || m.level!==s.level || penalty>=100) return;
+  const before=prior?.recovery;
+  const last=Array.isArray(before?.casts) && before.casts.length<=8 ? before.casts.at(-1) : undefined;
+  if (!penalty && !last) return;
+  const sameRank=before && prior.kind==="casting" && prior.id===s.id && prior.level===s.level &&
+    prior.base===s.base && prior.training===s.training && prior.rank===s.rank && before.deaths===deaths;
+  const follows=sameRank && Array.isArray(last) && last[0]===prior.at && prior.at<now &&
+    whole(last[1]) && penalty<=last[1] &&
+    (s.bonus===prior.bonus || s.bonus>prior.bonus && penalty<last[1]);
+  const casts=follows?before.casts.slice(-7).filter(row=>row?.[0]>now-HOUR):[];
+  if (!penalty && !(casts[0]?.[1]>0)) return;
+  casts.push([now,penalty]);
+  return {deaths,casts};
+}
+
 export function investment(c,wielded,healingSkill) {
   const m=c.memory;
   let priorMana;
@@ -82,6 +103,7 @@ export function investment(c,wielded,healingSkill) {
     const all=(m.training ??= {}).productivity ??= {};
     const key=kind+"/"+id, now=c.now;
     let trial=all[key];
+    const recovery=kind==="casting" && recoveryCasts(c,trial?.live,s,work);
     if (!consistent(trial?.live,s) || !fresh(trial.live.start,now) || now<trial.live.at) {
       if (!trial) trim(all,8);
       trial=all[key]={live:interval(kind,s,now),unit};
@@ -92,6 +114,8 @@ export function investment(c,wielded,healingSkill) {
     if (r.n>=48) for (const field of ["n","xp","ms","xx","xt","tt"]) r[field]/=2;
     if (!measureRate(r,work,ms)) return;
     a.at=trial.at=r.at=now;
+    if (recovery) a.recovery=recovery;
+    else if (a.recovery) delete a.recovery;
     a.n++;
     if (!trial.before) return;
     if (!fresh(trial.before.start,now)) {

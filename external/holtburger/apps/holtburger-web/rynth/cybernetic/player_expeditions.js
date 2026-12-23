@@ -96,14 +96,17 @@ export function searchCost(s,record,leg,now) {
   return {ms,xp:leg.earned};
 }
 
-// Compare a repeated journey with outdoor alternatives. Price the
-// remaining approach once, replacing any known part of the old walk.
-// Earlier visits without a separate travel time keep their full cost.
-export function destination(s,now,walk=0,loss=0) {
+// Initial comparisons retain the whole historical cost. A return in
+// progress can retire only the proven part of the separately timed
+// approach. Always keep the current walk and all indoor costs.
+export function destination(s,now,walk=0,loss=0,advanced=0) {
   if (!s || !(now>=s.at && walk>=0 && loss>=0)) return;
   const {rate,n,se}=rateEstimate(s.history);
   if (!n) return;
-  const elapsed=s.history.ms+Math.max(0,walk*n-s.approach)+s.expenses+s.deaths*loss;
+  const cleared=Number.isFinite(advanced) && advanced>0 && s.returns===n &&
+    !s.withdrawals && !s.deaths && !s.dry && s.inside>0 && s.approach>0 &&
+    s.approach<=s.history.ms-s.inside ? Math.min(advanced*n,Math.max(0,s.approach-walk*n)) : 0;
+  const elapsed=s.history.ms+Math.max(0,walk*n-s.approach)-cleared+s.expenses+s.deaths*loss;
   // A productive detour may cover its own time. Its payments cannot
   // make a destination more valuable than the completed trips justify.
   const w=freshness(s.stopped,now);
@@ -120,6 +123,7 @@ export function destination(s,now,walk=0,loss=0) {
   const value=Math.max(0,estimate-.08*noise-penalty)/(1+.35*s.dry);
   return {n,estimate,noise,lower:Math.max(0,estimate-1.96*noise),upper:estimate+1.96*noise,
     value,hazard,lossRisk,blocked:now<s.until,
+    ...(cleared>0 && {advancedMs:Math.floor(cleared/n)}),
     ...(missed && {searchMs:Math.round(missed),searchCredit:Math.round(credit)})};
 }
 
@@ -138,12 +142,12 @@ export function expeditionBook(c) {
       mean:Math.round(q.estimate),lower:Math.floor(q.lower),upper:Math.ceil(q.upper),
       value:Math.round(q.value),hold:Math.max(0,(s.until || 0)-c.now)});
   }
-  function quote(key,walk=0) {
+  function quote(key,walk=0,advanced=0) {
     const r=m.portals?.[key];
     if (!confirmed(r) || !valid(r.visit)) return;
     const s=rememberVisit(book,key,r,c.now);
     if (!s || !same(s,r) || s.at!==r.visit.at) return;
-    const q=destination(s,c.now,walk,projectedLoss(m));
+    const q=destination(s,c.now,walk,projectedLoss(m),advanced);
     if (!q) return;
     const recent=s.lastPaid<=c.now && c.now-s.lastPaid<=86400000;
     const appraised=m.portalFacts?.[key];

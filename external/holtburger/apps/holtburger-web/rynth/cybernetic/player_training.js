@@ -71,6 +71,24 @@ function practiceFunds(kind,db,stats,previous) {
   return {entry,limit:Math.min(cap,stats.unspentXp),available:Math.min(available,stats.unspentXp)};
 }
 
+// Successful casts through a falling penalty prove use of this one
+// school. They cannot underwrite a different skill or a claim about
+// speed, mana saving or the marginal benefit of another rank.
+function recoveredPractice(c,r) {
+  const {memory:m,now}=c, a=r.recovery, rows=a?.casts;
+  if (c.lastPenalty!==0 || m.vitae!==0 || m.lossAt!=null || m.level!==r.level ||
+      !whole(a?.deaths) || a.deaths!==m.metrics?.deaths || !Array.isArray(rows) || rows.length!==8 ||
+      !(rows[0]?.[1]>0 && rows[7]?.[1]===0 && rows[7][0]===r.at)) return false;
+  let last=-1, penalty=100;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length!==2 || !whole(row[0]) || !whole(row[1]) ||
+        row[0]<=last || row[0]>now || now-row[0]>=3600000 || row[1]>=100 || row[1]>penalty)
+      return false;
+    [last,penalty]=row;
+  }
+  return true;
+}
+
 function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
   const {stats,now,memory:{encounters:db,training}}=c;
   if (!whole(stats?.unspentXp) || !stats.unspentXp || !whole(db?.xp) || !db.xp ||
@@ -90,12 +108,12 @@ function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
         offers.set(key,{...funds,kind:"trial",lesson});
     }
   }
-  const tried=new Set(), active=new Set();
+  const tried=new Set(), active=new Set(), recovered=new Set();
   for (const {live:r} of Object.values(training.productivity)) {
     if (r?.kind!=="casting" || !valid(r.id)) continue;
     tried.add(r.id);
     const skill=stats.skills?.[r.id];
-    if (!(r.n>=8 && r.level===stats.level && r.training>=2 && r.training===skill?.training &&
+    if (!(r.n>0 && r.level===stats.level && r.training>=2 && r.training===skill?.training &&
         r.rank===skill.ranks && r.base===skill.base && r.bonus===skill.current-skill.base &&
         r.at>=r.start && r.start>=0 && r.at<=now && now-r.at<3600000 && now-r.start<7200000)) continue;
     let n=0,success=0;
@@ -106,18 +124,21 @@ function schoolOffers(c,roles,owned,reserved,offers,firstLesson) {
       success+=task.xp;
     }
     if (n>=8 && whole(r.n) && n<=r.n && success>=.75*n) active.add(r.id);
+    else if (r.n<8 && whole(r.n) && n===r.n && success===n && recoveredPractice(c,r))
+      recovered.add(r.id);
   }
-  if (!active.size) return;
-  const known=owned();
+  if (!active.size && !recovered.size) return;
+  const known=active.size && owned();
   for (const id of roles()) {
     const key="skills:"+id, skill=stats.skills?.[id];
+    const practiced=active.has(id) || recovered.has(id);
     if (reserved?.[key] || !(skill?.training>=2 && whole(skill.ranks) && whole(skill.base) &&
-        valid(skill.nextCost)) || !active.has(id) && (tried.has(id) || known.has(id))) continue;
+        valid(skill.nextCost)) || !practiced && (!active.size || tried.has(id) || known.has(id))) continue;
     const returns=training.returns?.[key];
     if (returns?.training===skill.training && returns.n>=3 && !(returns.gain>=.5*returns.n)) continue;
-    const kind=active.has(id)?"active":"trial";
+    const kind=practiced?"active":"trial";
     const funds=practiceFunds(kind,db,stats,training.schoolFunds?.[kind]);
-    if (funds && skill.nextCost<=funds.limit) offers.set(key,{...funds,kind});
+    if (funds && skill.nextCost<=funds.limit) offers.set(key,{...funds,kind,recovered:recovered.has(id)});
   }
 }
 
@@ -435,6 +456,7 @@ export function skillTraining(c,issue,owned) {
     const funds=m.training.schoolFunds ??= {};
     funds[bid.kind]={...bid.entry,spent:bid.entry.spent+p.cost};
     p.schoolTrial=bid.kind;
+    if (bid.recovered) p.recoveredPractice=true;
     if (bid.lesson) p.lesson=bid.lesson;
   }
   return {observe,step,result,confirmed,needs,upkeep,beforeRaise,explore:ranks.explore,

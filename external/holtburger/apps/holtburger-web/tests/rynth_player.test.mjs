@@ -23880,7 +23880,7 @@ test("the character can read a refused spell's own displayed materials and see c
 test("component inspection skips absent books, ambiguous personal formulas, bad labels and stale attempts",async t=>{
   for (const mode of ["no refusal","old","future","missing","forgot","stale","unread","partial","personal",
       "version","wrong","label","ambiguous","empty","error","duplicate","unknown stack","split","bad identity"]) {
-    const {client,h,r,book,refusal,now,items,study,events,log,queries}=await materialScene(t);
+    const {client,h,r,id,book,refusal,now,items,study,events,log,queries}=await materialScene(t);
     if (mode==="no refusal") delete refusal.shortage;
     if (mode==="old") refusal.shortage.at=now-7200000;
     if (mode==="future") refusal.shortage.at=now+1;
@@ -23901,7 +23901,11 @@ test("component inspection skips absent books, ambiguous personal formulas, bad 
     if (mode==="split") items.push({...items[0],guid:9101,wcid:9101});
     if (mode==="bad identity") r.id++;
     study.observe(now,items);
-    assert.equal(events.length,0,mode);
+    const reason={unread:"record",partial:"formula",personal:"personal",version:"version",wrong:"label",
+      label:"label",ambiguous:"label",error:"unavailable",duplicate:"pack","unknown stack":"stack",
+      split:"ambiguous","bad identity":"record"}[mode];
+    if (reason) study.observe(now+20000,items);
+    assert.deepEqual(events,reason?[{kind:"spell-card-deferred",id,reason}]:[],mode);
     assert.equal(refusal.next,now+1200000,mode);
     if (["no refusal","old","future","missing","forgot","stale"].includes(mode))
       assert.deepEqual(log,[],mode);
@@ -24583,5 +24587,368 @@ test("a fresh small correction under mild vitae still needs a stable opponent an
     assert.equal(!retreated(),pass);
     if (pass) assert.equal(events.find(e=>e.type==="fight-recheck")?.remainingMs,start.extra-6000);
     else assert.ok(events.find(e=>e.type==="retreat").exchange.riseBp>0);
+  }
+});
+
+async function recoveringStudent(school=3) {
+  const f=castingStudent(),{c,memory:m,panel,skills,stats,known,policy}=f;
+  const {investment}=await import("../rynth/cybernetic/player_returns.js");
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  const id=inqSkillForSchool(school);
+  panel.find(p=>p.id===903).id=id;
+  const skill=skills[id]={...skills[903]};
+  delete skills[903];known.delete(903);known.add(id);
+  m.training={};m.metrics.deaths=1;m.level=stats.level;
+  c.investment=investment(c,()=>{},123);
+  function cast(penalty,extra={},ok=true,bonus=5-penalty) {
+    m.vitae=c.lastPenalty=penalty;
+    skill.current=skill.base+bonus;
+    const p={kind:"cast",id:1001,magic:true,school,tool:721,listed:16,debit:3,form:2,sent:c.now,...extra};
+    c.now+=1500;
+    policy.result(p,ok);
+  }
+  const row=()=>m.training.productivity?.["casting/"+id];
+  return {...f,id,cast,row,skill};
+}
+
+test("recovery practice opens only its own measured school after a confirmed cast at full strength",async()=>{
+  for (const school of [2,3,4]) {
+    const {policy,c,cast,row,memory:m,stats,skill,id,attach}=await recoveringStudent(school);
+    for (const penalty of [5,5,5,3,3,2,1]) {
+      cast(penalty);
+      assert.equal(policy.needs(),undefined);
+    }
+    cast(0);
+    assert.equal(row().live.n,1);
+    assert.equal(row().live.recovery.casts.length,8);
+    assert.equal(row().before,undefined);
+    assert.equal(row().last,undefined);
+    assert.deepEqual(attach().needs(),{["skills:"+id]:1.25});
+    assert.equal(m.training.schoolFunds,undefined);
+    const order={kind:"raise",...advance(stats,null,()=>false,policy.needs())};
+    assert.equal(order.id,id);
+    policy.beforeRaise(order);
+    assert.equal(order.schoolTrial,"active");
+    assert.equal(order.recoveredPractice,true);
+    assert.deepEqual(m.training.schoolFunds.active,{from:600000,initial:1000,spent:800});
+    assert.equal(m.training.schoolFunds.trial,undefined);
+    order.sent=c.now;c.now+=500;
+    stats.unspentXp-=800;skill.ranks++;skill.base++;skill.current++;
+    policy.result(order,true);
+    assert.equal(row(),undefined);
+    assert.deepEqual(c.investment.values(),{});
+    assert.equal(attach().needs(),undefined);
+  }
+});
+
+test("recovery practice rejects a different life, another skill panel, broken streaks and stale evidence",async()=>{
+  for (const mode of ["seven","death","age","level","training","base","rank","bonus","fall","relapse",
+      "lost","fizzle","uncertain","interrupted","missing","travel","different","unverified","clock","malformed"]) {
+    const {cast,skill,memory:m,c,stats,policy,row}=await recoveringStudent();
+    for (const n of [5,5,5,4]) cast(n);
+    if (mode==="death") m.metrics.deaths++;
+    if (mode==="age") c.now+=3600000;
+    if (mode==="level") m.level=++stats.level;
+    if (mode==="training") skill.training++;
+    if (mode==="base") skill.base++;
+    if (mode==="rank") skill.ranks++;
+    if (mode==="malformed") row().live.recovery.casts={at:17};
+    if (mode==="clock") c.now-=1500;
+    if (mode==="lost") m.lossAt=c.now;
+    if (mode==="unverified") m.metrics.deaths=undefined;
+    if (mode==="bonus") cast(4,{},true,2);
+    else if (mode==="fall") cast(3,{},true,0);
+    else if (mode==="relapse") cast(5);
+    else if (mode==="fizzle") cast(3,{refused:true,code:0x0402},false);
+    else if (mode==="uncertain") cast(3,{},false);
+    else if (mode==="interrupted") cast(3,{interrupted:true});
+    else if (mode==="missing") cast(3,{refused:true,code:1},false);
+    else if (mode==="travel") cast(3,{travel:true});
+    else if (mode==="different") cast(3,{school:2});
+    else if (mode!=="seven") cast(3);
+    m.lossAt=undefined;
+    for (const n of [2,1,0]) cast(n);
+    assert.equal(policy.needs(),undefined,mode);
+  }
+});
+
+test("recovery practice keeps the regular price, reserve, panel and recency limits",async()=>{
+  for (const mode of ["death","current","sheet","pending","rank","panel","spent","reserved","cold",
+      "malformed","duplicate","reverse","early","future","empty","task","age","no gains"]) {
+    const {cast,memory:m,skill,panel,id,c,policy,row}=await recoveringStudent();
+    for (const n of [5,5,5,4,3,2,1,0]) cast(n);
+    const a=row().live, rows=a.recovery.casts;
+    const key="skills:"+id;
+    if (mode==="death") m.metrics.deaths++;
+    if (mode==="current") c.lastPenalty=1;
+    if (mode==="sheet") m.vitae=1;
+    if (mode==="pending") m.lossAt=c.now;
+    if (mode==="rank") skill.ranks++;
+    if (mode==="panel") panel.find(p=>p.id===id).disputed=true;
+    if (mode==="spent") m.training.schoolFunds={active:{from:600000,spent:300,initial:1000}};
+    if (mode==="cold") skill.nextCost=1001;
+    if (mode==="malformed") rows[3]=null;
+    if (mode==="duplicate") rows[1][0]=rows[0][0];
+    if (mode==="reverse") rows[5][1]=4;
+    if (mode==="early") rows[7][1]=1;
+    if (mode==="future") rows[7][0]++;
+    if (mode==="empty") rows.pop();
+    if (mode==="task") a.tasks={};
+    if (mode==="age") c.now=rows[0][0]+3600000;
+    if (mode==="no gains") m.training.returns={[key]:{training:2,n:4,gain:1}};
+    assert.equal(policy.needs(mode==="reserved"?{[key]:2}:undefined),undefined,mode);
+  }
+});
+
+test("recovery practice retains only eight successes and yields to ordinary measured attempts",async()=>{
+  const {cast,row,policy,id}=await recoveringStudent();
+  for (const n of [5,5,5,4,4,3,3,2,2,1,0]) cast(n);
+  assert.deepEqual(row().live.recovery.casts.map(x=>x[1]),[4,4,3,3,2,2,1,0]);
+  for (let i=1;i<8;i++) {
+    assert.deepEqual(policy.needs(),{["skills:"+id]:1.25});
+    cast(0);
+  }
+  assert.equal(row().live.n,8);
+  assert.equal(row().live.recovery,undefined);
+  assert.deepEqual(policy.needs(),{["skills:"+id]:1.25,"skills:901":1});
+});
+
+test("deferred spell cards report only once for a witnessed shortage and recover on fresh labels",async t=>{
+  const {client,now,study,items,events,id,refusal,m}=await materialScene(t);
+  const saved=JSON.stringify(m),get=client.getSpellComponentRecord;
+  delete client.getSpellComponentRecord;
+  study.observe(now,items);
+  assert.deepEqual(events,[{kind:"spell-card-deferred",id,reason:"client"}]);
+  client.getSpellComponentRecord=()=>{throw new Error("sensitive detail");};
+  study.observe(now+11000,items);
+  assert.equal(events.length,1);
+  assert.equal(JSON.stringify(m),saved);
+  refusal.shortage.at=now+16000;
+  study.observe(now+22000,items);
+  assert.deepEqual(events[1],{kind:"spell-card-deferred",id,reason:"unavailable"});
+  assert.equal(JSON.stringify(events).includes("sensitive detail"),false);
+  client.getSpellComponentRecord=get;
+  study.observe(now+33000,items);
+  assert.equal(events[2].kind,"spell-materials");
+  assert.equal(events[2].spells[0].missing.length,1);
+  assert.equal(refusal.next,now+1200000);
+});
+
+test("a slow component prefetch remains silent while a failed load is explained without touching the spell",async t=>{
+  const {client,now,study,items,events,id,m}=await materialScene(t);
+  const saved=JSON.stringify(m);
+  client.getSpellComponentRecord=()=>null;
+  client.prefetchSpellComponentsTable=async()=>{throw Error("sensitive detail");};
+  study.observe(now,items);
+  await new Promise(resolve=>setImmediate(resolve));
+  study.observe(now+30000,items);
+  assert.deepEqual(events,[]);
+  study.observe(now+60000,items);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(events,[{kind:"spell-card-deferred",id,reason:"unavailable"}]);
+  assert.equal(JSON.stringify(m),saved);
+});
+
+test("a quiet approach can offer one turn before a stall without restarting the search",()=>{
+  for (const mode of ["ready","short","too late","spent","gap","other","combat","wounded","tired",
+      "pending","lost","appraisal","replacement","progress","nearby","changed","recovery","contact"]) {
+    const {step,pose,c,now,key,record,calls,memory:m,events}=searchField(0,mode==="nearby"?120:450);
+    step(now);
+    assert.equal(c.goal.frontier.entrance,key,mode);
+    const v=c.voyages;
+    if (mode==="spent") c.goal.frontier.retrace=true;
+    if (mode==="other") c.goal.frontier.entrance=key+"1";
+    const n=mode==="short"?12:mode==="too late"?71:27;
+    for (let i=1;i<=n;i++) {
+      c.now=now+i*1000;
+      if (mode==="gap" && i%3) continue;
+      if (mode==="contact" && i===16)
+        v.checkOpening({...record,at:c.now,kind:"portal",guid:12,distance:43},key,"company");
+      if (mode==="pending" && i===n) m.pending={kind:"loot"};
+      v.observe(mode==="progress" && i>24?testOpeningOffset(pose,24):pose,mode==="wounded"?.91:1,
+        mode==="tired"?.72:1,mode!=="combat" || i<n);
+    }
+    if (mode==="lost") m.lossAt=c.now;
+    if (mode==="appraisal") m.portalFacts[key].at=c.now;
+    if (mode==="replacement") m.discovery.openings[key]={...record};
+    if (mode==="changed") m.vitae=5;
+    const aim=v.direction(pose,[],c.interactions.model.eligibleOpening,mode==="recovery");
+    assert.equal(aim?.retraceSince,mode==="ready"?now:undefined,mode);
+    if (mode==="ready") {
+      c.goal.frontier.retrace=true;
+      c.now=now+29000;
+      v.observe(pose,1,1,true);
+      assert.equal(v.direction(pose,[],c.interactions.model.eligibleOpening).retraceSince,undefined);
+      c.now=now+91000;
+      assert.equal(v.direction(pose,[],c.interactions.model.eligibleOpening),undefined);
+      const end=events.find(e=>e.type==="entrance-search-end");
+      assert.equal(end.reason,"stalled");
+      assert.equal(end.duration,91000);
+      assert.equal(end.scoutDelayMs,28000);
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a witnessed reversal on an untried entrance can yield to a short clear turn on known ground",()=>{
+  for (const mode of ["loop","at limit","far","blocked","near","unverified","new","reward","wounded",
+      "recent","supply","return","survey","stale","early","recovery","jump","trail","gap","danger",
+      "blocked heading","progress","side job","recent combat","open edge"]) {
+    const {m,pose,now}=openMargins(),[x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const lead={key:"door",repeat:false,x,y:y-610,d:610,retraceSince:now-25000};
+    const back={...pose,kind:"scout",x:pose.x+48,score:-40};
+    const turn={...pose,kind:"scout",y:pose.y+(mode==="far"?49:mode==="at limit"?36:34),score:0};
+    const track=Array.from({length:13},(_,i)=>({at:now-12000+i*1000,xy:[x+8*Math.min(i,12-i),y]}));
+    m.visits[tile(back)]=now-7500;
+    if (mode==="unverified") delete lead.retraceSince;
+    if (mode==="recent") m.visits[tile(turn)]=now-72000;
+    if (mode==="reward") m.metrics.lastXpMs=now-10000;
+    if (mode==="new") track.splice(0,4);
+    if (mode==="near") Object.assign(lead,{y:y-140,d:140});
+    if (mode==="supply") lead.supplier=true;
+    if (mode==="return") lead.repeat=true;
+    if (mode==="survey") lead.allowance=125000;
+    if (mode==="wounded") turn.relief=true;
+    if (mode==="side job") turn.emptySearch={toward:"other"};
+    if (mode==="stale") lead.retraceSince=now-72000;
+    if (mode==="early") lead.retraceSince=now-11000;
+    if (mode==="recovery") lead.continuing=true;
+    if (mode==="jump") track.splice(2,2);
+    if (mode==="gap") track[6].at-=7000;
+    if (mode==="trail") track.unshift({at:now-24000,xy:[x,y+35]});
+    if (mode==="danger") m.danger[tile(turn)]=now+1000;
+    if (mode==="blocked heading") turn.narrow=true;
+    if (mode==="progress") lead.x+=350;
+    if (mode==="open edge") turn.objCellId+=65536;
+    const avoid=mode==="recent combat"?[{...turn,y:turn.y+14}]:[];
+    const count=m.discovery.blocks.count;
+    const choice=frontierChoice(back,[back,turn],m,pose,now,g=>g!==turn || mode!=="blocked",lead,
+      undefined,avoid,{track});
+    const change=["loop","at limit"].includes(mode);
+    assert.equal(choice===turn,change,mode);
+    assert.equal(!!choice.frontier?.retrace,change,mode);
+    if (change) {
+      assert.equal(choice.frontier.entrance,lead.key);
+      assert.equal(choice.frontier.gain,mode==="loop"?-34:-36);
+    }
+    assert.equal(m.discovery.blocks.count,count,mode);
+  }
+});
+
+test("a completed portion of the walk can retire only measured travel on a safe paid return",()=>{
+  const {key,prior,visit,now}=revisitableField();
+  visit.travel=100000;
+  visit.expenses=5000;
+  const a=rememberVisit({},key,prior,now);
+  const snapshot=structuredClone(a);
+  for (const [walk,advanced,change] of [[30000,25000,-25000],[30000,98000,-70000],[100000,70000,0],
+      [0,900000,-100000],[130000,30000,30000],[130000,0,30000],[30000,-5000,0],
+      [30000,Infinity,0],[30000,NaN,0]]) {
+    const q=destination(a,now,walk,0,advanced);
+    assert.equal(q.estimate,hourly(visit.xp,visit.duration+5000+change));
+    assert.equal(q.advancedMs,change<0?-change:undefined);
+  }
+  assert.deepEqual(a,snapshot);
+  for (const changes of [{approach:0},{approach:visit.duration},{deaths:1},{dry:1},{withdrawals:1},
+      {inside:0},{returns:0}]) {
+    const x={...a,...changes};
+    assert.deepEqual(destination(x,now,30000,0,70000),destination(x,now,30000));
+  }
+  const b={...prior,visit:{...visit,at:now-1000}};
+  const db={[key]:a};
+  rememberVisit(db,key,b,now);
+  const two=destination(a,now,30000,0,27000);
+  assert.equal(two.n,2);
+  assert.equal(two.advancedMs,27000);
+  assert.equal(two.estimate,hourly(visit.xp,visit.duration+5000-27000));
+});
+
+test("only a measured directed return can reprice its own remaining walk and does not extend the clock",()=>{
+  for (const mode of ["earn","other","unpriced","no travel","no earnings","gaps","combat","tired","wounded",
+      "penalty","unresolved","pending","risk","idle","back","new visit","no sample","strong field",
+      "near price","near price without walk"]) {
+    const {c,pose,record,key,memory:m,now,visit,track,prior,events}=revisitableField(),v=c.voyages;
+    c.lastPenalty=m.vitae=0;
+    if (mode!=="no travel" && mode!=="near price without walk") visit.travel=100000;
+    const aim=v.direction(pose,track,c.interactions.model.eligibleOpening);
+    assert.equal(aim?.key,key,mode);
+    assert.equal(aim.advancedMs,undefined);
+    const start={...pose};
+    c.goal={kind:"scout",frontier:{entrance:mode==="other"?key+"x":key}};
+    for (let i=1;i<=60;i++) {
+      c.now=now+i*1000;
+      if (mode==="no sample" || mode==="gaps" && i%3) continue;
+      if (mode==="pending") m.pending={kind:"loot"};
+      if (i===9 && mode!=="no earnings") v.paid({pose,wcid:151,gain:1000});
+      if (mode==="strong field" && i%17===0) v.paid({pose,wcid:151,gain:50000});
+      if (mode.startsWith("near price") && i%17===0) v.paid({pose,wcid:151,gain:5000});
+      Object.assign(pose,testOpeningOffset(start,mode==="idle" || mode==="back" && i>55?0:i*6));
+      v.observe(pose,mode==="wounded"?.7:1,mode==="tired"?.7:1,mode!=="combat");
+    }
+    delete m.pending;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="new visit") prior.visit={...visit,at:now+50000};
+    if (mode==="penalty") c.lastPenalty=m.vitae=1;
+    if (mode==="risk") m.expeditions[key].withdrawals++;
+    if (mode==="unpriced") v.caution(false);
+    const sample=track.map(t=>({...t,at:t.at+60000}));
+    const booked=structuredClone(m.expeditions[key].history);
+    const next=v.direction(pose,sample,c.interactions.model.eligibleOpening);
+    const accepted=mode==="earn" || mode==="near price";
+    assert.equal(!!next?.advancedMs,accepted,mode);
+    assert.equal(events.filter(e=>e.type==="entrance-advance").length,accepted?1:0,mode);
+    if (mode==="strong field" || mode==="near price without walk") assert.equal(next,undefined,mode);
+    if (accepted) {
+      assert.equal(next.advancedMs,59000);
+      assert.equal(next.walk,40000);
+      assert.ok(next.value>aim.value);
+      assert.deepEqual(m.expeditions[key].history,booked);
+      assert.equal(v.direction(pose,sample,c.interactions.model.eligibleOpening).advancedMs,59000);
+      assert.equal(events.filter(e=>e.type==="entrance-advance").length,1);
+      c.now+=92000;
+      assert.equal(v.direction(pose,sample,c.interactions.model.eligibleOpening),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    c.detach();
+  }
+});
+
+test("a fresh trigger can outrank a formerly inactive distant opening within twice the walk",()=>{
+  for (const mode of ["eligible","edge","far","unknown","revived","asleep","stale","future","bad flag",
+      "local","alone","closed","level","failed","reverse","near","not witnessed","changed","saved"]) {
+    const {step,c,now,pose,key,record,calls,events,memory:m}=searchField(0,mode==="local"?110:450);
+    const d=mode==="edge"?900:mode==="far"?920:mode==="near"?380:785;
+    const there=testOpeningOffset(pose,d);
+    const other="portal:371:"+tile(there);
+    record.inactiveAt=now-2000000;
+    if (mode==="unknown") delete record.inactiveAt;
+    if (mode==="revived") {delete record.inactiveAt;record.triggerAt=record.at;}
+    if (mode==="bad flag") record.inactiveAt="none";
+    const p={...there,at:record.at,triggerAt:record.at,min:0,max:0};
+    if (mode==="asleep") {delete p.triggerAt;p.inactiveAt=now-1900000;}
+    if (mode==="stale") p.at=p.triggerAt=now-86400000;
+    if (mode==="future") p.at=p.triggerAt=now+250;
+    if (mode==="closed") m.cooldown["seek:"+other]=now+12000;
+    if (mode==="level") p.min=m.level+1;
+    if (mode==="failed") m.places[other]={failures:2,streak:2,at:now-2000};
+    if (mode==="not witnessed") delete p.triggerAt;
+    if (mode==="changed") p.at++;
+    if (mode!=="alone") {
+      m.discovery.openings[other]=p;
+      m.portalFacts[other]={wcid:371,at:record.at};
+    }
+    if (mode==="reverse") m.discovery.openings={[other]:p,[key]:record};
+    if (mode==="saved") m.discovery.openings=JSON.parse(JSON.stringify(m.discovery.openings));
+    const before=structuredClone(m.discovery.openings);
+    step(now);
+    const chosen=events.find(e=>e.type==="entrance-search");
+    const switched=["eligible","edge","reverse","saved"].includes(mode);
+    assert.equal(c.goal?.frontier?.entrance,switched || mode==="near"?other:key,mode);
+    assert.equal(!!chosen?.avoidedInactive,switched,mode);
+    assert.equal(chosen?.avoidedDelay,undefined,mode);
+    assert.deepEqual(m.discovery.openings,before,mode);
+    assert.deepEqual(calls,[]);
+    c.detach();
   }
 });
