@@ -3,6 +3,7 @@ import { combatSignal, observedStance } from "./player_signals.js";
 import { forgetFlights } from "./player_motion.js";
 import { learnRisk, riskSample, escapeResult, posterior } from "./player_risk.js";
 import { isEnvCellId } from "../nav_frame.js";
+import { isOutdoorCell } from "../../scene3d/target_cycle.js";
 
 // Counters are per character. No names, chat, GUIDs or raw event list are
 // saved. A campaign sample/checkpoint carries the accumulator as usual.
@@ -575,6 +576,8 @@ export function encounters(c,onAttack) {
     const f=fight;
     fight=undefined;
     if (!f?.mode || !f.wcid || !(f.level>0)) return;
+    // A nearby opponent does not establish who caused a later loss.
+    if (f.waiting && result!=="wins") result="lost";
     const v=f.v;
     v[index.bouts]=1;
     v[index[result]]=1;
@@ -696,7 +699,25 @@ export function encounters(c,onAttack) {
     flight=undefined;
     return chase;
   }
-  function track(actor,group=1) {
+  // The selector can briefly clear its lock between swings. Keep one
+  // accounting interval only while the same measured opponent remains
+  // alone in reach on consecutive surveys. Never request a new lock.
+  function sameDefender(f,visible,mode) {
+    if (!visible || !f.guid || !f.wcid || !f.mode || f.switched || f.group!==1 || !(f.enemy>0 && f.enemy<=1.2*f.level) ||
+        f.level!==c.stats?.level || f.max!==max || !(hp>0) || mode && mode!==f.mode ||
+        m.types?.[f.wcid]?.variable || m.pending && m.pending.kind!=="heal" || c.goal ||
+        f.joins>=6 || !(c.now>=f.last && c.now-f.last<5000 && c.now-f.at<30000 &&
+          c.now>=(f.survey ?? f.last) && c.now-(f.survey ?? f.last)<=1500) || !combat.underAttack() ||
+        combat.locked && combat.locked!==f.guid || h.snap.pose?.cellResolved===false ||
+        !isOutdoorCell(h.snap.pose?.objCellId) || !isOutdoorCell(f.cell)) return false;
+    const p=visible.find(p=>p.guid===f.guid);
+    if (!p || p.kind!=="creature" || p.wcid!==f.wcid || p.level!==f.enemy || p.at!==c.now ||
+        !isOutdoorCell(p.objCellId) || p.cellResolved===false || !(p.distance>=0 && p.distance<6) ||
+        visible.some(q=>q.kind==="creature" && q.guid!==p.guid && q.distance<=12)) return false;
+    const label=h.TryGetObjectName?.(p.guid);
+    return !!label && names.get(label.toLowerCase())===p && combat.recentAttacker(label);
+  }
+  function track(actor,group=1,visible) {
     const health=c.stats?.vitals?.[1];
     hp=health?.current; max=health?.max;
     observeHealth();
@@ -705,13 +726,22 @@ export function encounters(c,onAttack) {
       fight.hit=true;
       fight.drop=Math.max(fight.drop || 0,fight.hp-hp);
     }
-    if (fight && (!actor || actor.guid!==fight.guid || actor.wcid!==fight.wcid)) {
-      if (!actor && c.now-fight.last<1800) return;
-      if (c.now-fight.at>=2000) finish("lost");
+    const mode=actor || fight && visible ? modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode) : 0;
+    if (fight && (!actor || fight.waiting || actor.guid!==fight.guid || actor.wcid!==fight.wcid)) {
+      const same=!fight.split && sameDefender(fight,visible,mode);
+      if (!actor) {
+        fight.survey=c.now;
+        if (!same) fight.split=true;
+        if (c.now-fight.last<1800) return;
+        if (same) {fight.waiting=true;return;}
+      }
+      if (same && fight.waiting && group===1 && actor?.guid===fight.guid && actor.wcid===fight.wcid) {
+        fight.joins=(fight.joins || 0)+1;
+        db.rejoined=(db.rejoined || 0)+1;
+      } else if (c.now-fight.at>=2000) finish("lost");
       else fight=undefined;
     }
     if (!actor?.wcid || !(hp>0 && max>0)) return;
-    const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
     if (!fight) {
       const s=c.stats?.vitals?.[3];
       fight={at:c.now,hp,max,wcid:actor.wcid,guid:actor.guid,level:c.stats?.level,
@@ -725,6 +755,11 @@ export function encounters(c,onAttack) {
         fight.walk={distance:g.distance,delay:c.now-g.start};
       }
     }
+    if (fight.survey!=null) {
+      delete fight.waiting;
+      delete fight.survey;
+      delete fight.split;
+    }
     fight.last=c.now;
     fight.group=Math.max(fight.group || 1,Math.min(16,group));
     fight.cell=actor.objCellId;
@@ -736,6 +771,11 @@ export function encounters(c,onAttack) {
   }
   function kill(guid,count) {
     lastWin=undefined;
+    if (fight?.waiting && (count!==1 || fight.guid!==guid || !(c.now>=fight.survey &&
+        c.now-fight.survey<=1500 && c.now-fight.last<5000 && c.now-fight.at<30000))) {
+      finish("lost");
+      return;
+    }
     if (count===1 && fight?.guid===guid) finish("wins");
     else fight=undefined;
     return lastWin?.wcid;

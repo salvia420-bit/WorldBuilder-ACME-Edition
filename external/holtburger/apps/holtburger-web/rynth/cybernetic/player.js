@@ -976,12 +976,17 @@ export function drivePlayer(c) {
     // Threats, healing kits and worn equipment retain first choice.
     const quiet=!combat.underAttack() && !combat.locked && !escape && !rest && hp()>=.9 && stam()>=.7;
     materials.observe(c.now,items,quiet && !m.pending && !practice.busy());
-    if (merchants.searching()) merchants.observe(pose,!quiet || live.some(p=>p.kind==="creature" && p.distance<48),
-      !!escape || hp()<.9 || stam()<.7 || m.lossAt!=null || m.recoveringSince!=null ||
-        m.vitae!==c.lastPenalty || c.lastPenalty>5 || m.danger[tile(pose)]>c.now,
-      quiet && hp()>=.95 && stam()>=.8 && !m.pending && !shop && !busyLoot() &&
-        !m.discovery.outing && !returns.length && !blocked("market") && !blocked("marketMaterials"),
-      shoppingList);
+    if (merchants.searching()) {
+      const near=live.filter(p=>p.kind==="creature" && p.distance<48);
+      const clearPass=quiet && hp()>=1 && stam()>=.8 && c.lastPenalty===0 && !hard.length &&
+        near.length<=1 && near.every(p=>p.distance>=24 && !p.approaching);
+      merchants.observe(pose,!quiet || near.length>0,
+        !!escape || hp()<.9 || stam()<.7 || m.lossAt!=null || m.recoveringSince!=null ||
+          m.vitae!==c.lastPenalty || c.lastPenalty>5 || m.danger[tile(pose)]>c.now,
+        quiet && hp()>=.95 && stam()>=.8 && !m.pending && !shop && !busyLoot() &&
+          !m.discovery.outing && !returns.length && !blocked("market") && !blocked("marketMaterials"),
+        shoppingList,clearPass);
+    }
     if (quiet && !m.pending && !practice.busy()) {
       let lowReturns;
       for (const p of live) if (p.kind==="portal") {
@@ -2139,8 +2144,9 @@ export function drivePlayer(c) {
       incoming.at=c.now;
     }
   }
-  const heldUnderFire=()=>incoming?.at===c.now && incoming.previous<incoming.hit &&
-    c.now-incoming.previous<=24000 && c.now-incoming.hit<=12000 && combat.underAttack() &&
+  const repeatedHits=()=>incoming?.at===c.now && incoming.previous<incoming.hit &&
+    c.now-incoming.previous<=24000 && c.now-incoming.hit<=12000 && combat.underAttack();
+  const heldUnderFire=()=>repeatedHits() &&
     live.some(p=>p.kind==="creature" && p.distance>12 && p.distance<=60 && isOutdoorCell(p.objCellId));
   function checkStep(pose,health) {
     checkFire(pose,health);
@@ -2524,7 +2530,9 @@ export function drivePlayer(c) {
     const switchLoss=lossOnSwitch(locked,surrounded,continuous,health,viewMax);
     // Preserve the prior exchange's cost. A new lock alone cannot
     // identify the attacker or establish another failed fight.
-    study.track(binding() || switchLoss ? undefined : locked,group);
+    const observing=!binding() && !switchLoss;
+    study.track(observing ? locked : undefined,group,observing && continuous && !escape &&
+      !shop && !rest && !practice.busy() && !armor.busy() && !m.discovery.outing ? live : undefined);
     if (preparing && (locked || combat.underAttack() || isEnvCellId(pose.objCellId) ||
         live.some(p=>p.kind==="creature" && p.distance<30))) endPreparation("interrupted");
     if (combat.kills>lastKills) {
@@ -4067,16 +4075,20 @@ export function drivePlayer(c) {
       const angles=g.stalledAngles ??= [];
       angles.push(Math.atan2(worldY(failed.lb,failed.y)-y,worldX(failed.lb,failed.x)-x));
     }
-    const preferHop=g.detours===1 && !!h.Jump && (!blocked("flightHop") || !!hopLanding) &&
+    const run=escape?.run;
+    const first=failed && !g.detours && g.stalledAngles.length===1 && run?.at===c.now &&
+      !escape.moved && run.held>=1000 && run.range<.5 && pose.cellResolved===true &&
+      !blocked("flightHop") && (repeatedHits() || live.filter(p=>nearbyFoe(p) && p.distance<=12).length>=3);
+    const preferHop=(first || g.detours===1) && !!h.Jump && (!blocked("flightHop") || !!hopLanding) &&
       stam()>=.4 && c.stats.vitals[3].current>=30 && !combat.locked && !m.pending &&
       !live.some(p=>["portal","door","shop"].includes(p.kind) && p.distance<12);
-    const turn=escapeTurn(h.s,pose,leg,live,g.stalledAngles,heldUnderFire(),preferHop);
+    const turn=escapeTurn(h.s,pose,leg,live,g.stalledAngles,heldUnderFire(),preferHop && first?"pinned":preferHop);
     if (!turn) return;
     if (!escape && turn.step && (crossesOpening(pose,turn.step,openings) ||
         crossings(pose,{...turn.step,objCellId:turn.step.lb},live,14))) return;
     emit(escape?"escape-turn":"pressure-turn",{reason:turn.reason,queries:turn.queries,found:!!turn.step,
       ...(turn.refined && {refined:turn.refined}),
-      ...(preferHop && {headroom:!!turn.headroom})});
+      ...(preferHop && {headroom:!!turn.headroom,...(first && {first:true})})});
     if (turn.step) return [turn.step];
   }
   // A stalled runner can be moving again when the withdrawal clock

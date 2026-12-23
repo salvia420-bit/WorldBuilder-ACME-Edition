@@ -197,7 +197,7 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
       if (t>0 && Math.hypot(rx-t*ux,ry-t*uy)<1.25) return {reason:"crowd"};
       gap=Math.min(gap,Math.hypot(rx-reach*ux,ry-reach*uy));
     }
-    return {score:gap+2*Math.cos(a-heading),step:{...p,arriveM:1,escapeStep:true},end};
+    return {gap,score:gap+2*Math.cos(a-heading),step:{...p,arriveM:1,escapeStep:true},end};
   }
   try {
     const floor=s.terrainHeightAt(x,y);
@@ -217,7 +217,8 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
     }
     const reason=misses.length?"stalled":test(heading)?.reason;
     if (!reason) return;
-    const options=preferHop && misses.length>=2 ? [] : undefined;
+    const pinned=preferHop==="pinned" && misses.length===1;
+    const options=pinned || preferHop && misses.length>=2 ? [] : undefined;
     let best;
     function consider(angle) {
       const path=test(angle);
@@ -233,17 +234,19 @@ function flightProbe(s,pose,leg,live,misses,hop,quiet=false,ranged=false,proof,p
     // A full ray can cost two sweeps per layer at each walking height.
     let refined=0;
     if (!best && misses.length) for (const n of [1,-1,3,-3,5,-5,7,-7,9,-9,11,-11]) {
-      if (collision.queries>192-16-(options?8:0)) break;
+      if (collision.queries>192-16-(options && !pinned?8:0)) break;
       const angle=heading+n*Math.PI/12;
       if (misses.some(a=>Math.cos(angle-a)>.75)) continue;
       refined++;
       consider(angle);
     }
-    // On the last turn, a runner who still cannot get moving may need
-    // headroom. Preserve the walk when no suitable turn can be proved.
+    // Repeated hits or a close crowd can make the first stalled turn
+    // the only chance to line up a hop. For that turn, keep at least
+    // the original separation and stay close to the best walking score.
     // Each layer can also require a reverse sweep for initial contact.
     if (options) for (const path of options.sort((a,b)=>b.score-a.score)) {
       if (collision.queries>192-8) break;
+      if (pinned && (path.gap+1e-8<best.gap || path.score+1<best.score)) continue;
       if (!escapeLayers.some((_,i)=>wall(i,from,path.end,1.85,path.step.lb)))
         return {reason,queries:collision.queries,step:path.step,headroom:true,...(refined && {refined})};
     }

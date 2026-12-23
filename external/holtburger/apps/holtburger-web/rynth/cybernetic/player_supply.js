@@ -100,19 +100,26 @@ export function merchantSearch(c) {
   // A short interruption after making progress need not erase the errand.
   // Keep no live object. A paused search cannot affect a decision.
   // Price the entire interruption against the original time limit.
-  function observe(pose,pressure,danger,ready,demand) {
+  function observe(pose,pressure,danger,ready,demand,clearPass=false) {
     if (!target) return;
     if (danger || !outdoor(pose) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false)
       return cancel("pressure");
-    if (!validTime() || target.pause!=null && (c.now<target.pause || c.now-target.pause>=45000))
+    const extra=target.resumeGap!=null;
+    if (!validTime() || target.pause!=null && (c.now<target.pause || c.now-target.pause>=(extra?20000:45000)))
       return cancel("stalled");
+    if (target.pause!=null && extra && !clearPass) return cancel("pressure");
     if (pressure) {
       if (target.pause!=null) return;
       const d=distance(pose,target.view);
-      if (target.resumed || !c.goal?.frontier?.materials || !(d<=target.initial-12 && d<=target.best+12))
+      // Once past halfway, two more clear scout lengths can earn one
+      // brief wait for a passerby. An ordinary interruption still ends
+      // the search. Neither clock nor the best distance is reset here.
+      if (target.second || !c.goal?.frontier?.materials || !(d<=target.initial-12 && d<=target.best+12) ||
+          extra && !(clearPass && ready && d<=target.initial/2 && d<=target.resumeGap-108))
         return cancel("pressure");
       target.pause=c.now;
-      c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start});
+      if (extra) target.second=true;
+      c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start,...(extra && {passing:true})});
       return;
     }
     if (target.pause==null || !ready) return;
@@ -120,11 +127,12 @@ export function merchantSearch(c) {
     if (!need?.parts?.size) return cancel("resolved");
     if (!matches(need)) return cancel("unavailable");
     const d=distance(pose,target.view), left=target.budget-(c.now-target.start);
-    if (!(d<=target.initial-12 && d<=target.best+12 && d*target.walk+12000<=left))
+    const limit=extra?Math.min(target.best+54,target.resumeGap-54):target.best+12;
+    if (!(d<=target.initial-12 && d<=limit && d*target.walk+12000<=left))
       return cancel("cost");
     c.emit("material-search-resume",{distance:Math.round(d),ms:c.now-target.pause,left});
     delete target.pause;
-    target.resumed=true;
+    target.resumeGap=d;
   }
   function direction(pose,track,demand) {
     const now=c.now, sellers=m.discovery.sellers;
