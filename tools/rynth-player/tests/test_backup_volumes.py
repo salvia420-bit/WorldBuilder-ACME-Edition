@@ -3,6 +3,8 @@ from contextlib import redirect_stdout
 import errno
 import importlib.util
 import io
+import socket
+import threading
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -73,6 +75,58 @@ class Volumes(unittest.TestCase):
             self.assertRaises(RuntimeError, storage.destinations, self.roots)
         self.assertFalse(list(target.iterdir()))
         self.assertEqual(storage.destinations(self.roots), [self.b / 'wb-headless/saves'])
+
+    def load_owners(self):
+        deps = {'memory_guard': SimpleNamespace(), 'database': SimpleNamespace(R=self.home),
+                'snapshot': SimpleNamespace(snapshot=None), 'web': SimpleNamespace(roots=None),
+                'player_runtime': SimpleNamespace(APP=self.home / 'a/b', R=self.home,
+                                                  CAMP=self.home / 'player', sandbox=None),
+                'player_backup': SimpleNamespace(save=None)}
+        with patch.dict('sys.modules', deps), patch('os.umask'):
+            return module('owner', 'lab/lab.py'), module('supervisor', 'runtime/supervise.py')
+
+    def test_release_only_after_logout_and_before_the_player_archive(self):
+        owner, supervisor = self.load_owners()
+        for urgent in (True, False):
+            owner.STOP = urgent
+            log = []
+            running = SimpleNamespace(poll=lambda: None)
+            client = SimpleNamespace(poll=lambda: None, terminate=lambda: log.append('stop'))
+            def finish(process, command, wait):
+                self.assertIs(process, running)
+                self.assertEqual((command, wait), (b'shutdown\n', 90))
+                log.append('shutdown')
+            def close_player(fd):
+                log.append('logout')
+                supervisor.release_host(['--release-host-fd', str(fd)])
+                log.append('save')
+            outer, inner = socket.socketpair()
+            with outer, inner, patch.object(owner, 'finish', finish):
+                worker = threading.Thread(target=close_player, args=(inner.detach(),), daemon=True)
+                worker.start()
+                owner.await_logout(outer, client, running, running)
+                self.assertNotIn('save', log)
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([x for x in log if x != 'stop'], ['logout', 'shutdown', 'save'])
+            self.assertEqual(log.count('stop'), int(urgent))
+
+    def test_unavailable_channel_keeps_the_ordinary_backup_path(self):
+        owner, supervisor = self.load_owners()
+        supervisor.release_host([])
+        self.assertEqual(self.log.getvalue(), '')
+        outer, inner = socket.socketpair()
+        outer.close()
+        supervisor.release_host(['--release-host-fd', str(inner.detach())])
+        self.assertIn('acknowledgement unavailable', self.log.getvalue())
+        running = SimpleNamespace(poll=lambda: None)
+        for value in (b'', b'?'):
+            outer, inner = socket.socketpair()
+            with outer, patch.object(owner, 'finish') as finish:
+                with inner:
+                    inner.sendall(value)
+                owner.await_logout(outer, running, running, running)
+                finish.assert_not_called()
 
     def test_no_host_or_database_without_exact_client_release(self):
         (self.home / 'player.json').write_text('{"host":"127.0.0.1","port":19000}')

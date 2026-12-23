@@ -1,5 +1,5 @@
 """One low-priority, supervised Rynth campaign on the laptop."""
-import json, os, shutil, signal, sqlite3, subprocess as sp, sys, time, traceback
+import json, os, shutil, signal, socket, sqlite3, subprocess as sp, sys, time, traceback
 from pathlib import Path
 import tempfile
 from player_runtime import APP, R, CAMP, sandbox
@@ -82,6 +82,19 @@ def paused():
     try: return bool(db.execute('select paused from campaign').fetchone()[0])
     finally: db.close()
 
+def release_host(args):
+    """Only the optional lab inherits a one-byte shutdown channel."""
+    if len(args)!=2 or args[0]!='--release-host-fd':
+        return
+    try:
+        with socket.socket(fileno=int(args[1])) as link:
+            link.settimeout(110)
+            link.sendall(b'C')
+            link.recv(1)  # EOF after the local game server has closed.
+    except (OSError,ValueError):
+        # The original backup path still works without a lab handshake.
+        log('Local host shutdown acknowledgement unavailable')
+
 def main():
     if not guard.member(guard.BUILD) or not guard.capped(guard.BUILD): raise RuntimeError('Missing memory cap')
     guard.workload_score(300)
@@ -141,6 +154,8 @@ def main():
         finish(web)
         finish(bridge)
         folder.cleanup()
+        if bot and bot.returncode==0:
+            release_host(sys.argv[1:])
         if bot and bot.returncode==0 and guard.backup_ok():
             save()
             report=R/'players'/(CAMP.name+'.verification.json')

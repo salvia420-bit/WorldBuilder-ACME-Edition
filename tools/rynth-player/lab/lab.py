@@ -1,5 +1,5 @@
 """Optional laboratory owner. No player login, journal or decision API."""
-import json, os, signal, subprocess as sp, sys, time
+import json, os, signal, socket, subprocess as sp, sys, time
 from pathlib import Path
 import database
 import memory_guard as guard
@@ -32,6 +32,28 @@ def finish(p,command=None,wait=60):
             p.terminate()
             try: p.wait(timeout=15)
             except sp.TimeoutExpired: p.kill(); p.wait()
+
+def await_logout(link,client,db,ace):
+    """Free the server before large archives compete for the same memory."""
+    link.settimeout(1)
+    deadline=None
+    while client.poll() is None:
+        if deadline is None and (STOP or db.poll()!=None or ace.poll()!=None):
+            client.terminate()
+            deadline=time.monotonic()+150
+        if deadline is not None and time.monotonic()>=deadline:
+            raise sp.TimeoutExpired('supervisor',150)
+        try:
+            signal_byte=link.recv(1)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if signal_byte==b'C':
+            # The supervisor closed the player and all its companions.
+            # Closing our socket after shutdown releases the archive copy.
+            finish(ace,b'shutdown\n',90)
+        break
 
 def check_private():
     cfg=json.loads((RUN/'Config.js').read_text())
@@ -76,12 +98,13 @@ def main():
                 time.sleep(1)
             else: raise RuntimeError('ACE startup timeout')
         if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
-        client=sp.Popen([sys.executable,'-u',R/'supervise.py'])
-        while client.poll() is None:
-            if STOP or db.poll()!=None or ace.poll()!=None:
-                client.terminate()
-                break
-            time.sleep(1)
+        owner,child_link=socket.socketpair()
+        with owner:
+            with child_link:
+                fd=child_link.fileno()
+                client=sp.Popen([sys.executable,'-u',R/'supervise.py','--release-host-fd',str(fd)],
+                                pass_fds=(fd,))
+            await_logout(owner,client,db,ace)
         if client.wait(timeout=150): raise RuntimeError('Player closed with error')
     finally:
         finish(client,wait=120)
