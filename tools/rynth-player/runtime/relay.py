@@ -19,6 +19,19 @@ async def handle(reader, writer, connect):
     except OSError:
         writer.close()
 
+async def start_player(wire):
+    # The protocol player transfers full JSON snapshots frequently.
+    # Prefer a smaller young generation for the short-lived copies.
+    args = ["/node/bin/node","--no-warnings"]
+    env = None
+    if wire == "protocol":
+        args.extend(["--optimize-for-size","--max-semi-space-size=2"])
+        env = dict(os.environ, MALLOC_ARENA_MAX="2")
+    return await asyncio.create_subprocess_exec(
+        *args,"rynth/cybernetic/campaign.mjs","resume",
+        os.environ['PLAYER_ID'],"--profile","/profile.json","--login","/login.json",
+        "--"+wire,"--minutes",os.environ["PLAYER_MINUTES"],"--checkpoint-minutes","5",env=env)
+
 async def main():
     role, folder, wire = sys.argv[1:]
     ports = [18080, 18765] + ([8770] if wire == 'wire' else [])
@@ -36,10 +49,7 @@ async def main():
             server=await asyncio.start_server(tcp_in,'127.0.0.1',port)
         servers.append(server)
     if role == "inside":
-        work=await asyncio.create_subprocess_exec(
-            "/node/bin/node","--no-warnings","rynth/cybernetic/campaign.mjs","resume",
-            os.environ['PLAYER_ID'],"--profile","/profile.json","--login","/login.json",
-            "--"+wire,"--minutes",os.environ["PLAYER_MINUTES"],"--checkpoint-minutes","5")
+        work=await start_player(wire)
         raise SystemExit(await work.wait())
     await asyncio.gather(*(s.serve_forever() for s in servers))
 

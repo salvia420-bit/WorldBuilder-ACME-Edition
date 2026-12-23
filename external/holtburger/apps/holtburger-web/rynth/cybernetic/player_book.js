@@ -303,7 +303,7 @@ const wantsFocus=x=>x.usable && !x.focus && x.missing.length>=2;
 export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
   let loading=false,prefetched=false,retry=0,next=0,shown="";
   const cards=new Map(), deferred=new Map();
-  let page, reportKey, checked;
+  let page, reportKey, checked, began=false;
   const wanted=new Set();
   // Four more cards per quiet observation. Keep progress local to the
   // open book. Only aggregate counts survive a turn of the page.
@@ -402,7 +402,9 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
             loading=true;
             retry=now+60000;
             Promise.resolve().then(()=>client.prefetchSpellComponentsTable())
-              .then(()=>{retry=0;prefetched=true;},()=>{}).finally(()=>{loading=false;});
+              // The spell card may finish loading during a walk past a
+              // seller. Allow one immediate read when the table arrives.
+              .then(()=>{retry=0;next=0;prefetched=true;},()=>{}).finally(()=>{loading=false;});
           }
           return;
         }
@@ -428,7 +430,11 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
     return out;
   }
   function observe(now,items,quiet=false) {
-    if (now<next) return;
+    // An unfinished action on the first observation must not consume
+    // the first quiet look at the player's loaded book.
+    const first=!began && quiet && book.entries.size && !loading && now>=retry && sheet();
+    if (now<next && !first) return;
+    if (first) began=true;
     next=now+10000;
     const ids=quiet && book.entries.size && sheet() && !loading && now>=retry ? inspect() : [];
     const all=read(now,items,report,ids);

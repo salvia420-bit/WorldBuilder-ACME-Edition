@@ -88,8 +88,47 @@ export function merchantSearch(c) {
         !v && (c.now-q.at>3600000 || m.places?.[key]?.streak)) return;
     return {hits,shelf};
   }
+  function validTime() {
+    return !!target && c.now>=target.at && c.now-target.at<60000 &&
+      c.now>=target.start && c.now-target.start<target.budget &&
+      m.cooldown.materialWalk===target.start+REVIEW_MS;
+  }
+  function matches(need) {
+    const row=fit(target.key,m.discovery.sellers?.[target.key],need);
+    return row && (!target.hits || row.hits) && (!target.shelf || row.hits || row.shelf);
+  }
+  // A short interruption after making progress need not erase the errand.
+  // Keep no live object. A paused search cannot affect a decision.
+  // Price the entire interruption against the original time limit.
+  function observe(pose,pressure,danger,ready,demand) {
+    if (!target) return;
+    if (danger || !outdoor(pose) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false)
+      return cancel("pressure");
+    if (!validTime() || target.pause!=null && (c.now<target.pause || c.now-target.pause>=45000))
+      return cancel("stalled");
+    if (pressure) {
+      if (target.pause!=null) return;
+      const d=distance(pose,target.view);
+      if (target.resumed || !c.goal?.frontier?.materials || !(d<=target.initial-12 && d<=target.best+12))
+        return cancel("pressure");
+      target.pause=c.now;
+      c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start});
+      return;
+    }
+    if (target.pause==null || !ready) return;
+    const need=demand();
+    if (!need?.parts?.size) return cancel("resolved");
+    if (!matches(need)) return cancel("unavailable");
+    const d=distance(pose,target.view), left=target.budget-(c.now-target.start);
+    if (!(d<=target.initial-12 && d<=target.best+12 && d*target.walk+12000<=left))
+      return cancel("cost");
+    c.emit("material-search-resume",{distance:Math.round(d),ms:c.now-target.pause,left});
+    delete target.pause;
+    target.resumed=true;
+  }
   function direction(pose,track,demand) {
     const now=c.now, sellers=m.discovery.sellers;
+    if (target?.pause!=null) return;
     if (!sellers || !outdoor(pose) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false) return;
     if (!target && (now<next || m.cooldown.materialWalk>now)) return;
     next=now+15000;
@@ -107,7 +146,7 @@ export function merchantSearch(c) {
         const score=(row.shelf?1.5:1+Math.min(3,row.hits))*(1-cost/budget);
         if (!(d>60 && cost>0 && score>high)) continue;
         high=score;
-        target={key,start:now,at:now,best:d,view:q.view,hits:row.hits,shelf:row.shelf,
+        target={key,start:now,at:now,best:d,initial:d,walk,view:q.view,hits:row.hits,shelf:row.shelf,
           budget:Math.min(budget,Math.ceil(1.5*cost)+30000)};
       }
       if (!target) return;
@@ -115,17 +154,16 @@ export function merchantSearch(c) {
       c.emit("material-search",{distance:Math.round(target.best),matches:target.hits,budget:target.budget,
         ...(target.shelf && {shelf:true})});
     }
-    const row=fit(target.key,sellers[target.key],need);
-    if (!row || target.hits && !row.hits || target.shelf && !row.hits && !row.shelf) return cancel("unavailable");
+    if (!matches(need)) return cancel("unavailable");
     const d=distance(pose,target.view);
     if (d<=18) return cancel("viewpoint");
-    if (now<target.at || now-target.at>=60000 || now-target.start>=target.budget) return cancel("stalled");
+    if (!validTime()) return cancel("stalled");
     if (d<=target.best-12) {target.at=now;target.best=d;}
     const p=target.view,[x,y]=worldXY(p.objCellId,p.x,p.y);
     return {x,y,d,supplier:true,materials:true};
   }
-  return {sight,direction,cancel,active:key=>!!target && key===target.key &&
-    c.now>=target.at && c.now-target.at<60000 && c.now-target.start<target.budget};
+  return {sight,direction,cancel,observe,searching:()=>!!target,
+    active:key=>validTime() && target.pause==null && key===target.key};
 }
 
 // Expected time saved over the next review interval, priced at the

@@ -1,4 +1,5 @@
 """Local, deterministic checks. No load generation, real signals or live state writes."""
+import asyncio
 import os
 from pathlib import Path
 import signal
@@ -9,7 +10,27 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'runtime'))
 import memory_guard as g
+import relay
 import workload_priority as wp
+
+
+class LaunchTests(unittest.TestCase):
+    def test_only_protocol_changes_the_javascript_heap_preferences(self):
+        original = dict(PLAYER_ID="test", PLAYER_MINUTES="360", PATH="/node/bin")
+        for mode in ("protocol", "wire"):
+            with patch.dict(os.environ, original, clear=True), patch.object(asyncio, "create_subprocess_exec") as run:
+                asyncio.run(relay.start_player(mode))
+                run.assert_awaited_once()
+                args = list(run.call_args.args)
+                self.assertEqual(args[:2], ["/node/bin/node", "--no-warnings"])
+                script = args.index("rynth/cybernetic/campaign.mjs")
+                self.assertEqual(args[2:script], ["--optimize-for-size", "--max-semi-space-size=2"]
+                                 if mode == "protocol" else [])
+                self.assertEqual(args[script+1:], ["resume", "test", "--profile", "/profile.json",
+                    "--login", "/login.json", "--"+mode, "--minutes", "360", "--checkpoint-minutes", "5"])
+                self.assertEqual(run.call_args.kwargs["env"], dict(original, MALLOC_ARENA_MAX="2")
+                                 if mode == "protocol" else None)
+                self.assertEqual(dict(os.environ), original)
 
 
 class GuardTests(unittest.TestCase):

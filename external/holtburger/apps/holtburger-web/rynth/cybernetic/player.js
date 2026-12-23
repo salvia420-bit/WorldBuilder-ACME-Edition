@@ -970,7 +970,12 @@ export function drivePlayer(c) {
     // Threats, healing kits and worn equipment retain first choice.
     const quiet=!combat.underAttack() && !combat.locked && !escape && !rest && hp()>=.9 && stam()>=.7;
     materials.observe(c.now,items,quiet && !m.pending && !practice.busy());
-    if (!quiet || live.some(p=>p.kind==="creature" && p.distance<48)) merchants.cancel("pressure");
+    if (merchants.searching()) merchants.observe(pose,!quiet || live.some(p=>p.kind==="creature" && p.distance<48),
+      !!escape || hp()<.9 || stam()<.7 || m.lossAt!=null || m.recoveringSince!=null ||
+        m.vitae!==c.lastPenalty || c.lastPenalty>5 || m.danger[tile(pose)]>c.now,
+      quiet && hp()>=.95 && stam()>=.8 && !m.pending && !shop && !busyLoot() &&
+        !m.discovery.outing && !returns.length && !blocked("market") && !blocked("marketMaterials"),
+      shoppingList);
     if (quiet && !m.pending && !practice.busy()) {
       let lowReturns;
       for (const p of live) if (p.kind==="portal") {
@@ -3346,9 +3351,9 @@ export function drivePlayer(c) {
           // A street geometry refusal before the first step spends no
           // travel. Permit one different unopened stall on the same clock.
           const second=blocked("market") && otherShop?.material ? otherShop.until : undefined;
-          const ingredients=!resupply && (!indoor || street) && !redirect && !returning &&
+          const ingredients=!resupply && (!indoor || street) && (!redirect || redirect==="ingredients") && !returning &&
             (!blocked("materialWalk") || merchants.active(key) || second) &&
-            (!v ? field || p.distance>=30 || merchants.active(key) || second :
+            (!v ? field || p.distance>=30 || redirect==="ingredients" || merchants.active(key) || second :
               v.objCellId===p.objCellId && distance(p,v)<2 && seenIngredients(v)) &&
             ingredientStop(p,pose,false,second);
           if (ingredients || !blocked("market") && (browse || p.distance<3) || resupply && !second) {
@@ -3850,8 +3855,8 @@ export function drivePlayer(c) {
       // A hint can be visible yet unreachable or outranked. Keep walking
       // until a different actionable interaction actually wins the choice.
       if (g.key===c.goal.key) return;
-      if (redirect==="shop") {
-        if (g.kind!=="shop" || !g.resupply) return;
+      if (redirect==="shop" || redirect==="ingredients") {
+        if (g.kind!=="shop" || !(redirect==="shop"?g.resupply:g.ingredients)) return;
         g.passing=true;
       } else if (!g.interaction && !g.contact && !g.returnPortal) return;
       stop();
@@ -3864,8 +3869,8 @@ export function drivePlayer(c) {
     if (g.frontier?.glance) m.cooldown.glance=c.now+60000;
     if (!escape) rates.selected(g,freeChoice);
     if (!escape && g.frontier?.fieldReturn) fieldPlan.selected(g);
-    if (g.ingredients && !g.secondMaterial) {
-      if (!blocked("materialWalk")) c.goal.localMaterial=true;
+    if (g.ingredients && !g.secondMaterial && !blocked("materialWalk")) {
+      c.goal.localMaterial=true;
       m.cooldown.materialWalk=c.now+REVIEW_MS;
     }
     if (g.kind==="shop") merchants.cancel("visible");
@@ -4849,6 +4854,16 @@ export function drivePlayer(c) {
         live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) && safeShop(p))) {
       g.checkedMarket=true;
       choose(pose,"shop");
+    } else if (freeWalk && g.kind==="scout" && isFreeWalk(g) && !g.checkedIngredients &&
+        !g.issued && !g.outing && !g.relief && !g.departure && !g.forSupplies && !g.frontier?.entrance &&
+        !g.frontier?.fieldReturn && !m.discovery.outing && !loading && !preparing &&
+        !blocked("market") && !blocked("marketMaterials") && !blocked("materialWalk") &&
+        live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) && ingredientStop(p,pose))) {
+      // A card or the first inventory appraisal may arrive after the
+      // walk starts. Reconsider once. The same seller still has to win
+      // the normal choice before the current walk can be interrupted.
+      g.checkedIngredients=true;
+      choose(pose,"ingredients");
     }
     if (c.now>=nextRaise && router.state!=="WALK") {
       nextRaise=c.now+5000;

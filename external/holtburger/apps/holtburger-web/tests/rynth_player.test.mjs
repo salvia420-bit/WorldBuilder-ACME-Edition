@@ -30637,3 +30637,127 @@ test("a returning scout can check adjoining paid rooms and only count a fresh re
     c.detach();
   }
 });
+
+test("when a spell card finishes loading on a walk the player can notice a passing merchant without a second fetch",async t=>{
+  for (const mode of ["loading","appears","failed","entrance","returning","risk","resolved","already seen",
+      "deferred","no room","no seller","blocked","too far","evidence","disappears","changed","no buyer","outranked"]) {
+    const {c,h,r,rows,m,events,calls,client,step,pose,seller,held,key}=await spellStall(t,"unknown");
+    rows[81].distance=mode==="outranked"?56:19;
+    seller.x=pose.x+rows[81].distance;
+    let loads=0;
+    const original=client.getSpellComponentRecord, first=rows[81];
+    if(mode==="appears") delete rows[81];
+    else {
+      client.getSpellComponentRecord=()=>null;
+      client.prefetchSpellComponentsTable=async()=>{
+        loads++;
+        if(mode==="failed") throw Error("missing");
+        client.getSpellComponentRecord=original;
+      };
+    }
+    step(30001000);
+    const walk=c.goal;
+    assert.equal(walk?.kind,"scout",mode+JSON.stringify([walk,events.slice(-3)]));
+    assert.ok(walk.moving);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(loads,mode==="appears"?0:1);
+    if(mode==="appears") rows[81]=first;
+    if(mode==="entrance") walk.frontier={entrance:true};
+    if(mode==="returning") walk.frontier={fieldReturn:true};
+    if(mode==="risk") rows[83]={flags:20,wcid:980,distance:26,level:41};
+    if(mode==="resolved") for(const n of new Set(r.components))
+      held.push({guid:500+n,wcid:900+n,stackSize:2,name:"Part "+n,itemType:4096});
+    if(mode==="already seen") m.vendors[key]={...seller,at:30001000};
+    if(mode==="deferred") m.cooldown.materialWalk=30100000;
+    if(mode==="no room") h.TryGetPackRoom=()=>({freeItemSlots:6,main:{free:1}});
+    if(mode==="no seller") delete rows[81];
+    if(mode==="blocked") m.cooldown[key]=30060000;
+    if(mode==="too far") {seller.x+=45;first.distance+=45;}
+    if(mode==="evidence") m.vendors[key]={...seller,materials:{at:30001000,parts:[211]}};
+    if(mode==="no buyer") delete h.BuyFromVendor;
+    step(30001800);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(30002500);
+    const good=["loading","appears","evidence","disappears","changed"].includes(mode);
+    assert.equal(!!c.goal?.ingredients,good,mode+JSON.stringify([c.goal,events.slice(-3)]));
+    assert.equal(events.filter(e=>e.kind==="shop" && e.source==="live" && e.passing && e.ingredients).length,+good,
+      mode+JSON.stringify(events.slice(-3)));
+    assert.equal(loads,mode==="appears"?0:1);
+    assert.equal(calls.length,0);
+    if(good) {
+      assert.equal(c.goal.guid,81);
+      Object.assign(pose,{...seller,x:seller.x-1});
+      if(mode==="disappears") delete rows[81];
+      if(mode==="changed") rows[81].wcid++;
+      step(30004500);
+      assert.deepEqual(calls,mode==="disappears" || mode==="changed"?[]:[["use",81]],mode);
+    }
+    assert.equal(m.metrics.purchases,0);
+    c.detach();
+  }
+});
+
+test("one brief skirmish can interrupt a committed ingredient search without granting a new travel budget",async()=>{
+  const {merchantSearch}=await import("../rynth/cybernetic/player_supply.js");
+  for (const mode of ["clear","wait","unknown","uncommitted","too soon","too far","no time","late",
+      "stale","spike","indoors","lost","moved","resolved","other clock","denied","second","destination",
+      "damaged","disconnected","unresolved","forgotten","abandoned","changed","new need"]) {
+    const now=4800000, events=[], m=freshMemory(50);
+    Object.assign(m,{discovery:{},vendors:{},danger:{},economy:{productive:now-217000}});
+    const c={now,memory:m,emit:(name,p)=>events.push({name,...p})};
+    const search=merchantSearch(c), start={objCellId:0x35350011,x:74,y:55,z:10};
+    const view={...start,objCellId:0x35360011};
+    const seller={...view,objCellId:0x35360101,kind:"shop",wcid:513,guid:442,x:90};
+    const key="shop:"+seller.wcid+":"+tile(seller);
+    search.sight(view,seller);
+    if (mode!=="unknown") m.vendors[key]={...seller,materials:{parts:[318],at:now}};
+    const track=[0,1,2].map(n=>({at:now-20000+10000*n,xy:[n*50,0]}));
+    const need=()=>({parts:new Set([318]),refused:true});
+    const begin=search.direction(start,track,need);
+    assert.ok(begin?.materials);
+    assert.equal(search.active(key),true);
+    const budget=events[0].budget, deadline=m.cooldown.materialWalk;
+    if(mode!=="uncommitted") c.goal={frontier:{materials:true}};
+    const stop={...start,y:start.y+(mode==="too soon"?5:30)};
+    c.now+=mode==="no time"?39000:4500;
+    search.observe(stop,true,mode==="damaged",false,assert.fail);
+    assert.equal(search.active(key),false);
+    assert.equal(search.direction(stop,track,assert.fail),undefined);
+    search.observe(stop,true,false,false,assert.fail);
+    if (mode==="other clock") m.cooldown.materialWalk++;
+    if (mode==="indoors") stop.objCellId=0x35350123;
+    if (mode==="too far") stop.y=start.y+4;
+    if (mode==="unresolved") stop.cellResolved=false;
+    if (mode==="lost") delete m.discovery.sellers[key];
+    if (mode==="forgotten") delete m.vendors[key].materials;
+    if (mode==="moved") m.vendors[key].y+=5;
+    if (mode==="changed") m.vendors[key].materials.parts=[933];
+    if (mode==="denied") m.cooldown[key]=now+85000;
+    if (mode==="abandoned") search.cancel("diverted");
+    if (mode==="disconnected") search.cancel("transfer");
+    if (mode==="wait") search.observe(stop,false,false,false,assert.fail);
+    c.now+=mode==="late"?45000:mode==="no time"?20000:mode==="stale"?61000:18500;
+    if (mode==="destination") stop.y+=56;
+    const demand=mode==="resolved"?()=>undefined:mode==="new need"?()=>({parts:new Set([201])}):need;
+    if(mode==="no time") stop.y=start.y+12;
+    search.observe(stop,false,mode==="spike",true,demand);
+    const expected=["clear","wait","unknown","destination","second"].includes(mode);
+    assert.equal(search.active(key),expected,mode+JSON.stringify(events));
+    assert.equal(!!search.direction(stop,track,demand),expected,mode);
+    if (expected) {
+      const r=events.find(k=>k.name==="material-search-resume");
+      assert.equal(r.left,budget-(c.now-now));
+      if (mode==="second") {
+        search.observe(stop,true,false,false,assert.fail);
+        assert.equal(search.active(key),false);
+        assert.equal(search.direction(stop,track,demand),undefined);
+      }
+      c.now=now+budget;
+      assert.equal(search.direction(stop,track,demand),undefined);
+      assert.equal(search.active(key),false);
+    }
+    assert.equal(events.filter(e=>e.name==="material-search").length,1);
+    assert.equal(m.cooldown.materialWalk,deadline+(mode==="other clock"?1:0));
+    assert.equal(m.metrics.purchases,0);
+  }
+});
