@@ -1,6 +1,6 @@
 // Local corrections to an existing indoor route. Only the movement
 // session's resident physics, in world metres. No model or map lookups.
-import { isEnvCellId, worldX, worldY } from "../nav_frame.js";
+import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { doorTooLow, edgeKey, isDropEdge, toLegs } from "../indoor_router.js";
 
 const layers=["sweepSphereAgainstCellMesh","sweepSphereAgainstCellStatics",
@@ -21,12 +21,13 @@ export function optionalWalk(g) {
 // Forget a jam once we get out of the room. A collision at one approach
 // says nothing about the reverse trip, a different floor or a later visit.
 export function roomCrossings(c) {
-  let here, trial, anchor, close, corrected;
+  let here, trial, anchor, close, corrected, approach, entrance;
   const waiting=new Map();
   function entered(id) {
     if (id!==here || !id) {
       here=id;
       trial=anchor=close=corrected=undefined;
+      approach=entrance=undefined;
       waiting.clear();
     }
   }
@@ -39,8 +40,29 @@ export function roomCrossings(c) {
   }
   // New appraisals through a wall do not demonstrate movement. Keep
   // requiring a fresh quiet spell at the feet, including after login.
-  function observe(p,quiet) {
+  function observe(p,quiet,continuous=false) {
+    const previous=approach;
+    approach=undefined;
     entered(p?.objCellId);
+    if (!continuous || p?.cellResolved!==true) entrance=undefined;
+    // Keep at most two actual outdoor steps during the same walk. A
+    // teleport, login, missing observation or room change breaks the link.
+    if (continuous && quiet && p?.cellResolved===true && c.goal?.moving &&
+        ["scout","revisit","shop","talk"].includes(c.goal.kind) &&
+        [p.x,p.y,p.z].every(Number.isFinite)) {
+      const prior=previous?.owner===c.goal && previous.at<c.now &&
+        c.now-previous.at<=1000 && previous.objCellId>>>16===here>>>16 &&
+        distance(previous,p)<=8 && Math.abs(previous.z-p.z)<=.45;
+      const point={objCellId:here,x:p.x,y:p.y,z:p.z,at:c.now};
+      if ((here&65535)>0 && (here&65535)<=64) {
+        if (prior) delete previous.before;
+        approach={...point,owner:c.goal,...(prior && {before:previous})};
+      } else if (prior && isEnvCellId(here)) {
+        entrance={point,outside:[previous,previous.before].filter(q=>q &&
+          c.now-q.at<=1500 && distance(q,p)<=12 && Math.abs(q.z-p.z)<=.45)
+          .map(({objCellId,x,y,z})=>({objCellId,x,y,z}))};
+      }
+    }
     if (!quiet || !isEnvCellId(here) || p.cellResolved===false ||
         ![p.x,p.y,p.z].every(Number.isFinite)) {
       anchor=undefined;
@@ -133,7 +155,21 @@ export function roomCrossings(c) {
       }
     }
   }
-  return {entered,observe,stranded,excluded,stall,noAlternative,finishEntry};
+  function backToStreet(s,pose,room,clear) {
+    const r=entrance;
+    if (!r || r.point.objCellId!==here || pose.objCellId!==here || pose.cellResolved!==true ||
+        !(c.now>=r.point.at && c.now-r.point.at<240000 && Math.abs(pose.z-r.point.z)<=.45) ||
+        !room?.exits?.length || !room.doors?.length) return;
+    for (const p of r.outside) {
+      if (!clear(p)) continue;
+      const leg=reverseEntry(s,pose,room,r.point,p);
+      if (leg) {
+        entrance=undefined;
+        return leg;
+      }
+    }
+  }
+  return {entered,observe,stranded,excluded,stall,noAlternative,finishEntry,backToStreet};
 }
 
 export function roomPath(s,pose,leg,object=false) {
@@ -187,6 +223,61 @@ function floorAt(s,layer,x,y,z,cells) {
   try {
     return hit.normalZ>=.8 && Math.abs(.6-1.2*hit.t)<=.23;
   } finally { hit.free?.(); }
+}
+
+// A conservative height estimate can reject a passage already walked.
+// Verify the same threshold from both sides. Require body clearance on
+// every resident collision layer and an unbroken floor out to the exact
+// outdoor point. This supplies one departure only, never a way inside.
+function reverseEntry(s,pose,room,entry,p) {
+  const cell=pose.objCellId, d=distance(pose,p);
+  if (!(d>=1.5 && d<=15 && Math.abs(pose.z-p.z)<=.45) ||
+      streetLayers.some(name=>typeof s?.[name]!=="function")) return;
+  const x=worldX(cell,pose.x), y=worldY(cell,pose.y);
+  const u=worldX(p.objCellId,p.x), v=worldY(p.objCellId,p.y);
+  if (worldToOutdoorCell(u,v).lb!==p.objCellId) return;
+  const crosses=door=>{
+    if (!room.exits.includes(door.other) || door.passage || !doorTooLow(door) ||
+        !(door.height>=1.35 && Math.abs(door.bottom-p.z)<=.45)) return false;
+    const {at,normal:n}=door;
+    const side=q=>(worldX(cell,q.x)-at.x)*n.x+(worldY(cell,q.y)-at.y)*n.y;
+    const out=side(p);
+    if (!(out>=1.2 && side(entry)<0 && side(pose)<0)) return false;
+    // The straight return must meet the plane near the original crossing.
+    const offset=q=>{
+      const t=out/(out-side(q));
+      return (u+t*(q.x-p.x)-at.x)*n.y-(v+t*(q.y-p.y)-at.y)*n.x;
+    };
+    const there=offset(entry), back=offset(pose);
+    return Math.abs(there)<=4 && Math.abs(back-there)<=1;
+  };
+  try {
+    if (!room.doors.some(crosses) || !s.getRenderSet(0)?.includes(cell)) return;
+    const cells=Uint32Array.of(cell);
+    for (const h of [.72,1.35]) for (const [i,k] of streetLayers.entries()) {
+      const extra=i<2 ? [cells] : i===2 ? [18] : i===3 ? [0,true] : [p.objCellId];
+      const hit=s[k](x,y,pose.z+h,u,v,p.z+h,.48,...extra);
+      if (hit) { hit.free?.();return; }
+    }
+    let outside=0;
+    // A shallow sill can be level with either observed side. A single
+    // midpoint band bounds the total change across the indoor approach.
+    const steps=Math.ceil(d/.45), floorZ=(pose.z+p.z)/2;
+    for (let i=1;i<=steps;i++) {
+      const t=i/steps,a=x+t*(u-x),b=y+t*(v-y);
+      const id=s.resolveViewerCell(x,y,pose.z+1,a,b,pose.z+1+t*(p.z-pose.z),.3,cell);
+      if (id===cell) {
+        if (outside || !(floorAt(s,0,a,b,floorZ,cells) || floorAt(s,1,a,b,floorZ,cells))) return;
+      } else {
+        const floor=s.terrainHeightAt(a,b);
+        if (id!==worldToOutdoorCell(a,b).lb || !Number.isFinite(floor) || Math.abs(floor-p.z)>.23) return;
+        outside++;
+      }
+    }
+    if (outside>=2) return {lb:p.objCellId,x:p.x,y:p.y,z:p.z,arriveM:.8};
+  } catch {
+    // Incomplete geometry cannot justify an exit.
+  }
 }
 
 // On a stalled street crossing the next few doorway legs may all sit

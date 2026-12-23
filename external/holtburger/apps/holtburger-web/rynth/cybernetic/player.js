@@ -2471,7 +2471,7 @@ export function drivePlayer(c) {
     dry.observe(pose,pressured);
     passage.measure(pose,pressured);
     crossingsSeen.observe(pose,ready() && !m.pending && !escape && !combat.locked &&
-      !combat.underAttack() && hp()>=.9 && stam()>=.75);
+      !combat.underAttack() && hp()>=.9 && stam()>=.75,continuous);
     if (m.recoveringSince!=null) {
       emit("respawn",{pose:coord(pose),duration:c.now-m.recoveringSince});
       m.recoveringSince=null;
@@ -4735,6 +4735,20 @@ export function drivePlayer(c) {
     let streetFailure;
     const plan=passage.view(graph,doors);
     let legs=route(plan,pose,g,exclude,terrain,cause=>{streetFailure=cause;});
+    if (!legs?.length && g.kind==="leave" && g.preferGround && !g.moving &&
+        !escape && !shop && !m.pending && !combat.locked && !combat.underAttack() &&
+        hp()>=.95 && stam()>=.8 && grounded(pose) && isEnvCellId(pose.objCellId) &&
+        !live.some(p=>p.kind==="creature" && p.distance<=32)) {
+      // Ordinary street avoidance ignores mixed indoor/outdoor legs.
+      // The shortcut may neither bypass a physical door nor touch a portal.
+      const leg=crossingsSeen.backToStreet(h.s,pose,plan?.get(pose.objCellId),p=>
+        clearSpot(p) && !live.some(o=>(o.kind==="portal" || o.kind==="door") &&
+          firstBlockingDisk(portalDisk(pose),portalDisk(p),[portalDisk(o)])));
+      if (leg) {
+        legs=[leg];
+        emit("street-route",{kind:g.kind,legs:1,observed:true});
+      }
+    }
     if (!legs?.length && streetFailure==="height" && isOutdoorCell(pose.objCellId) && g.distance<=60 &&
         !escape && !g.moving && shopWalk(g) && target && distance(target,g)<.25 &&
         hp()>=.95 && stam()>=.8 && !live.some(p=>p.kind==="creature" && p.distance<=48)) {

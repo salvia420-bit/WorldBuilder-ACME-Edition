@@ -32952,3 +32952,204 @@ test("one receipt on a progressing interchange walk pays the remaining wait with
     c.detach();
   }
 });
+
+
+function observedStreet(angle=0,mode="open") {
+  const cell=0x2a2b0101, obj=0x2a2bffff, [x,y]=worldXY(cell,60,60);
+  const nx=Math.cos(angle),ny=Math.sin(angle);
+  const point=(r,side=0)=>({x:60+r*nx-side*ny,y:60+r*ny+side*nx});
+  const outside=(r,side=0)=>{
+    const {x:u,y:v}=point(r,side);
+    const {lb}=worldToOutdoorCell(x+u-60,y+v-60);
+    return {objCellId:lb,x:u,y:v,z:10,cellResolved:true};
+  };
+  const inside=(r,side=0)=>({objCellId:cell,...point(r,side),z:9.7,cellResolved:true});
+  const along=(u,v)=>(u-x)*nx+(v-y)*ny;
+  const door={other:obj,at:{x,y,z:10.875},normal:{x:nx*.96,y:ny*.96,z:.28},height:1.75,bottom:10};
+  const room={doors:[door],exits:[obj]};
+  const c={now:12000,goal:{kind:"scout",moving:true}};
+  const walk=roomCrossings(c);
+  const back=outside(2.4), first=inside(-1), pose=inside(-4);
+  let hits=0,released=0,queries=0;
+  const hit=(t=.5)=>{hits++;return {t,normalZ:1,free(){released++}}};
+  const s={
+    getRenderSet:()=>[cell],terrainHeightAt:()=>10,
+    resolveViewerCell(a,b,h,u,v){
+      queries++;
+      return along(u,v)>0 ? worldToOutdoorCell(u,v).lb : cell;
+    },
+    sweepSphereAgainstCellMesh(a,b,z,u,v,w){queries++;if(z>w+.9) return hit((z-.05-(along(u,v)>-.75?10:9.7))/1.2)},
+    sweepSphereAgainstCellStatics(){queries++},sweepSphereAgainstStatics(){queries++},
+    sweepSphereAgainstEntities(){queries++},sweepSphereAgainstObjects(){queries++},
+    sweepSphereAgainstBuildingMesh(){queries++}
+  };
+  if(mode==="shifted") back.y+=5;
+  if(mode==="world") back.objCellId+=65536;
+  if(mode==="wrong cell") back.objCellId++;
+  if(mode==="unresolved") back.cellResolved=false;
+  if(mode==="drop") back.z+=1;
+  if(mode==="stationary") c.goal.moving=false;
+  if(mode==="different") c.goal.kind="portal";
+  walk.observe(back,mode!=="threat",true);
+  if(mode==="close") {
+    c.now+=500;
+    walk.observe(outside(.25),true,true);
+  }
+  if(mode==="arrival") walk.entered();
+  if(mode==="switched") c.goal={...c.goal};
+  c.now+=mode==="gap"?1500:500;
+  walk.observe(first,true,mode!=="missing");
+  if(mode==="changed room") walk.entered(cell+1);
+  if(mode==="later gap") walk.observe(pose,true,false);
+  c.goal={kind:"leave",preferGround:true};
+  c.now+=mode==="stale"?240000:85000;
+  walk.observe(pose,true,true);
+  if(mode==="height") door.height=2;
+  if(mode==="unknown") delete door.height;
+  if(mode==="window") door.bottom+=1.4;
+  if(mode==="wrong direction") door.normal={x:-nx,y:-ny,z:0};
+  if(mode==="floor") door.normal.z=.9;
+  if(mode==="leaf") door.passage={guid:18};
+  if(mode==="shaft") room.exits=[];
+  if(mode==="wall") s.sweepSphereAgainstBuildingMesh=()=>hit();
+  if(mode==="prop") s.sweepSphereAgainstCellStatics=()=>hit();
+  if(mode==="body") s.sweepSphereAgainstEntities=()=>hit();
+  if(mode==="low") s.sweepSphereAgainstObjects=(a,b,z)=>z>10.95?hit():undefined;
+  if(mode==="ground") s.terrainHeightAt=()=>9;
+  if(mode==="bad floor") s.sweepSphereAgainstCellMesh=()=>undefined;
+  if(mode==="absent") delete s.sweepSphereAgainstStatics;
+  if(mode==="streamed") s.getRenderSet=()=>[];
+  if(mode==="error") s.resolveViewerCell=()=>{throw Error("unavailable")};
+  if(mode==="reversal") s.resolveViewerCell=(a,b,h,u,v)=>
+    along(u,v)>.1 && along(u,v)<1.8 ? back.objCellId : cell;
+  if(mode==="different room") s.resolveViewerCell=()=>cell+2;
+  if(mode==="unsafe pose") pose.cellResolved=false;
+  const step=()=>walk.backToStreet(s,pose,room,()=>mode!=="risk");
+  return {step,back,s,door,first,pose,totals:()=>({queries,hits,released})};
+}
+
+test("an observed low street threshold can support one measured walk out in the same session",()=>{
+  for (const mode of ["open","close","shifted","world","wrong cell","unresolved","drop","stationary","different",
+      "threat","arrival","switched","gap","missing","changed room","later gap","stale","height","unknown",
+      "window","wrong direction","floor","leaf","shaft","wall","prop","body","low","ground","bad floor",
+      "absent","streamed","error","reversal","different room","unsafe pose","risk"]) {
+    const {step,back,totals}=observedStreet(0,mode);
+    const leg=step();
+    assert.equal(!!leg,mode==="open" || mode==="close",mode);
+    if (leg) {
+      assert.deepEqual(leg,{lb:back.objCellId,x:back.x,y:back.y,z:back.z,arriveM:.8});
+      assert.equal(step(),undefined);
+    }
+    const {queries,hits,released}=totals();
+    assert.equal(hits,released,mode);
+    assert.ok(queries<100,mode);
+  }
+});
+
+for (const guard of ["clear","door","portal","airborne","creature"]) test(
+  "a scout that walked inside rechecks the low street exit on departure, "+guard,async t=>{
+  const {s,door,back,first,pose}=observedStreet();
+  const rows={}, {h,step,c,events}=scene(rows);
+  const {router}=c.bot;
+  const {at,normal,other}=door,cell=first.objCellId;
+  h.s=s;
+  h.TryGetObjectPosition=()=>({...first,x:60});
+  h.TryGetObjectState=()=>0;
+  h.TryGetPlayerPoseLive=()=>({...h.snap.pose,isOnGround:guard!=="airborne",landblockId:h.snap.pose.objCellId});
+  const prev=globalThis.__hbSceneWasm;
+  t.after(()=>{if(prev===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=prev;});
+  globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[{
+    cellId:cell,cellOriginX:at.x-4,cellOriginY:at.y,cellOriginZ:pose.z,
+    takePortalCellIds:()=>[other],takePortalDoorways:()=>
+      [other,at.x,at.y,at.z,normal.x,normal.y,normal.z,door.height,door.bottom]
+  }]};
+  Object.assign(h.snap.pose,back);
+  for(let ms=0;ms<=4000;ms+=500) {
+    if(ms===2000)Object.assign(h.snap.pose,first);
+    if(ms===2500){Object.assign(h.snap.pose,pose);router.state="DONE";}
+    if(ms===3000 && !["clear","airborne"].includes(guard)){
+      rows[17]={wcid:81,distance:4,flags:guard==="door"?0x1000:guard==="portal"?0x40000:16,
+        itemType:guard==="creature"?16:guard==="portal"?65536:0};
+    }
+    if(ms===4000 && guard==="clear"){Object.assign(h.snap.pose,back);router.state="DONE";}
+    step(ms);
+    await new Promise(resolve=>setImmediate(resolve));
+    if(ms===1500) assert.equal(c.goal?.kind,"scout");
+    if(ms===3500 && guard==="clear"){
+      assert.equal(c.goal?.kind,"leave");
+      assert.ok(events.some(e=>e.type==="street-route" && e.observed));
+      assert.deepEqual(router.route,[{lb:back.objCellId,x:back.x,y:back.y,z:back.z,arriveM:.8}]);
+    }
+  }
+  assert.equal(events.some(e=>e.type==="street-route" && e.observed),guard==="clear");
+  assert.equal(events.some(e=>e.type==="outcome" && e.kind==="leave" && e.outcome==="success"),guard==="clear");
+});
+
+function returnAcrossField(factor=1) {
+  const f=revisitableField(), {memory:m,pose,c,now,key,visit}=f, v=c.voyages;
+  c.now=now-300000;
+  v.arrived(null,pose.objCellId);
+  v.observe(pose,1,1,true);
+  c.now=now;
+  visit.xp*=factor;
+  const e=m.economy.last={ms:REVIEW_MS,closed:now-360000,paid:16,linked:76000*factor,
+    xp:76500*factor,deaths:0,projectedLossMs:300000};
+  const field=m.strategy.last={ms:REVIEW_MS-95000,paid:e.paid,xp:e.linked,deaths:0};
+  return {...f,e,field,check:walk=>v.repeatable(key,f.record,walk)};
+}
+
+test("a dry start prices a long paid return against the last outdoor review in the player's own units",()=>{
+  for (const factor of [1,113]) for (const mode of ["dry","near","long","steep","paid","mixed","rare",
+      "stale","future","partial","skipped","other receipt","other time","unmatched death","expensive death",
+      "missing loss","deflated","unsafe","improved","local","no history","different period"]) {
+    const {e,field,memory:m,now,c,visit,check}=returnAcrossField(factor);
+    const walk=mode==="local"?0:mode==="near"?70000:mode==="long"?890000:550000;
+    if(mode==="mixed") field.ms=e.ms*.65;
+    if(mode==="rare") e.paid=field.paid=3;
+    if(mode==="partial") field.ms=e.ms=450000;
+    if(mode==="stale") e.closed=now-REVIEW_MS;
+    if(mode==="future") e.closed=now+1;
+    if(mode==="skipped") e.skipped=1;
+    if(mode==="other receipt") field.xp++;
+    if(mode==="different period") field.paid++;
+    if(mode==="other time") field.ms=e.ms+1;
+    if(mode==="unmatched death") e.deaths=1;
+    if(mode==="expensive death" || mode==="missing loss" || mode==="steep"){
+      field.deaths=e.deaths=1;
+      if(mode==="missing loss") delete e.projectedLossMs;
+      if(mode==="steep") e.projectedLossMs=30000;
+    }
+    if(mode==="deflated") field.xp=e.linked=1500*factor;
+    if(mode==="improved") visit.xp*=3;
+    if(mode==="paid") e.xp*=100;
+    if(mode==="unsafe") {field.xp=e.linked=1000;visit.risk=true;}
+    if(mode==="no history") delete m.strategy.last;
+    assert.equal(check(walk),!["dry","long","steep","paid","unsafe"].includes(mode),mode);
+    c.detach();
+  }
+});
+
+test("deferred long returns leave room for an independently appraised trial",()=>{
+  for(const mode of ["dry","rich","denied","without","nearby","committed"]){
+    const {c,pose,track,memory:m,now,key,visit,field}=returnAcrossField();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const move=worldToOutdoorCell(x+3300,y,1);
+    if(mode!=="nearby") Object.assign(pose,{objCellId:move.lb,x:move.x});
+    const p=worldToOutdoorCell(x+3700,y,1),q={objCellId:p.lb,x:p.x,y:p.y,z:1,min:0,max:0,at:now-20000};
+    const trial="portal:818:"+tile(q);
+    m.discovery.openings[trial]=q;
+    m.portalFacts[trial]={wcid:818,at:q.at};
+    if(mode==="rich") visit.xp*=4;
+    if(mode==="committed") delete m.strategy.last;
+    if(mode==="without") delete m.discovery.openings[trial];
+    if(mode==="denied") m.portalDenials={[trial]:{at:now-1000}};
+    const next=()=>c.voyages.direction(pose,track,c.interactions.model.eligibleOpening);
+    const chosen=next();
+    assert.equal(chosen?.key,mode==="dry"?trial:mode==="denied" || mode==="without"?undefined:key,mode);
+    if(mode==="committed"){
+      m.strategy.last=field;
+      assert.equal(next()?.key,key,mode);
+    }
+    c.detach();
+  }
+});

@@ -4,7 +4,7 @@ import { transferBook } from "./player_transfers.js";
 import { familiarBudget, surveyBudget } from "./player_strategy.js";
 import { distance, tile } from "./planner.js";
 import { expeditionBook, searchCost } from "./player_expeditions.js";
-import { REVIEW_MS, walkingCost } from "./player_economy.js";
+import { hourly, REVIEW_MS, walkingCost } from "./player_economy.js";
 
 const outdoors=p=>p?.objCellId && !isEnvCellId(p.objCellId);
 const sameInterior=(cell,pose)=>isEnvCellId(pose?.objCellId) && cell>>>16===pose.objCellId>>>16;
@@ -706,6 +706,24 @@ export function portalVisits(c) {
     if (!(d>=0 && d<lead.initial-18)) return full;
     return Math.max(1.15*60*lead.reference,price*(1+.15*d/lead.initial));
   }
+  // A dry start or a new session can empty the five-minute comparison.
+  // At departure, price the share of the next review spent walking from
+  // the last predominantly outdoor review. Match every payment, charge
+  // the entire period and stress each death by the measured recovery
+  // cost. Discount sparse evidence just as for a destination quote.
+  function displacedRate(key,walk) {
+    if (!(walk>0) || lead?.key===key || c.lastPenalty>5) return 0;
+    const f=m.strategy?.last,e=m.economy?.last;
+    if (!e || !f || e.skipped || !(e.closed>=e.ms && e.closed<=c.now && c.now-e.closed<REVIEW_MS &&
+        Number.isSafeInteger(e.closed) && Number.isSafeInteger(e.ms) && Number.isSafeInteger(f.ms) &&
+        e.ms>=.75*REVIEW_MS && f.ms>=.75*e.ms && f.ms<=e.ms &&
+        f.paid===e.paid && Number.isSafeInteger(f.paid) && f.paid>=4 &&
+        f.xp===e.linked && Number.isSafeInteger(f.xp) && f.xp>0 && Number.isSafeInteger(e.xp) && f.xp<=e.xp &&
+        f.deaths===e.deaths && Number.isSafeInteger(f.deaths) && f.deaths>=0)) return 0;
+    if (f.deaths && !(Number.isFinite(e.projectedLossMs) && e.projectedLossMs>0)) return 0;
+    const loss=f.deaths ? f.deaths*e.projectedLossMs : 0;
+    return hourly(f.xp,e.ms+loss)*(1-1/Math.sqrt(f.paid))*Math.min(1,walk/REVIEW_MS);
+  }
   function qualified(key,p,walk,quote,comparison,review) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
@@ -720,7 +738,7 @@ export function portalVisits(c) {
       return false;
     const previous=c.lastPenalty>5 ? m.economy.last.rate : 0;
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
-    const field=Math.max(previous,60*comparison);
+    const field=Math.max(previous,60*comparison,displacedRate(key,walk));
     const value=returnValue(quote), required=requiredReturn(key,rec.from,field);
     // Explain the failing comparison before closing this walk adds
     // its cost to the ledger. The report never supplies a new quote.
