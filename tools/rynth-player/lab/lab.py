@@ -12,10 +12,13 @@ def stop(*_):
     global STOP
     STOP=True
 def log(*args): print(*args, flush=True)
-def child(args,name,cwd=R,console=False):
-    with (R/'logs'/f'{name}.log').open('ab') as out:
-        p=sp.Popen(args,cwd=cwd,stdin=sp.PIPE if console else sp.DEVNULL,stdout=out,stderr=sp.STDOUT)
-    (R/'logs'/f'{name}.pid').write_text(str(p.pid)+'\n')
+def start_server():
+    # Only the single-player server should change its collection policy.
+    # Let .NET return unused segments between bursts of exploration.
+    env=dict(os.environ, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='6')
+    with (R/'logs/ace.log').open('ab') as out:
+        p=sp.Popen(['dotnet','ACE.Server.dll'],cwd=RUN,stdin=sp.PIPE,stdout=out,stderr=sp.STDOUT,env=env)
+    (R/'logs/ace.pid').write_text(str(p.pid)+'\n')
     return p
 
 def finish(p,command=None,wait=60):
@@ -88,7 +91,7 @@ def main():
         check_private()
         logfile=R/'logs/ace.log'
         offset=logfile.stat().st_size if logfile.exists() else 0
-        ace=child(['dotnet','ACE.Server.dll'],'ace',RUN,True)
+        ace=start_server()
         with logfile.open('rb') as startup:
             startup.seek(offset)
             for _ in range(180):

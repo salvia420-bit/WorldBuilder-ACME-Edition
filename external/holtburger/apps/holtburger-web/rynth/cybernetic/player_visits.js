@@ -258,10 +258,11 @@ export function portalVisits(c) {
     if (!trip.exit && trip.seen && sameInterior(trip.cell,e.pose)) {
       trip.paid++;
       trip.xp+=e.gain;
+      trip.largest=Math.max(trip.largest || 0,e.gain);
       trip.last=c.now;
       measureCost();
-      // Only places where this character earned a measured reward on
-      // this visit can suggest another look. Keep no names or targets.
+      // Keep receipts from this visit separate from earlier hunts.
+      // No names or targets are needed to justify a later walk.
       const {objCellId,x,y,z}=e.pose;
       if (![x,y,z].every(Number.isFinite)) return;
       const cells=trip.rooms ??= new Map();
@@ -404,6 +405,7 @@ export function portalVisits(c) {
     if (a?.wcid===g.wcid && a.advertised!=null && a.at<=c.now && c.now-a.at<=40000)
       trip.signature=a.advertised;
     c.emit("interior-start",{travel:c.now-start,baseline:prior,
+      ...(comparison!=null && {comparison:Math.round(comparison)}),
       ...(search?.key===g.key && start===search.start && search.paid &&
         {approachXp:search.earned,approachPaid:search.paid})});
   }
@@ -1280,8 +1282,8 @@ export function portalVisits(c) {
   }
   // A short pause after a productive run is an opportunity to check
   // an earlier room. No extension to the ordinary dry departure clock.
-  function betweenFights() {
-    return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=6 &&
+  function betweenFights(goal) {
+    return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=(goal?.priorRoom?3:6) &&
       c.now-trip.last>=30000 && sameInterior(trip.cell,c.bot.host.snap?.pose));
   }
   function earning() {
@@ -1297,7 +1299,75 @@ export function portalVisits(c) {
   }
   // A recovering player can check a paid room only while the visit
   // itself shows a stable reserve. No change to pulling or exit rules.
-  function roomReady() {
+  // The journey is already paid for here. A short additional walk
+  // can be worthwhile even while the full return still falls short.
+  // Keep the original price for leaving and every later expedition.
+  function shortReserve(prior=false) {
+    if (!trip || trip.rejoined!=null || trip.risk || trip.low<.9 || trip.level!==m.level ||
+        m.lossAt!=null || m.recoveringSince!=null || !(trip.penalty>=0 && trip.penalty<=5 &&
+        c.lastPenalty>=0 && c.lastPenalty<=trip.penalty && m.vitae===c.lastPenalty)) return false;
+    const deaths=(m.recentDeaths || []).filter(t=>c.now-t<REVIEW_MS);
+    if (deaths.length && (deaths.length>1 || c.now-deaths[0]<600000 ||
+        c.lastPenalty>=trip.penalty && !(prior && trip.low===1))) return false;
+    const pack=c.pack?.();
+    return pack?.kitUses>=12 && pack?.staminaDoses>0;
+  }
+  function shortCheck() {
+    const elapsed=c.now-trip.entered, limit=15000;
+    return trip.checked==null && trip.paid>=12 && trip.rooms.size>=3 && elapsed>=180000 &&
+      trip.entered-trip.start>=90000 && trip.comparison>0 && trip.largest>0 &&
+      pace(trip.xp-trip.largest,elapsed+limit)>1.15*trip.comparison &&
+      pace(trip.xp,c.now-trip.start+limit)>=.7*trip.comparison && shortReserve();
+  }
+  // On a repeat visit, previously explored rooms can leave the player
+  // idle even after a few quick wins. Only when there is no other walk,
+  // consider the last known paying cells of this same entrance.
+  function priorRoom(pose,clear,connected) {
+    if (!betweenFights({priorRoom:true}) || trip.checked!=null || !trip.rooms || trip.rooms.size<2 ||
+        trip.paid>=6 || !(trip.comparison>=0) || c.now-trip.last>=90000 || leave() ||
+        !shortReserve(true)) return;
+    const before=m.expeditions?.[trip.key], here=m.portals[trip.key];
+    if (!before || !here || here.at!==trip.entered || here.cell!==trip.cell || before.cell!==trip.cell ||
+        before.wcid!==here.wcid || !before.from || !here.from || !(distance(before.from,here.from)<3) ||
+        before.paidLevel!==m.level || before.lastPaid!==before.at || !(before.at<trip.entered &&
+        c.now-before.at<7200000) || before.withdrawals || before.deaths || before.dry ||
+        !(before.returns>=2 && before.history?.n===before.returns && before.paidReturns>=12 &&
+        before.paidInside>0 && before.history.ms>=before.paidInside && before.expenses>=0)) return;
+    // Include the walk in the old price. Price the next 15 seconds
+    // against the current visit too, dropping the largest payment.
+    if (!(pace(before.history.xp,before.history.ms+before.expenses)>trip.comparison &&
+        pace(trip.xp-trip.largest,c.now-trip.entered+15000)>1.15*trip.comparison)) return;
+    let best, high=0, pairedRoom;
+    const nearby=[];
+    for (const key in m.sites) {
+      const p=m.sites[key], id=p.objCellId;
+      if (!sameInterior(trip.cell,p) || String(id)!==key || pose.objCellId===id || trip.rooms.has(id) ||
+          !(p.at<=before.at && p.at>=before.at-Math.min(before.paidInside,1200000) &&
+            p.kills>=1 && p.xp>0 && m.visits[id]>0 && m.visits[id]<trip.entered) ||
+          m.danger[id]>c.now || ![p.x,p.y,p.z].every(Number.isFinite)) continue;
+      const d=distance(pose,p);
+      if (!(d>5 && d<=45) || !clear(p)) continue;
+      if (p.kills<3) {
+        if (connected && nearby.length<16) nearby.push(p);
+        continue;
+      }
+      const score=p.xp*Math.min(6,p.kills)/(p.kills*(30+d));
+      if (score>high) {high=score;best=p;}
+    }
+    if (!best) for (const a of nearby) if (a.kills===2) for (const b of nearby) {
+      if (a===b || Math.abs(a.at-b.at)>50000 || !adjoining(a,b,connected)) continue;
+      const score=(a.xp+b.xp)/(30+distance(pose,a)+distance(a,b));
+      if (score>high) {high=score;best=a;pairedRoom=b.objCellId;}
+    }
+    if (best) return {objCellId:best.objCellId,x:best.x,y:best.y,z:best.z,...(pairedRoom && {pairedRoom})};
+  }
+  function adjoining(p,q,connected) {
+    return Math.abs(p.z-q.z)<=3 && distance(p,q)<=15 && connected(p.objCellId,q.objCellId);
+  }
+  function roomReady(goal) {
+    if (goal?.shortCheck) return trip?.shortStart!=null && trip.shortStart===goal.start &&
+      trip.checked===trip.paid && c.now>=goal.start && c.now-goal.start<15000 &&
+      !!goal.priorRoom===!!trip.priorRoom && shortReserve(!!goal.priorRoom);
     if (!c.lastPenalty) return true;
     return !!(trip?.paid>=8 && trip.low>=.9 && trip.penalty<15 && c.lastPenalty>0 &&
       c.lastPenalty<=trip.penalty && m.vitae===c.lastPenalty && m.lossAt==null &&
@@ -1305,7 +1375,9 @@ export function portalVisits(c) {
   }
   function paidRoom(pose,clear,connected) {
     if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000 ||
-        trip.paid-(trip.checked || 0)<3 || !earning() || !roomReady()) return;
+        trip.paid-(trip.checked || 0)<3) return;
+    const brief=!earning() || !roomReady();
+    if (brief && !shortCheck()) return;
     let best, high=0;
     const nearby=[];
     for (const [id,r] of trip.rooms) {
@@ -1313,7 +1385,7 @@ export function portalVisits(c) {
           c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=90000) ||
           m.danger[id]>c.now || !clear(r.point)) continue;
       const d=distance(pose,r.point);
-      if (!(d>5 && d<=60)) continue;
+      if (!(d>5 && d<=(brief?45:60))) continue;
       if (r.paid<3) {
         if (r.first<=r.at && c.now-r.first<=600000) nearby.push(r);
         continue;
@@ -1321,23 +1393,38 @@ export function portalVisits(c) {
       const score=r.xp/(30+d);
       if (score>high) {high=score;best=r.point;}
     }
-    if (best) return best;
+    if (best) return brief?{...best,shortCheck:true}:best;
     // A single fight can spill through an opening. A pair is only a
     // fallback. Both cells must pass every check in their own right.
     for (const a of nearby) if (a.paid===2) for (const b of nearby) {
       if (a===b || Math.max(a.at,b.at)-Math.min(a.first,b.first)>50000) continue;
       const p=a.point,q=b.point;
-      if (Math.abs(p.z-q.z)>3 || !(distance(p,q)<=15) || !connected(p.objCellId,q.objCellId)) continue;
+      if (!adjoining(p,q,connected)) continue;
       const score=(a.xp+b.xp)/(30+distance(pose,p)+distance(p,q));
       if (score>high) {high=score;best={...p,pairedRoom:q.objCellId};}
     }
-    return best;
+    return brief && best?{...best,shortCheck:true}:best;
   }
   // A selected pair spends both sets of receipts and shares one
   // repayment. Independent rooms retain their own claims.
   function checkedRoom(point) {
     if (!trip) return;
+    const first=trip.checked==null;
     trip.checked=trip.paid;
+    if (point?.priorRoom) {
+      const ids=point.pairedRoom?[point.objCellId,point.pairedRoom]:[point.objCellId];
+      if (!first || !point.shortCheck || !(trip.rooms?.size<6) || point.pairedRoom===point.objCellId ||
+          ids.some(objCellId=>trip.rooms.has(objCellId) || !sameInterior(trip.cell,{objCellId}))) return;
+      // A fresh payment at either end can repay this walk once. Leave
+      // every past payment out of the current visit.
+      const checked={at:c.now};
+      for (const id of ids) trip.rooms.set(id,{paid:0,xp:0,checked});
+      trip.shortStart=c.now;
+      trip.priorRoom=true;
+      trip.checks=1;
+      if (point.pairedRoom) trip.pairs=1;
+      return;
+    }
     const room=trip.rooms?.get(point?.objCellId);
     if (!room) {
       // A check without a matching observation must not grant a retry.
@@ -1352,6 +1439,7 @@ export function portalVisits(c) {
     }
     room.paid=room.xp=0;
     room.checked={at:c.now};
+    if (point.shortCheck) trip.shortStart=c.now;
     if (partner) {
       partner.paid=partner.xp=0;
       partner.checked=room.checked;
@@ -1379,7 +1467,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     searchKey:()=>lead && !staleLead() ? lead.key : undefined,
-    firstLook,betweenFights,paidRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
+    firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,obstruct,shopped:transfers.shopped,

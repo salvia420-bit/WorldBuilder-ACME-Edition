@@ -6,9 +6,9 @@ import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { firstBlockingDisk } from "../portal_hazards.js";
-import { approach, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
+import { approach, clearCounter, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
 import { launchCount, recentFlights } from "./player_motion.js";
-import { distance, distanceToGoal, tile, route, sidestep } from "./planner.js";
+import { distance, distanceToGoal, serviceWindow, tile, route, sidestep } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
@@ -34,7 +34,7 @@ import { armorTrial } from "./player_equipment.js";
 import { priorities } from "./player_ranking.js";
 import { origin } from "./learning.js";
 import { competitiveFight, economy, REVIEW_MS, walkingCost } from "./player_economy.js";
-import { freshMarket, marketStudy, materialStock, merchantSearch, resupplyPlan } from "./player_supply.js";
+import { componentShelf, freshMarket, marketStudy, materialStock, merchantSearch, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
 import { investment } from "./player_returns.js";
 import { advance, balance, countSupply, engage, engagementRange, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
@@ -271,8 +271,14 @@ export function drivePlayer(c) {
       missedExit={key:g.key,guid:g.guid,wcid:g.wcid,cell:g.objCellId,at:c.now,until:c.now+60000};
     if (outcome!=="success") m.cooldown[g.key]=Math.max(m.cooldown[g.key] || 0,c.now+(blink?1500:interrupted?8000:60000));
     if (g.kind==="shop") {
+      const localMiss=g.ingredients && g.localMaterial && outcome==="blocked" &&
+        ["height","sill","orientation","polygon","exit"].includes(streetFailure) &&
+        !g.issued && !g.moving && !g.streetStep && !m.pending && duration>=0 && duration<=2500 &&
+        !blocked("market") && !blocked("secondShop") && m.cooldown.materialWalk===g.start+REVIEW_MS;
       m.cooldown.market=c.now+180000;
       if (g.resupply && outcome==="blocked") allowAlternative(g.key);
+      else if (localMiss)
+        otherShop={key:g.key,guid:g.guid,until:m.cooldown.market,material:m.cooldown.materialWalk};
     }
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
@@ -2899,7 +2905,7 @@ export function drivePlayer(c) {
   }
   function closeShop(reason) {
     if (!shop) return;
-    marketStudy(m.vendors[shop.key],shop.stats,c.now);
+    marketStudy(m.vendors[shop.key],shop.stats,c.now,shop.ordinary);
     provision.finish("market");
     if (shop.resupply && !shop.stats.orders && !shop.stats.supplies &&
         (reason==="timeout" || reason==="closed")) allowAlternative(shop.key);
@@ -2967,6 +2973,7 @@ export function drivePlayer(c) {
         if (high) stats.highQuality=Math.max(stats.highQuality || 0,high);
       } else m.vendors[key].offers ??= [];
       stats.stock=Math.max(stats.stock,v.items.length);
+      shop.ordinary=v.alternateCurrencyWcid===0 && components>0;
       if (v.items.length && shop.listed!==v.items.length) {
         shop.listed=v.items.length;
         const evidence=materials.listings(c.now,v,items);
@@ -3085,16 +3092,22 @@ export function drivePlayer(c) {
   }
   const availableShop=(p,key)=>!blocked(key) && !blocked("trade:"+p.guid) &&
     (!blocked("market") || otherShop?.until===m.cooldown.market && otherShop.key!==key &&
-      !m.vendors[key] && !blocked("secondShop") && p.distance<30 && suppliesLow());
+      !m.vendors[key] && !blocked("secondShop") && (otherShop.material ?
+        p.guid!==otherShop.guid && p.distance<=60 && otherShop.material===m.cooldown.materialWalk && !suppliesLow() :
+        p.distance<30 && suppliesLow()));
   // Only a live seller can be approached. A useful view from the
   // street is enough to try the ordinary building route, never to
   // assume the door opens or that the listing is still available.
   function shoppingList() {
     if (balance(h,items,0)>0) return materials.need(c.now,items,c.pack());
   }
-  function ingredientStop(p,pose,walking=false) {
+  function seenIngredients(v) {
+    const need=shoppingList();
+    return !!materialStock(v,need,c.now) || componentShelf(v,need,c.now);
+  }
+  function ingredientStop(p,pose,walking=false,second) {
     return p?.kind==="shop" && Number.isSafeInteger(p.wcid) && p.wcid>0 && p.distance<=60 &&
-      !blocked("market") && !blocked("trade:"+p.guid) &&
+      (!blocked("market") || second===m.cooldown.market) && !blocked("trade:"+p.guid) &&
       (isOutdoorCell(pose.objCellId) || isEnvCellId(pose.objCellId) && isEnvCellId(p.objCellId) &&
         pose.objCellId>>>16===p.objCellId>>>16) &&
       (isOutdoorCell(p.objCellId) || isEnvCellId(p.objCellId)) && pose.cellResolved!==false &&
@@ -3330,15 +3343,19 @@ export function drivePlayer(c) {
              !blocked("marketLesson") && lessonInterest(c.pack(),m.magic,c.now) &&
              lessonRoom(h,items,known,c.pack().free,blocked)));
           const v=m.vendors[key];
+          // A street geometry refusal before the first step spends no
+          // travel. Permit one different unopened stall on the same clock.
+          const second=blocked("market") && otherShop?.material ? otherShop.until : undefined;
           const ingredients=!resupply && (!indoor || street) && !redirect && !returning &&
-            (!blocked("materialWalk") || merchants.active(key)) &&
-            (!v ? field || p.distance>=30 || merchants.active(key) :
-              freshMarket(v.materials,c.now) && v.objCellId===p.objCellId && distance(p,v)<2 &&
-              !!materialStock(v,shoppingList(),c.now)) && ingredientStop(p,pose);
-          if (resupply || !blocked("market") && (browse || ingredients || p.distance<3)) {
+            (!blocked("materialWalk") || merchants.active(key) || second) &&
+            (!v ? field || p.distance>=30 || merchants.active(key) || second :
+              v.objCellId===p.objCellId && distance(p,v)<2 && seenIngredients(v)) &&
+            ingredientStop(p,pose,false,second);
+          if (ingredients || !blocked("market") && (browse || p.distance<3) || resupply && !second) {
             const qualityShop=resupply && m.vendors[key]?.offers?.length ?
               care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
-            add({...p,key,...(ingredients && {ingredients:true}),...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
+            add({...p,key,...(ingredients && {ingredients:true}),...(second && {secondMaterial:second}),
+              ...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
               resupply?priorities.peer+qualityShop:ingredients && v?priorities.newShop+12:v?20:priorities.newShop);
           }
         }
@@ -3396,7 +3413,8 @@ export function drivePlayer(c) {
           hp()>=.95 && stam()>=(visits.rested() ? .7 : .8) && c.pack().kitUses>=6 && clearSpot(pose)) {
         const room=visits.paidRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
           !blocked("scout:"+tile(p)),(a,b)=>nextRoomOpen(rooms,exclude,a,b));
-        if (room) add({...point(room,"scout"),paidRoom:true,...(room.pairedRoom && {pairedRoom:room.pairedRoom})},64);
+        if (room) add({...point(room,"scout"),paidRoom:true,...(room.shortCheck && {shortCheck:true}),
+          ...(room.pairedRoom && {pairedRoom:room.pairedRoom})},64);
       }
       // A route from a previous life can predate a whole room of
       // freshly inspected alternatives. Keep that route in the list
@@ -3468,6 +3486,16 @@ export function drivePlayer(c) {
                 distance(pose,p)>36 || !clearSpot(p)) continue;
             add({...point(p,"revisit"),backtrack:true},32);
           }
+        }
+        // Only fill an idle gap after scouting and backtracking have
+        // both run out. Never use an old payment as a live combat lead.
+        if (free && !street && !stranded && !options.length && !returns.length && !shop && !busyLoot() &&
+            !c.goal && !social.seeking() && hp()>=.95 && stam()>=.8 && clearSpot(pose) &&
+            readPenalty()===c.lastPenalty) {
+          const prior=visits.priorRoom(pose,p=>(open || reachable).has(p.objCellId) && clearSpot(p) &&
+            !blocked("scout:"+tile(p)),(a,b)=>nextRoomOpen(rooms,exclude,a,b));
+          if (prior) add({...point(prior,"scout"),paidRoom:true,priorRoom:true,shortCheck:true,
+            ...(prior.pairedRoom && {pairedRoom:prior.pairedRoom})},32);
         }
       }
     } else {
@@ -3836,7 +3864,10 @@ export function drivePlayer(c) {
     if (g.frontier?.glance) m.cooldown.glance=c.now+60000;
     if (!escape) rates.selected(g,freeChoice);
     if (!escape && g.frontier?.fieldReturn) fieldPlan.selected(g);
-    if (g.ingredients) m.cooldown.materialWalk=c.now+REVIEW_MS;
+    if (g.ingredients && !g.secondMaterial) {
+      if (!blocked("materialWalk")) c.goal.localMaterial=true;
+      m.cooldown.materialWalk=c.now+REVIEW_MS;
+    }
     if (g.kind==="shop") merchants.cancel("visible");
     else if (g.frontier?.entrance || g.frontier?.fieldReturn) merchants.cancel("diverted");
     if (g.kind==="shop" && blocked("market")) {
@@ -4255,7 +4286,7 @@ export function drivePlayer(c) {
     if (g.firstRoom && pose.objCellId!==g.objCellId && (firstRoomReady(pose)?.hub!==false ||
         !firstRoomPath(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
       return c.finish("interrupted");
-    if (g.paidRoom && (visits.leave() || !visits.betweenFights() || !visits.roomReady() ||
+    if (g.paidRoom && (visits.leave() || !visits.betweenFights(g) || !visits.roomReady(g) ||
         g.pairedRoom && (m.danger[g.pairedRoom]>c.now || live.some(p=>p.objCellId===g.pairedRoom &&
           (p.kind==="creature" || p.kind==="portal"))) ||
         c.lastPenalty && readPenalty()!==c.lastPenalty || !clearSpot(pose) || !clearSpot(g) ||
@@ -4357,8 +4388,12 @@ export function drivePlayer(c) {
         return issue({kind:g.kind,key:g.key,guid:g.guid,wcid:g.wcid,stone:coord(q)},()=>h.UseObject(g.guid));
       }
     }
+    if (g.windowStop && (target?.kind!=="shop" || !shopWalk(g) ||
+        !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
+        !(distance(target,g)<.25) || live.some(p=>p.kind==="creature" && p.distance<=48)))
+      return c.finish("interrupted","counter");
     if (g.ingredients && !g.issued && (target?.wcid!==g.wcid || objectKey(target)!==g.key ||
-        distance(target,g)>=2 || !ingredientStop(target,pose,target.distance>2.3)))
+        distance(target,g)>=2 || !ingredientStop(target,pose,target.distance>2.3,g.secondMaterial)))
       return c.finish("interrupted","ingredients");
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
     if (g.challenge && (g.challenge.recovery ? !retesting(target) :
@@ -4429,7 +4464,11 @@ export function drivePlayer(c) {
       }
       delete g.nearSince;
     }
-    if (g.kind==="shop" && target?.kind==="shop" && target.distance<=2.3) {
+    if (g.kind==="shop" && target?.kind==="shop" && target.distance<=2.3 &&
+        (!g.windowStop || distance(pose,g.windowStop)<=.45)) {
+      if (!safeEnquiry(target) || g.windowStop && (objectKey(target)!==g.key ||
+          h.CanUseObject?.(g.guid)===false))
+        return c.finish("interrupted","merchant unavailable");
       m.vendors[g.key]??={...coord(g),at:c.now};
       return issue({kind:g.kind,key:g.key,guid:g.guid,...(g.resupply && {resupply:true})},()=>h.UseObject(g.guid));
     }
@@ -4575,7 +4614,18 @@ export function drivePlayer(c) {
     if (needGeometry(cell)) return;
     const exclude=!escape && optionalWalk(g) ? crossingsSeen.excluded() : undefined;
     let streetFailure;
-    const legs=route(passage.view(graph,doors),pose,g,exclude,terrain,cause=>{streetFailure=cause;});
+    const plan=passage.view(graph,doors);
+    let legs=route(plan,pose,g,exclude,terrain,cause=>{streetFailure=cause;});
+    if (!legs?.length && streetFailure==="height" && isOutdoorCell(pose.objCellId) && g.distance<=60 &&
+        !escape && !g.moving && shopWalk(g) && target && distance(target,g)<.25 &&
+        hp()>=.95 && stam()>=.8 && !live.some(p=>p.kind==="creature" && p.distance<=48)) {
+      legs=serviceWindow(plan,pose,g,terrain,(a,b,q)=>clearCounter(h.s,a,b,q,openings));
+      if (legs?.length) {
+        const end=legs.at(-1);
+        g.windowStop={...end,objCellId:end.lb};
+        emit("street-route",{kind:g.kind,legs:legs.length,counter:true});
+      }
+    }
     if (!legs?.length) return c.finish("blocked",
       entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined,streetFailure);
     if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
@@ -4595,6 +4645,7 @@ export function drivePlayer(c) {
     else if (g.returnPortal) legs.at(-1).arriveM=6;
     else if (scoutingRoom && legs.at(-1).lb===g.objCellId) legs.at(-1).enterCell=true;
     g.moving=true;
+    if (g.localMaterial) delete g.localMaterial;
     anchor={...coord(pose),at:c.now};
     let via;
     const first=legs[0];

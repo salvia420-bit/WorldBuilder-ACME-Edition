@@ -29944,38 +29944,43 @@ test("a merchant can fill the changed card only after focus delivery and within 
   }
 });
 
-test("an uncast spell can lead from a street to a live indoor seller, never to an assumed purchase",async t=>{
+async function spellStall(t,mode) {
   const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  const {id,r,client}=await materialScene(t);
+  Object.assign(r,{metaSpellType:1,baseMana:8,isBeneficial:true,isSelfTargeted:true,duration:700});
+  const held=Array.from({length:12},(_,j)=>({guid:j+100,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1}));
+  held.push({guid:89,wcid:311,itemType:32,equipMask:0,stackSize:12});
+  held.push({guid:88,wcid:312,itemType:64,equipMask:0,stackSize:100,value:100});
+  const rows={81:{flags:516,wcid:903,itemType:16,distance:mode==="too far"?61:41}};
+  const {h,c,memory:m,step,events,calls}=scene(rows,held);
+  const pose=h.snap.pose;
+  const seller={objCellId:0x32120101,x:pose.x+rows[81].distance,y:10,z:1,cellResolved:mode!=="uncertain"};
+  const key="shop:903:"+tile(seller);
+  const school=inqSkillForSchool(r.school);
+  c.stats.skills={[school]:{training:mode==="no training"?1:2,current:80,base:70}};
+  c.stats.vitals[5]={current:24,max:24};
+  const pos=h.TryGetObjectPosition;
+  Object.assign(h,{GetPlayerId:()=>39,TryGetPackRoom:()=>({freeItemSlots:20,main:{free:6}}),
+    TryGetKnownSpells:()=>[id],TryGetSpellRecord:k=>k===id?r:assert.fail("unknown"),
+    TryGetObjectPosition:g=>g===81?seller:pos(g),TryGetVitae:()=>1,BuyFromVendor:assert.fail,
+    TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:guid>=100 && guid<200?
+      {ints:{Structure:8},floats:{HealkitMod:1}}:guid===89?{ints:{BoosterEnum:4,BoostValue:6}}:{}})});
+  m.progress=30000900;
+  m.sites[tile(pose)]={...pose,at:29996000,level:25,kills:1,xp:200};
+  if (mode!=="unknown") m.vendors[key]={...seller,materials:{at:mode==="expired"?1:29996000,
+    parts:mode==="empty"?[]:mode==="other stock"?[511]:[r.components[0]]}};
+  if (mode==="room changed") m.vendors[key].objCellId++;
+  client.fetchEnvCellsInLandblock=async()=>[
+    {cellId:seller.objCellId,cellOriginX:9649,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>[0x3212ffff],
+      takePortalDoorways:()=>[0x3212ffff,9646,3466,2.5,-1,0,0,3,1]}];
+  return {id,r,client,held,rows,h,c,m,step,events,calls,pose,seller,key};
+}
+
+test("an uncast spell can lead from a street to a live indoor seller, never to an assumed purchase",async t=>{
   for (const mode of ["unknown","seen","expired","empty","room changed","retired","no room","carried",
       "other stock","new risk","denied","no training","too far","uncertain","different seller"]) {
-    const {id,r,client}=await materialScene(t);
-    Object.assign(r,{metaSpellType:1,baseMana:8,isBeneficial:true,isSelfTargeted:true,duration:700});
-    const held=Array.from({length:12},(_,j)=>({guid:j+100,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1}));
-    held.push({guid:89,wcid:311,itemType:32,equipMask:0,stackSize:12});
-    held.push({guid:88,wcid:312,itemType:64,equipMask:0,stackSize:100,value:100});
-    const rows={81:{flags:516,wcid:903,itemType:16,distance:mode==="too far"?61:41}};
-    const {h,c,memory:m,step,events,calls}=scene(rows,held);
-    const pose=h.snap.pose;
-    const seller={objCellId:0x32120101,x:pose.x+rows[81].distance,y:10,z:1,cellResolved:mode!=="uncertain"};
-    const key="shop:903:"+tile(seller);
-    const school=inqSkillForSchool(r.school);
-    c.stats.skills={[school]:{training:mode==="no training"?1:2,current:80,base:70}};
-    c.stats.vitals[5]={current:24,max:24};
-    const pos=h.TryGetObjectPosition;
-    Object.assign(h,{GetPlayerId:()=>39,TryGetPackRoom:()=>({freeItemSlots:20,main:{free:6}}),
-      TryGetKnownSpells:()=>[id],TryGetSpellRecord:k=>k===id?r:assert.fail("unknown"),
-      TryGetObjectPosition:g=>g===81?seller:pos(g),TryGetVitae:()=>1,BuyFromVendor:assert.fail,
-      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:guid>=100 && guid<200?
-        {ints:{Structure:8},floats:{HealkitMod:1}}:guid===89?{ints:{BoosterEnum:4,BoostValue:6}}:{}})});
-    m.progress=30000900;
-    m.sites[tile(pose)]={...pose,at:29996000,level:25,kills:1,xp:200};
-    if (mode!=="unknown") m.vendors[key]={...seller,materials:{at:mode==="expired"?1:29996000,
-      parts:mode==="empty"?[]:mode==="other stock"?[511]:[r.components[0]]}};
-    if (mode==="room changed") m.vendors[key].objCellId++;
-    client.fetchEnvCellsInLandblock=async()=>[
-      {cellId:seller.objCellId,cellOriginX:9649,cellOriginY:3466,cellOriginZ:1,
-        takePortalCellIds:()=>[0x3212ffff],
-        takePortalDoorways:()=>[0x3212ffff,9646,3466,2.5,-1,0,0,3,1]}];
+    const {id,r,held,rows,h,c,m,step,events,calls,pose,seller,key}=await spellStall(t,mode);
     step(30001000);
     await new Promise(resolve=>setImmediate(resolve));
     step(30001500);
@@ -30090,6 +30095,544 @@ test("a runner leaving a stop can judge a visible shot by the latest measured st
       assert.equal(c.goal,goal);
       assert.ok(router.route[0].dodgeStep && router.route[1].dodgeStep);
       assert.equal(router.route.at(-1),leg);
+    }
+    c.detach();
+  }
+});
+
+test("an off-centre seller can be reached through a measured opening only from clear level pavement",async()=>{
+  const {serviceWindow}=await import("../rynth/cybernetic/planner.js");
+  const {isEnvCellId}=await import("../rynth/nav_frame.js");
+  const {distance}=await import("../rynth/cybernetic/trail.js");
+  for (const mode of ["view","opposite","near","no floor","ledge","shallow","on edge","deep","blocked",
+      "no ground","steep","unresolved","wrong floor","crossing","slit","inside","unknown","skipped","open door","low"]) {
+    const pose={objCellId:0x32120001,x:11,y:19,z:14};
+    const seller={objCellId:0x32120101,x:20,y:20,z:14,kind:"shop"};
+    const [x,y]=worldXY(seller.objCellId,seller.x,seller.y);
+    const offset=mode==="opposite"?-.42:.42;
+    const d={other:0x3212ffff,at:{x:x-1,y:y+offset,z:15.7},normal:{x:-1,y:0,z:0},height:1.5,bottom:15};
+    const node={floorZMin:14,neighbors:[],doors:[d],exits:[d.other]};
+    const graph=new Map([[seller.objCellId,node]]);
+    if (mode==="near") pose.x=18,pose.y=20.5;
+    if (mode==="no floor") delete node.floorZMin;
+    if (mode==="ledge") d.bottom=15.7;
+    if (mode==="shallow") d.at.x=x-.2;
+    if (mode==="on edge") d.at.y=y+1;
+    if (mode==="deep") d.at.x=x-1.5;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="wrong floor") seller.z++;
+    if (mode==="crossing") d.normal.x=1;
+    if (mode==="slit") d.height=.45;
+    if (mode==="inside") pose.objCellId=seller.objCellId;
+    if (mode==="unknown") seller.kind="talk";
+    if (mode==="skipped") seller.skipCounter=true;
+    if (mode==="open door") d.passage={guid:100};
+    if (mode==="low") d.bottom=14;
+    const legs=serviceWindow(graph,pose,seller,()=>mode==="no ground"?undefined:mode==="steep"?15:14,
+      ()=>mode!=="blocked");
+    const eligible=["view","opposite","near"].includes(mode);
+    assert.equal(!!legs,eligible,mode);
+    if (!eligible) continue;
+    assert.equal(legs.length,mode==="near"?1:2);
+    const end=legs.at(-1);
+    assert.ok(end.counter && end.x<=18.5);
+    assert.ok(distance({...end,objCellId:end.lb},seller)+2*end.arriveM<2.3);
+    for (const leg of legs) {
+      assert.ok(!isEnvCellId(leg.lb));
+      const [a,b]=worldXY(leg.lb,leg.x,leg.y);
+      assert.ok(Math.abs((b-y)+(a-x)*offset)<.00001);
+    }
+  }
+});
+
+test("the street walk and the sight line to a counter need separate sweep clearance",async()=>{
+  const {clearCounter}=await import("../rynth/cybernetic/outdoor.js");
+  const lead={lb:0x32120001,x:16,y:14,z:5},post={...lead,x:18.21,y:13.15};
+  const vendor={objCellId:0x32120101,x:20,y:12.5,z:5};
+  for (const mode of ["clear","paving","sill","other body","building","scenery","unloaded","gap","pit","portal"]) {
+    const {s,hit,hits}=flightFixture(),lines=[];
+    const portals=mode==="portal"?[{wx:9617,wy:3470,r:2}]:[];
+    if (mode==="unloaded") delete s.sweepSphereAgainstObjects;
+    if (mode==="gap" || mode==="pit") s.terrainHeightAt=x=>x>9617 && x<9617.25?
+      mode==="gap"?NaN:3:5;
+    if (mode==="other body") s.sweepSphereAgainstEntities=()=>hit();
+    if (mode==="scenery") s.sweepSphereAgainstStatics=()=>hit();
+    s.sweepSphereAgainstBuildingMesh=(x,y,z,u,v,w,r,lb)=>{
+      lines.push([x,y,z,u,v,w,r,lb]);
+      if (mode==="building") throw Error("not loaded");
+      if (mode==="sill" && r<.2 || mode==="paving" && r>.4) return hit();
+    };
+    assert.equal(clearCounter(s,lead,post,vendor,portals),mode==="clear",mode);
+    assert.equal(hits.made,hits.freed);
+    if (mode==="clear") {
+      assert.equal(lines.length,3);
+      assert.deepEqual(lines.map(x=>x[6]),[.48,.48,.08]);
+      assert.deepEqual(lines.at(-1).slice(3,6),[9620,3468.5,6.6]);
+    }
+  }
+});
+
+test("an unwalkable shop window can support conversation from the street with a fresh seller in view",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if (old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  const walking=["clear","interrupted","too far","changed","denied","room","drift","tired"];
+  for (const mode of [...walking,"sealed","unavailable","blocked","wrong grade","moved","floor","error"]) {
+    const rows={81:{flags:516,wcid:903,itemType:16,distance:14}};
+    const {h,c,memory:m,step,calls,events,combat}=scene(rows);
+    const pose=h.snap.pose;
+    const seller={objCellId:0x32120101,x:24,y:10,z:1};
+    const {s,hit,hits}=flightFixture();
+    s.terrainHeightAt=()=>{
+      if (mode==="error") throw Error("no ground");
+      return mode==="wrong grade"?3:1;
+    };
+    if (mode==="blocked") s.sweepSphereAgainstBuildingMesh=(...args)=>args[6]<.1?hit():undefined;
+    if (mode==="unavailable") delete s.sweepSphereAgainstStatics;
+    Object.assign(h,{s,TryGetObjectPosition:()=>({...seller})});
+    c.detach();
+    c.bot.kernel.aux.slots=[];
+    drivePlayer(c);
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      {cellId:seller.objCellId,cellOriginX:9624,cellOriginY:3466,cellOriginZ:1,
+        takePortalCellIds:()=>[0x3212ffff],
+        takeMesh:()=>mode==="floor"?null:{bbox:[-1,-2,0,2,2,3],positions:panel(-1,-2,3,4,0),
+          normals:Array(6).fill([0,0,1]).flat(),free:()=>{}},
+        takePortalDoorways:()=>mode==="sealed"?[]:[0x3212ffff,9623,3466.42,2.75,-1,0,0,1.5,2]}]};
+    step(141000);
+    await new Promise(resolve=>setImmediate(resolve));
+    if (mode==="moved") seller.y+=.6;
+    step(141500);
+    assert.equal(hits.made,hits.freed);
+    const projected=events.some(e=>e.type==="street-route" && e.counter);
+    const walk=walking.includes(mode);
+    assert.equal(projected,walk,JSON.stringify({mode,g:c.goal,recent:events.slice(-4)}));
+    assert.deepEqual(calls,[]);
+    if (walk) {
+      const {route}=c.bot.router;
+      assert.ok(route.at(-1).counter);
+      assert.ok(route.every(e=>(e.lb&65535)<256));
+      Object.assign(pose,route.at(-1),{objCellId:route.at(-1).lb});
+      if (mode==="interrupted") combat.attacker=45;
+      if (mode==="changed") rows[81].wcid++;
+      if (mode==="denied") h.CanUseObject=()=>false;
+      if (mode==="room") pose.objCellId=seller.objCellId;
+      if (mode==="drift") seller.y+=.38;
+      if (mode==="tired") c.stats.vitals[3].current=57;
+      if (mode==="too far") pose.x-=1;
+      step(144000);
+      assert.deepEqual(calls,mode==="clear"?[["use",81]]:[],mode);
+      assert.equal(m.pending?.kind==="shop",mode==="clear",mode);
+      assert.equal(m.metrics.purchases,0);
+    }
+    c.detach();
+  }
+});
+
+test("an observed ordinary component shelf can earn a fresh search only for a newly missing ingredient",async t=>{
+  const {componentShelf,materialStock,merchantSearch,marketStudy}=await import("../rynth/cybernetic/player_supply.js");
+  for (const mode of ["new","no card","same","no listing","stale","moved","too soon","another currency",
+      "cold","incomplete","cleared","deferred","unseen","bad count","replaced","invalid","newer"]) {
+    const {h,study,items,now}=await materialScene(t);
+    h.BuyFromVendor=assert.fail;
+    const pack={free:16,main:4,kitUses:22};
+    study.observe(now,items);
+    const lead={objCellId:0x35360011,x:60,y:30,z:7},here={...lead,objCellId:0x35350011};
+    const seller={...lead,objCellId:0x35360101,x:74,wcid:954,guid:487,kind:"shop"};
+    const key="shop:"+seller.wcid+":"+tile(seller);
+    const stall={...seller};
+    const memory={vendors:{[key]:stall},economy:{productive:now-(mode==="too soon"?80000:140000)},
+      danger:{},cooldown:{},discovery:{},places:{}};
+    const notes=[],c={memory,now,emit:(type,v)=>notes.push({type,...v})};
+    const search=merchantSearch(c);
+    if (mode!=="unseen") search.sight(lead,seller);
+    const item={itemGuid:708,wcid:7575,name:"Some other part",itemType:4096,stackSize:1,value:5};
+    if (mode!=="no card") {
+      stall.materials=study.listings(now,{vendorGuid:487,alternateCurrencyWcid:0,items:[item]},items);
+      assert.deepEqual(stall.materials,{at:now,parts:[],checked:[218]});
+    }
+    const stats={stock:7,singles:6,components:mode==="no listing"?0:mode==="bad count"?9:3,
+      requests:2,appraised:1,supplies:0};
+    marketStudy(stall,stats,now,mode!=="another currency");
+    if (mode==="stale") stall.checked.at-=21600000;
+    if (mode==="newer") stall.materials.at=now+1;
+    if (mode==="cold") delete stall.checked;
+    if (mode==="incomplete") delete stall.materials.checked;
+    if (mode==="invalid") stall.materials.checked={};
+    if (mode==="deferred") stall.deferred=now+1;
+    if (mode==="moved") stall.y+=8;
+    if (mode!=="same") items.pop();
+    const need=()=>study.need(c.now,items,pack);
+    const related=["new","no card","too soon","moved","unseen","cleared","replaced"].includes(mode);
+    assert.equal(componentShelf(stall,need(),now),related,mode);
+    assert.equal(materialStock(stall,need(),now),0);
+    const track=[0,1,2].map(j=>({at:now-(2-j)*10000,xy:[50*j,0]}));
+    const walk=()=>search.direction(here,track,need);
+    const selected=walk();
+    assert.equal(!!selected,["new","no card","cleared","replaced"].includes(mode),mode);
+    if (!selected) continue;
+    assert.equal(notes[0].matches,0);
+    assert.equal(notes[0].shelf,true);
+    assert.ok(notes[0].budget<=1290000/6);
+    assert.ok(!JSON.stringify(memory).includes(item.name));
+    if (mode==="cleared") stall.materials.checked.push(219);
+    if (mode==="replaced") marketStudy(stall,{...stats,components:0},now+1000,true);
+    c.now+=2000;
+    assert.equal(!!walk(),mode==="new" || mode==="no card",mode);
+    assert.deepEqual(memory.cooldown,{materialWalk:now+1290000});
+  }
+});
+
+test("a merchant visited before reading a card can later earn a look through an observed department",async t=>{
+  const {inqSkillForSchool}=await import("../scene3d/spell_range.js");
+  for (const mode of ["shelf","category changed","alternate","pack listing","other goods","missing after"]) {
+    const {id,r}=await materialScene(t);
+    Object.assign(r,{metaSpellType:1,baseMana:8,isBeneficial:true,isSelfTargeted:true,duration:700});
+    const inventory=Array.from({length:12},(_,j)=>
+      ({guid:j+100,wcid:377,itemType:128,flags:0x10000,equipMask:0,stackSize:1}));
+    inventory.push({guid:89,wcid:311,itemType:32,equipMask:0,stackSize:12},
+      {guid:88,wcid:312,itemType:64,equipMask:0,stackSize:100,value:100});
+    const rows={84:{flags:516,wcid:939,itemType:16,distance:1}};
+    const {h,c,memory:m,step,calls,events}=scene(rows,inventory);
+    h.snap.pose.x=93;
+    const skill=inqSkillForSchool(r.school);
+    c.stats.skills={[skill]:{training:2,current:80,base:70}};
+    c.stats.vitals[5]={current:24,max:24};
+    const item={itemGuid:708,wcid:7575,name:"Another part",itemType:mode==="other goods"?2:4096,
+      stackSize:1,value:5,packSlot:mode==="pack listing"};
+    const vendor={vendorGuid:84,alternateCurrencyWcid:mode==="alternate"?177:0,sellMultiplier:1,items:[item]};
+    let learned=false;
+    Object.assign(h,{GetPlayerId:()=>39,TryGetPackRoom:()=>({freeItemSlots:20,main:{free:6}}),
+      TryGetVendorState:()=>vendor,TryGetVendorProfile:()=>null,TryGetKnownSpells:()=>learned?[id]:[],
+      TryGetSpellRecord:k=>k===id?r:assert.fail("unknown"),TryGetVitae:()=>1,BuyFromVendor:assert.fail,
+      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:guid>=100 && guid<200?
+        {ints:{Structure:10},floats:{HealkitMod:1}}:guid===89?{ints:{BoosterEnum:4,BoostValue:6}}:{}})});
+    step(100000);
+    assert.equal(m.pending?.kind,"shop");
+    const key=m.pending.key;
+    m.pending.opened=true;
+    step(100500);
+    step(101500);
+    if (mode==="category changed") item.itemType=2;
+    step(102000);
+    step(114000);
+    const shelf=mode==="shelf" || mode==="missing after";
+    assert.equal(m.vendors[key].checked?.components,shelf?1:undefined,mode);
+    assert.equal(m.vendors[key].materials,undefined);
+    assert.ok(events.some(e=>e.type==="shop-survey"));
+    learned=mode!=="missing after";
+    if (c.goal) c.finish("interrupted");
+    const pose=h.snap.pose;
+    pose.x-=39;
+    rows[84].distance+=39;
+    m.progress=798000;
+    m.sites[tile(pose)]={...pose,at:790000,level:25,kills:1,xp:200};
+    step(800000);
+    assert.deepEqual(calls,[["use",84]]);
+    assert.equal(!!c.goal?.ingredients,mode==="shelf",
+      JSON.stringify({mode,goal:c.goal,seen:m.vendors[key],events:events.slice(-2)}));
+    assert.equal(m.metrics.purchases,0);
+    c.detach();
+  }
+});
+
+test("a strong interior can fund one short room check while the approach still counts against returning",()=>{
+  for (const mode of ["strong","recovering","fresh","rising","slow","one lucky kill","few","just arrived","two rooms",
+      "hurt","risk","expired","no walk","too expensive","new level","danger","no view","short supplies","no stamina",
+      "lost","unclear","larger penalty","same penalty","too recent","twice","not ready"]) {
+    const {c,pose,now:clock,record,key,memory:m,events}=searchField(3);
+    const v=c.voyages,now=clock+4000000,scale=mode==="fresh"?100:1;
+    const recovered=mode==="recovering" || mode==="same penalty" || mode==="too recent" || mode==="twice";
+    const penalty=mode==="larger penalty"?8:mode==="fresh"?0:3;
+    c.lastPenalty=m.vitae=penalty;
+    c.pack=()=>({kitUses:mode==="short supplies"?10:40,staminaDoses:mode==="no stamina"?0:6});
+    c.now=m.elapsed=now-300000;
+    v.arrived(null,pose.objCellId);
+    v.observe(pose,1,1,true);
+    c.now=m.elapsed=now-240000;
+    v.paid({pose:{...pose},wcid:553,gain:1100*scale});
+    const travel=mode==="no walk"?85000:mode==="too expensive"?440000:mode==="just arrived"?300000:200000;
+    const room=0x53120105;
+    c.now=m.elapsed=now;
+    assert.ok(v.arrived({...record,key,guid:85,wcid:371,kind:"portal",start:now-travel,
+      contactAt:now-500},room),mode);
+    assert.equal(events.find(e=>e.type==="interior-start").comparison,220*scale);
+    const spot=(i,ms)=>{
+      Object.assign(pose,{objCellId:room+i,x:20+i*9,y:50,z:1});
+      c.now=m.elapsed=now+ms;
+      m.visits[pose.objCellId]=c.now;
+      v.observe(pose,mode==="hurt"?.87:.97,.95,true);
+    };
+    for (let n=0;n<15;n++) {
+      if (mode==="few" && n>10) continue;
+      spot(n<4?0:n<10 || mode==="two rooms"?1:2,
+        (mode==="just arrived"?8000:23000)*n+13000);
+      const gain=mode==="one lucky kill"?(n===0?780:73):mode==="slow"?106:mode==="few"?165:120;
+      v.paid({pose:{...pose},wcid:405+n%7,gain:gain*scale});
+    }
+    const last=c.now;
+    spot(3,c.now-now+(mode==="expired"?90000:40000));
+    if (mode==="new level") m.level++;
+    if (mode==="danger") for(let j=0;j<3;j++) m.danger[room+j]=c.now+40000;
+    if (mode==="lost") m.lossAt=c.now-1000;
+    if (mode==="not ready") m.recoveringSince=c.now-500;
+    if (mode==="risk") v.caution();
+    if (mode==="unclear") delete m.vitae;
+    if (mode==="rising") m.vitae=c.lastPenalty=4;
+    if (recovered) {
+      m.recentDeaths=[c.now-(mode==="too recent"?599999:1100000)];
+      if (mode==="twice") m.recentDeaths.push(c.now-1000000);
+      if (mode!=="same penalty") m.vitae=c.lastPenalty=2;
+    }
+    const selected=v.paidRoom(pose,()=>mode!=="no view");
+    const yes=["strong","recovering","fresh"].includes(mode);
+    assert.equal(!!selected,yes,mode);
+    if (yes) {
+      assert.ok(selected.shortCheck);
+      const goal={...selected,start:c.now};
+      assert.equal(v.roomReady(goal),false);
+      v.checkedRoom(selected);
+      assert.ok(v.roomReady(goal));
+      assert.equal(v.roomReady({...goal,start:c.now-50}),false);
+      assert.equal(v.paidRoom(pose,()=>true),undefined);
+      c.now+=15000;
+      assert.equal(v.roomReady(goal),false);
+      c.now=last+120000;
+      assert.equal(v.leave(),"dry interior");
+      c.now+=1000;
+      v.arrived(null,0x22550012);
+      v.observe({objCellId:0x22550012,x:18,y:41,z:2},1,1,true);
+      const exit=events.find(e=>e.type==="interior-result");
+      assert.equal(exit.reason,"returned");
+      assert.equal(exit.duration,exit.inside+travel);
+      assert.equal(exit.roomChecks,1);
+      assert.equal(exit.roomsRepaid,0);
+    }
+    c.detach();
+  }
+});
+
+function quietReturn(mode) {
+  const f=interior("measured");
+  const {memory:m,c,now,pose,key,landing}=f, v=c.voyages;
+  const prior={...pose,objCellId:landing+2,x:pose.x+27};
+  c.pack=()=>({free:20,kitUses:mode==="kit"?11:33,staminaDoses:mode==="empty"?0:5});
+  const here=m.portals[key], at=now-100000;
+  const before=m.expeditions[key]={cell:landing,wcid:here.wcid,from:{...here.from},at,lastPaid:at,
+    paidLevel:m.level,withdrawals:0,deaths:0,dry:0,returns:2,paidInside:600000,paidReturns:16,
+    expenses:0,history:{n:2,ms:920000,xp:16900}};
+  const old=m.sites[prior.objCellId]={...prior,kills:3,xp:2250,at:at-245000};
+  m.visits[prior.objCellId]=old.at+1000;
+  for(let i=0;i<3;i++) {
+    if (mode==="two" && i===2) continue;
+    if (i===2 && mode!=="same cell") Object.assign(pose,{objCellId:landing+1,x:pose.x+12});
+    c.now=m.elapsed=now+11000+i*13000;
+    v.observe(pose,mode==="scratch"?.99:1,.97,true);
+    m.visits[pose.objCellId]=c.now;
+    v.paid({pose:{...pose},wcid:801+i,gain:mode==="lucky" && i<2?30:800});
+  }
+  m.progress=c.now;
+  c.now=m.elapsed=now+71000;
+  if (mode==="same walk") m.visits[prior.objCellId]=c.now-15000;
+  if (mode==="wrong landing") before.cell++;
+  if (mode==="moved") before.from.x+=10;
+  if (mode==="replaced") before.wcid++;
+  if (mode==="missing") delete m.expeditions[key];
+  if (mode==="less") before.history.n=before.returns=1;
+  if (mode==="dry") before.dry++;
+  if (mode==="loss") before.withdrawals++;
+  if (mode==="few") before.paidReturns=11;
+  if (mode==="changed") before.paidLevel--;
+  if (mode==="overhead") before.expenses=2200000;
+  if (mode==="too old") old.at=at-610000;
+  if (mode==="later") old.at=at+1;
+  if (mode==="weak") old.kills=2;
+  if (mode==="far") old.y+=50;
+  if (mode==="danger") m.danger[old.objCellId]=c.now+5000;
+  if (mode==="risk") v.caution();
+  if (mode==="new") m.level++;
+  if (mode==="too soon") c.now-=5000;
+  if (mode==="late") c.now+=56000;
+  if (mode==="wound") m.lossAt=c.now-1000;
+  if (mode==="steady" || mode==="scratch") m.recentDeaths=[c.now-810000];
+  if (mode==="recent") m.recentDeaths=[c.now-430000];
+  if (mode==="unpriced") delete m.vitae;
+  return {...f,prior};
+}
+
+test("only an earned return to the same interior can suggest one previously paid room when idle",()=>{
+  for(const mode of ["quiet","steady","scratch","recent","two","same cell","lucky","same walk",
+      "wrong landing","moved","replaced","missing","less","dry","loss","few","changed","overhead",
+      "too old","later","weak","far","danger","risk","new","too soon","late","wound","unpriced",
+      "blocked","kit","empty","different cell"]) {
+    const {c,pose,prior,events,memory:m}=quietReturn(mode), v=c.voyages;
+    const point=v.priorRoom(pose,()=>mode!=="blocked");
+    const good=["quiet","steady","different cell"].includes(mode);
+    assert.equal(!!point,good,mode+JSON.stringify([m.vitae,c.lastPenalty,
+      events.find(e=>e.type==="interior-start")]));
+    if(good) {
+      assert.equal(point.objCellId,prior.objCellId);
+      assert.deepEqual(Object.keys(point).sort(),["objCellId","x","y","z"]);
+      const g={...point,priorRoom:true,shortCheck:true,start:c.now};
+      v.checkedRoom(g);
+      assert.equal(v.priorRoom(pose,()=>true),undefined);
+      assert.ok(v.roomReady(g));
+      c.now+=4000;
+      if (mode!=="different cell") Object.assign(pose,point);
+      v.observe(pose,1,1,true);
+      v.paid({pose:{...pose},wcid:815,gain:880});
+      assert.equal(v.roomReady(g),false);
+      c.now+=100;
+      v.arrived(null,0x53080001);
+      v.observe({objCellId:0x53080001,x:20,y:22,z:0},1,1,true);
+      const result=events.find(e=>e.type==="interior-result");
+      assert.equal(result.roomChecks,1);
+      assert.equal(result.roomsRepaid,+(mode!=="different cell"));
+      assert.equal(result.xp,3280);
+      assert.equal(result.paid,4);
+    }
+    c.detach();
+  }
+});
+
+test("a previously paid room fills a real pause in scouting and gives way to other work",async t=>{
+  const saved=globalThis.__hbSceneWasm;
+  t.after(()=>{if(saved===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=saved;});
+  for (const mode of ["clear","threat","unvisited","new chest","detached","risk","cooling","expired","stop"]) {
+    const {c,h,pose,prior,step,events,rows,memory:m}=quietReturn(mode);
+    const time=c.now,a=pose.objCellId,b=prior.objCellId,d=b+1;
+    const cells=[
+      {cellId:a,cellOriginX:pose.x,cellOriginY:pose.y,cellOriginZ:pose.z,
+        takePortalCellIds:()=>mode==="detached"?[]:mode==="unvisited"?[b,d]:[b]},
+      {cellId:b,cellOriginX:prior.x,cellOriginY:prior.y,cellOriginZ:prior.z,takePortalCellIds:()=>[a]},
+      {cellId:d,cellOriginX:pose.x,cellOriginY:pose.y+25,cellOriginZ:pose.z,takePortalCellIds:()=>[a]}
+    ];
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>cells};
+    if(mode==="new chest") rows[22]={name:"Unfamiliar Chest",flags:21,wcid:844,itemType:512,distance:6};
+    if(mode==="cooling") m.cooldown["scout:"+b]=time+60000;
+    if(mode==="threat") rows[25]={flags:20,wcid:4433,distance:5,level:65};
+    step(time+500);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(time+1500);
+    const walk=["clear","expired","stop"].includes(mode);
+    assert.equal(!!c.goal?.priorRoom,walk,mode+JSON.stringify([c.goal,events.slice(-2)]));
+    if(mode==="unvisited") assert.equal(c.goal?.objCellId,d);
+    if(mode==="new chest") assert.equal(c.goal.kind,"open");
+    if(walk) {
+      assert.equal(c.goal.kind,"scout");
+      assert.equal(c.goal.objCellId,b);
+      assert.ok(c.goal.shortCheck && c.goal.paidRoom && !c.goal.guid);
+      if(mode==="stop") rows[17]={flags:20,wcid:410,distance:3,level:52};
+      if(mode==="clear") Object.assign(h.snap.pose,prior);
+      step(time+(mode==="expired"?16700:2300));
+      assert.ok(!c.goal?.priorRoom,mode);
+      assert.equal(events.filter(e=>e.type==="decision" && e.priorRoom).length,1);
+    }
+    c.detach();
+  }
+});
+
+test("only a refused street route before movement can leave the same ingredient allowance for one other seller",async t=>{
+  for(const mode of ["window","closed","same","known","spent","late","moving","second","risk","no room",
+      "denied","prior market","reset","issued","interrupted","unmeasured","supplied","trade","expires","moved seller"]) {
+    const {c,h,rows,m,seller,step,pose,events,calls,client,r,held}=await spellStall(t,"unknown");
+    const next={...seller,objCellId:seller.objCellId+1,x:seller.x+2};
+    const pos=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=g=>g===82?next:pos(g);
+    const graph=await client.fetchEnvCellsInLandblock();
+    client.fetchEnvCellsInLandblock=async()=>[
+      {...graph[0],takePortalCellIds:()=>[],takePortalDoorways:()=>[]},
+      {...graph[0],cellId:next.objCellId}];
+    step(30001000);
+    const first=c.goal;
+    assert.ok(first?.localMaterial,mode+JSON.stringify([c.goal,events.slice(-2)]));
+    const end=m.cooldown.materialWalk;
+    if (mode==="late") c.now+=3000;
+    if (mode==="spent") delete first.localMaterial;
+    if (mode==="prior market") m.cooldown.market=c.now+80000;
+    if (mode==="issued") first.issued=true;
+    if (mode==="moving") first.moving=true;
+    if (mode==="second") m.cooldown.secondShop=c.now+80000;
+    if (mode!=="closed") c.finish(mode==="interrupted"?"interrupted":"blocked",undefined,
+      mode==="unmeasured"?"unmeasured":"height");
+    await new Promise(resolve=>setImmediate(resolve));
+    const start=mode==="late"?30005000:30001500;
+    if(mode==="closed") step(start);
+    if(mode==="moved seller") Object.assign(seller,next);
+    else if(mode!=="same") rows[82]={flags:516,wcid:904,itemType:16,distance:43};
+    if(mode==="reset") m.cooldown.materialWalk++;
+    if(mode==="risk") rows[86]={flags:20,wcid:430,distance:30,level:32};
+    if(mode==="known") m.vendors["shop:904:"+tile(next)]={...next};
+    if(mode==="supplied") for(const n of new Set(r.components))
+      held.push({guid:500+n,wcid:900+n,stackSize:2,name:"Part "+n,itemType:4096});
+    if(mode==="no room") h.TryGetPackRoom=()=>({freeItemSlots:8,main:{free:1}});
+    if(mode==="denied") m.cooldown.marketMaterials=c.now+70000;
+    if(mode==="trade") m.cooldown["trade:82"]=c.now+70000;
+    if(mode==="expires") m.cooldown.market++;
+    step(start+1300);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(start+1900);
+    const pass=mode==="window" || mode==="closed";
+    assert.equal(!!c.goal?.secondMaterial,pass,mode+JSON.stringify([c.goal,events.slice(-3)]));
+    if(pass) {
+      assert.equal(c.goal.guid,82);
+      assert.equal(m.cooldown.materialWalk,end);
+      assert.equal(c.goal.localMaterial,undefined);
+      assert.ok(m.cooldown.secondShop>c.now);
+      if(mode==="closed") {
+        assert.ok(events.some(e=>e.type==="outcome" && e.streetFailure==="exit"));
+        Object.assign(pose,{...next,x:next.x-1});
+        step(start+5200);
+        assert.deepEqual(calls,[["use",82]]);
+      } else {
+        c.finish("blocked",undefined,"height");
+        rows[83]={flags:516,wcid:905,itemType:16,distance:46};
+        step(start+4100);
+        assert.ok(!c.goal?.secondMaterial && !c.goal?.ingredients);
+        assert.deepEqual(calls,[]);
+      }
+    }
+    assert.equal(m.metrics.purchases,0);
+    c.detach();
+  }
+});
+
+test("a returning scout can check adjoining paid rooms and only count a fresh repayment once",()=>{
+  for (const mode of ["open","separate","closed","floor","unsafe","revisited","late","far","one","missing",
+      "better","not visible","split","early","never visited"]) {
+    const {c,pose,prior,events,memory:m}=quietReturn("quiet"),v=c.voyages;
+    const first=m.sites[prior.objCellId];
+    first.kills=mode==="one"?1:mode==="better"?3:2;
+    const b=first.objCellId+1;
+    const second=m.sites[b]={...first,objCellId:b,x:first.x+(mode==="far"?18:10),kills:1,xp:700,at:first.at-30000};
+    m.visits[b]=second.at;
+    if(mode==="floor") second.z+=3.5;
+    if(mode==="unsafe") m.danger[b]=c.now+1000;
+    if(mode==="revisited") m.visits[b]=c.now-11000;
+    if(mode==="late") second.at=first.at+50001;
+    if(mode==="missing") delete m.sites[b];
+    if(mode==="early") second.at=first.at-50001;
+    if(mode==="never visited") delete m.visits[b];
+    if(mode==="split") second.objCellId+=65536;
+    const eligible=["open","better"].includes(mode);
+    const p=v.priorRoom(pose,q=>mode!=="not visible" || q.objCellId!==b,
+      (x,y)=>mode!=="closed" && mode!=="separate" && x===first.objCellId && y===b);
+    assert.equal(!!p,eligible,mode);
+    if(eligible) {
+      const g={...p,priorRoom:true,shortCheck:true,start:c.now};
+      assert.equal(g.pairedRoom,mode==="open"?b:undefined);
+      v.checkedRoom(g);
+      assert.equal(v.roomReady(g),true);
+      for (const q of [second,first]) {
+        c.now+=3100;
+        v.paid({pose:q,wcid:9000,gain:490});
+      }
+      v.arrived(null,0x71070012);
+      v.observe({objCellId:0x71070012,x:6,y:7,z:0},1,1,true);
+      const end=events.find(e=>e.type==="interior-result");
+      assert.equal(end.pairedChecks,mode==="open"?1:undefined);
+      assert.equal(end.roomsRepaid,1);
+      assert.equal(end.paid,5);
+      assert.equal(end.xp,3380);
     }
     c.detach();
   }

@@ -85,6 +85,21 @@ class Volumes(unittest.TestCase):
         with patch.dict('sys.modules', deps), patch('os.umask'):
             return module('owner', 'lab/lab.py'), module('supervisor', 'runtime/supervise.py')
 
+    def test_only_the_game_host_receives_the_collection_settings(self):
+        owner, _ = self.load_owners()
+        (self.home/'logs').mkdir()
+        before = {'DOTNET_GCRetainVM':'1', 'DOTNET_PROCESSOR_COUNT':'2', 'LANG':'C.UTF-8'}
+        with patch.dict(owner.os.environ, before, clear=True), patch.object(owner.sp, 'Popen') as launch:
+            launch.return_value = SimpleNamespace(pid=17)
+            self.assertIs(owner.start_server(), launch.return_value)
+            self.assertEqual(dict(owner.os.environ), before)
+            self.assertEqual(launch.call_args.args, (['dotnet','ACE.Server.dll'],))
+            options = launch.call_args.kwargs
+            self.assertEqual(options['cwd'], owner.RUN)
+            self.assertEqual(options['stdin'], owner.sp.PIPE)
+            self.assertEqual(options['env'], dict(before, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='6'))
+            self.assertEqual((self.home/'logs/ace.pid').read_text(), '17\n')
+
     def test_release_only_after_logout_and_before_the_player_archive(self):
         owner, supervisor = self.load_owners()
         for urgent in (True, False):

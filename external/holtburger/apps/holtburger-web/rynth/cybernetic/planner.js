@@ -353,6 +353,42 @@ function counter(graph, vendor, pose) {
   return null;
 }
 
+// A merchant may stand a little to one side of a service window.
+// When the street search found no usable door, project a line from
+// the merchant through the centre of a measured opening onto the
+// pavement. Both waypoints stay outside. Never walk across the sill.
+export function serviceWindow(graph,pose,vendor,ground,clear) {
+  const id=vendor?.objCellId, room=graph?.get(id), floor=room?.floorZMin;
+  if (!room || vendor.kind!=="shop" || !isEnvCellId(id) || !pose?.objCellId ||
+      pose.cellResolved===false || isEnvCellId(pose.objCellId) || vendor.skipCounter ||
+      !(Math.abs(vendor.z-floor)<=.2 && typeof ground==="function" && typeof clear==="function")) return;
+  const x=worldX(id,vendor.x),y=worldY(id,vendor.y);
+  let checks=0;
+  for (const d of streetWindows(graph,id,room,floor)) {
+    if (++checks>8) break;
+    const {at,normal,height,bottom}=d;
+    if (d.passage || !at || !(Number.isFinite(height) && height>0 && bottom-floor>=.75 &&
+        bottom-floor<=1.4 && bottom+height>floor+1.8)) continue;
+    const h=Math.hypot(normal.x,normal.y),dx=at.x-x,dy=at.y-y,r=Math.hypot(dx,dy);
+    const along=(normal.x*dx+normal.y*dy)/h,offset=Math.abs(normal.x*dy-normal.y*dx)/h;
+    if (!(h>.9 && h<=1.01 && offset>=.3 && offset<=.85 && along>=.8*r && r<=1.18)) continue;
+    const ux=dx/r,uy=dy/r;
+    const point=t=>{
+      const a=x+t*ux,b=y+t*uy;
+      if (!(a>=0 && a<49152 && b>=0 && b<49152)) return;
+      let z;
+      try { z=ground(a,b); } catch { return; }
+      if (!Number.isFinite(z) || Math.abs(z-floor)>.25) return;
+      return worldToOutdoorCell(a,b,z);
+    };
+    const post=point(1.84),approach=point(4);
+    if (!post || !approach || (post.lb>>>16)!==(id>>>16) ||
+        (approach.lb>>>16)!==(id>>>16) || !clear(approach,post,vendor)) continue;
+    const end={...post,counter:true,arriveM:.19};
+    return distance(pose,{...post,objCellId:post.lb})<2 ? [end]:[{...approach,arriveM:.55},end];
+  }
+}
+
 // In a transfer hall a loft can have a hole in its floor. Require
 // reciprocal horizontal apertures, centred on both cells, an empty
 // upper cell and a solid landing one storey down. This is a fallback

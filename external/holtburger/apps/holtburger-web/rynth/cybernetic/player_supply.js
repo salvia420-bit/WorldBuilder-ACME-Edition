@@ -12,10 +12,12 @@ const blocked=(m,key,now)=>m.cooldown[key]>now || m.danger[key]>now;
 // One observation of *availability* per market session. Zero replies
 // leave stock unknown. Only matched appraisal and purchase receipts
 // can establish a supply. Persist no object handles or merchant names.
-export function marketStudy(v,stats,now) {
+export function marketStudy(v,stats,now,ordinary=false) {
   if (!v || !stats?.stock) return;
   v.checked={at:now,items:stats.singles,asked:stats.requests,
     measured:stats.appraised,offers:stats.supplies};
+  if (ordinary && Number.isSafeInteger(stats.components) && stats.components>0 &&
+      stats.components<=stats.singles) v.checked.components=stats.components;
   if (stats.appraised>0 && !stats.supplies) v.offers=[];
   v.at=now;
 }
@@ -35,6 +37,23 @@ export function materialStock(v,need,now) {
   const focus=Array.isArray(stock.schools) && stock.schools.length<=4 &&
     stock.schools.some(id=>Number.isSafeInteger(id) && id>0 && need.schools?.has(id));
   return parts.size+(focus?1:0);
+}
+
+// An actual shelf can be useful when a new spell changes the list.
+// It never counts as a match, a quote or a reason to repeat the same
+// unsuccessful comparison.
+export function componentShelf(v,need,now) {
+  const q=v?.checked, stock=v?.materials;
+  if (!need?.parts?.size || !freshMarket(q,now) || v.deferred>now ||
+      !Number.isSafeInteger(q.components) || !(q.components>0 && q.components<=q.items)) return false;
+  if (!stock) return true;
+  if (!freshMarket(stock,now) || stock.at>q.at || !Array.isArray(stock.parts) || stock.parts.length>32 ||
+      stock.checked && (!Array.isArray(stock.checked) || stock.checked.length>32)) return false;
+  const known=new Set([...stock.parts,...(stock.checked || [])]);
+  if (!known.size || known.size>=32) return false;
+  for (const id of need.parts)
+    if (Number.isSafeInteger(id) && id>0 && !known.has(id)) return true;
+  return false;
 }
 
 export function merchantSearch(c) {
@@ -61,12 +80,13 @@ export function merchantSearch(c) {
   }
   function fit(key,q,need) {
     const v=m.vendors[key], hits=materialStock(v,need,c.now);
+    const shelf=!hits && componentShelf(v,need,c.now);
     if (!validSeller(q) || !freshMarket(q,c.now) || key!=="shop:"+q.wcid+":"+tile(q) ||
         !outdoor(q.view) || !isOutdoorCell(q.view.objCellId) || distance(q,q.view)>60 ||
         blocked(m,key,c.now) || blocked(m,tile(q),c.now) || blocked(m,tile(q.view),c.now) ||
-        v && (!hits || !(distance(v,q)<2) || v.objCellId!==q.objCellId) ||
+        v && (!hits && !shelf || !(distance(v,q)<2) || v.objCellId!==q.objCellId) ||
         !v && (c.now-q.at>3600000 || m.places?.[key]?.streak)) return;
-    return {hits};
+    return {hits,shelf};
   }
   function direction(pose,track,demand) {
     const now=c.now, sellers=m.discovery.sellers;
@@ -81,21 +101,22 @@ export function merchantSearch(c) {
       let high=0;
       for (const [key,q] of Object.entries(sellers)) {
         const row=fit(key,q,need);
-        if (!row || !row.hits && !need.refused && gap<180000) continue;
+        if (!row || !row.hits && !row.shelf && !need.refused && gap<180000) continue;
         const d=distance(pose,q.view), cost=d*walk+12000;
-        const budget=REVIEW_MS/(row.hits?4:need.refused?8:12);
-        const score=(1+Math.min(3,row.hits))*(1-cost/budget);
+        const budget=REVIEW_MS/(row.hits?4:row.shelf?6:need.refused?8:12);
+        const score=(row.shelf?1.5:1+Math.min(3,row.hits))*(1-cost/budget);
         if (!(d>60 && cost>0 && score>high)) continue;
         high=score;
-        target={key,start:now,at:now,best:d,view:q.view,hits:row.hits,
+        target={key,start:now,at:now,best:d,view:q.view,hits:row.hits,shelf:row.shelf,
           budget:Math.min(budget,Math.ceil(1.5*cost)+30000)};
       }
       if (!target) return;
       m.cooldown.materialWalk=now+REVIEW_MS;
-      c.emit("material-search",{distance:Math.round(target.best),matches:target.hits,budget:target.budget});
+      c.emit("material-search",{distance:Math.round(target.best),matches:target.hits,budget:target.budget,
+        ...(target.shelf && {shelf:true})});
     }
     const row=fit(target.key,sellers[target.key],need);
-    if (!row || target.hits && !row.hits) return cancel("unavailable");
+    if (!row || target.hits && !row.hits || target.shelf && !row.hits && !row.shelf) return cancel("unavailable");
     const d=distance(pose,target.view);
     if (d<=18) return cancel("viewpoint");
     if (now<target.at || now-target.at>=60000 || now-target.start>=target.budget) return cancel("stalled");

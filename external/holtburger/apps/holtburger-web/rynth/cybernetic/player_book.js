@@ -483,11 +483,15 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
     if (!cards.size || v.alternateCurrencyWcid!==0 || !v.vendorGuid) return;
     const rows=read(now,items);
     if (!rows?.length) return;
-    const keys=new Set();
+    const keys=new Set(), other=new Set();
     for (const x of rows) for (const a of x.missing) {
       if (stockMatch(a,v,items)) keys.add(a.key);
+      else other.add(a.key);
     }
-    return {at:now,parts:[...keys].slice(0,32)};
+    // Remember which labels were already compared, including misses,
+    // so a shelf of components earns another visit only for a new need.
+    return {at:now,parts:[...keys].slice(0,32),
+      ...(other.size && {checked:[...other].slice(0,32)})};
   }
   function need(now,items,pack) {
     if (!(cards.size && h.BuyFromVendor && pack.kitUses>=12 && pack.free>8 && pack.main>1)) return;

@@ -274,6 +274,34 @@ function localCollision(s) {
   return {wall,get queries(){return queries;}};
 }
 
+// Check a short street-side approach with the player's physical
+// clearance. A separate narrow sight line must also pass through the
+// opening. The player never tries to follow that line into the room.
+export function clearCounter(session,lead,post,vendor,portals) {
+  if (!session?.terrainHeightAt || escapeLayers.some(k=>typeof session[k]!=="function") ||
+      !lead?.lb || !post?.lb || !vendor?.objCellId || !isEnvCellId(vendor.objCellId) ||
+      isEnvCellId(lead.lb) || isEnvCellId(post.lb) ||
+      crossesOpening(lead,post,portals)) return false;
+  const point=p=>({x:worldX(p.lb ?? p.objCellId,p.x),y:worldY(p.lb ?? p.objCellId,p.y),z:p.z});
+  const a=point(lead),b=point(post),c=point(vendor);
+  if (![a,b,c].every(p=>[p.x,p.y,p.z].every(Number.isFinite)) ||
+      crossesSea(session,a.x,a.y,b.x,b.y)) return false;
+  try {
+    for (let j=0;j<=4;j++) {
+      const t=j/4,z=session.terrainHeightAt(a.x+t*(b.x-a.x),a.y+t*(b.y-a.y));
+      if (!Number.isFinite(z) || Math.abs(z-a.z-t*(b.z-a.z))>.2) return false;
+    }
+    const {wall}=localCollision(session);
+    for (let j=0;j<4;j++)
+      if (wall(j,a,b,.75,post.lb) || wall(j,a,b,1.35,post.lb)) return false;
+    for (const k of escapeLayers.slice(0,2)) {
+      const hit=session[k](b.x,b.y,b.z+1.6,c.x,c.y,c.z+1.6,.08,post.lb);
+      if (hit) {hit.free?.();return false;}
+    }
+    return true;
+  } catch { return false; }
+}
+
 // A fight can pin a merchant walk well short of the shop while the
 // preview keeps adding detours from the very same spot. Rebuild once
 // after contact, within the original trip deadline. A real doorway
