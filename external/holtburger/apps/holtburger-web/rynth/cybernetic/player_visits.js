@@ -663,7 +663,19 @@ export function portalVisits(c) {
       if (Number.isFinite(d) && d>=0 && d<lead.initial-18 && (d<=72 || walk>0))
         advanced=Math.min(lead.walkMs,lead.walk*(1-d/lead.initial));
     }
-    return expeditions.quote(key,walk,advanced);
+    const q=expeditions.quote(key,walk,advanced);
+    // The first paid return might be too small to support a regular
+    // commute. It can justify one follow-up at a steeper discount.
+    // Keep the lower estimate for ranking and for every check en route.
+    if (!q || q.canRetry || q.blocked || q.concern || q.n!==1 || !walk ||
+        c.lastPenalty!==0 || m.vitae!==0 || !supplied(rec.visit)) return q;
+    const s=m.expeditions[key],v=rec.visit;
+    if (s.stopped || s.deaths || s.returns!==1 || rec.life!==m.metrics.deaths ||
+        v.reason!=="returned" || v.risk!==false || v.level!==m.level ||
+        !(v.inside>=120000 && v.paid>=3 && v.lowHp>=90 && v.baseline>0 &&
+          v.at<=c.now && c.now-v.at<=7200000)) return q;
+    const value=Math.min(q.value,q.estimate-q.noise);
+    return value>0 ? {...q,value,sampleReturn:true} : q;
   }
   // A safe, well sampled interior need not lose its value forever
   // because the outdoor run five minutes before it happened to pay well.
@@ -797,7 +809,8 @@ export function portalVisits(c) {
   function qualified(key,p,walk,quote,comparison,review) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;
     const lastDeath=m.recentDeaths?.at(-1);
-    if (!surveyReady(key,true) || since==null || c.now-since<180000 || !quote?.canRetry ||
+    if (!surveyReady(key,true) || since==null || c.now-since<180000 ||
+        !(quote?.canRetry || quote?.sampleReturn) ||
         !(v?.at<=c.now && walk>=0) || quote.concern && !(c.pack?.().kitUses>=6) ||
         !portalView(rec.from) || m.danger[tile(portalView(rec.from))]>c.now ||
         !isEnvCellId(rec.cell) || p && !(distance(rec.from,p)<3) ||
@@ -806,7 +819,7 @@ export function portalVisits(c) {
         death && (lastDeath==null || c.now-lastDeath<4*REVIEW_MS) &&
           (isEnvCellId(death.objCellId) ? sameInterior(rec.cell,death) : distance(rec.from,death)<192))
       return false;
-    const previous=c.lastPenalty>5 ? m.economy.last.rate : 0;
+    const previous=c.lastPenalty>5 ? m.economy.last.rate : quote.sampleReturn ? 60*v.baseline : 0;
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
     const field=Math.max(previous,60*comparison,displacedRate(key,walk));
     const value=returnValue(quote), required=requiredReturn(key,rec.from,field);
@@ -1231,6 +1244,7 @@ export function portalVisits(c) {
     }
     const quote=rec && returnQuote(key,walk);
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
+      ...(quote.sampleReturn && {sampleReturn:true}),
       ...(quote.advancedMs && {advancedMs:quote.advancedMs}),
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
   }
@@ -1632,6 +1646,7 @@ export function portalVisits(c) {
     }
     if (distant && !best.resumed || best.secondLook) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(best.sampleReturn && {sampleReturn:true}),
       ...(best.secondLook && {secondLook:true}),
       ...(best.resumed && {resumed:true,budget}),
       ...(shared ? {choices:shared.choices,sharedMetres:shared.sharedMetres} :

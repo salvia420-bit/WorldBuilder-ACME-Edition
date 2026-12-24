@@ -12,8 +12,10 @@ export const hitType=label=>flags.get(label);
 // Scale the item's disclosed burden against the actual carried load.
 // Reserve room for healing and later changes in strength.
 export function lightEnough(h,weight) {
+  return canAddWeight(h.TryGetEncumbrance?.(),h.TryGetBurden?.(),weight);
+}
+export function canAddWeight(total,load,weight) {
   if (!Number.isSafeInteger(weight) || weight<0) return false;
-  const total=h.TryGetEncumbrance?.(), load=h.TryGetBurden?.();
   return integer(total) && Number.isFinite(load) && load>0 && (load+.5)*(1+weight/total)<=85;
 }
 

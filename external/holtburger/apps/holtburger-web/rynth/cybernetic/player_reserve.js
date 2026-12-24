@@ -1,4 +1,4 @@
-import { lightEnough } from "./player_weapons.js";
+import { canAddWeight } from "./player_weapons.js";
 
 // Keep a small assortment of light valuables above the value of
 // equipment this character stands to lose. No death formula or promise
@@ -11,7 +11,8 @@ export function exposure(items,preference) {
       Number.isSafeInteger(i.value) && i.value>0) {
     highest=Math.max(highest,i.value);
   }
-  return highest ? {highest,margin:preference?.margin ?? 0,limit:preference?.limit ?? 2} : undefined;
+  return highest ? {highest,margin:preference?.margin ?? 0,limit:preference?.limit ?? 2,
+    ...(preference?.comparisons>0 && {compared:true})} : undefined;
 }
 export const expensive=(value,plan)=>Number.isSafeInteger(value) && value<=0x7fffffff &&
   !!plan && (value-plan.highest)*10000>plan.highest*plan.margin;
@@ -47,9 +48,17 @@ export function portableReserve(items,known,preference) {
 export function portableFind(h,row,items,known,plan,check) {
   if (!portable(row,row,plan)) return false;
   if (check) check.eligible=true;
-  if (!lightEnough(h,row.weight) ||
-      !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
-  if (check) check.light=true;
+  const total=h.TryGetEncumbrance?.(),load=h.TryGetBurden?.();
+  if (!canAddWeight(total,load,row.weight)) return false;
+  // A light pack lowers the usual weight allowance even as it frees
+  // capacity. After a personal loss comparison, price the first
+  // replacement against the upper end of the rounded burden reading.
+  const replacement=60*row.weight>total;
+  if (replacement) {
+    if (!plan.compared) return false;
+    const extra=(load+.5)*row.weight/total;
+    if (!(extra<=100/60 && 5*plan.limit*extra<=85-(load+.5))) return false;
+  } else if (check) check.light=true;
   const held=[];
   let same=0, pending=false;
   for (const i of items) {
@@ -60,6 +69,7 @@ export function portableFind(h,row,items,known,plan,check) {
     const r=known.get(i.guid);
     const matched=r && r.guid===i.guid && r.wcid===i.wcid;
     if (matched && !portable(i,r,plan)) continue;
+    if (replacement) return false;
     if (i.wcid===row.wcid || i.guid===row.guid || held.length>=plan.limit) return false;
     if (!matched) pending=true;
     held.push(i);
@@ -80,7 +90,10 @@ export function portableFind(h,row,items,known,plan,check) {
         row.weight>compared.get(spare.guid).weight) return false;
     if (check) check.diversified=true;
   }
-  if (check) check.chosen=true;
+  if (check) {
+    if (replacement) check.capacity=check.light=true;
+    check.chosen=true;
+  }
   return true;
 }
 
@@ -180,6 +193,7 @@ export function lossStudy(c) {
       if (r.eligible) totals.eligible++;
       if (r.light) totals.light++;
       if (r.chosen) totals.chosen++;
+      if (r.capacity) totals.capacity=(totals.capacity || 0)+1;
       if (r.diversified) totals.diversified=(totals.diversified || 0)+1;
     }
     finds.clear();
