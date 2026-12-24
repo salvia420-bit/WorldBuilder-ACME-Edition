@@ -1335,6 +1335,11 @@ export function drivePlayer(c) {
     const p=h.TryGetObjectPosition(g.guid), wcid=h.TryGetObjectWcid(g.guid);
     const pose=h.snap.pose;
     if (!p?.objCellId || !(h.TryGetObjectDescFlags(g.guid)&0x40000) || wcid!==g.wcid ||
+        g.paidSight && (!travelReady() || !isOutdoorCell(pose.objCellId) || !isOutdoorCell(p.objCellId) ||
+          !(distance(p,g)<1) || readPenalty()!==g.entryPenalty || c.lastPenalty!==g.entryPenalty ||
+          !markerVisible(g.guid,h.TryGetObjectDescFlags(g.guid),true) ||
+          c.portalBook.read(g,g.key,undefined,true)?.advertised!==g.paidSight ||
+          !c.portalBook.allows(g.key) || c.portalBook.contactEvidence(g,g.key,m.portalFacts[g.key])!==true) ||
         g.fieldSurvey && (!travelReady() || !visits.surveyReady(g.key) || !(distance(p,g)<1) ||
           !isOutdoorCell(pose.objCellId) || !isOutdoorCell(p.objCellId) || m.danger[tile(pose)]>c.now ||
           readPenalty()!==g.entryPenalty || c.lastPenalty!==g.entryPenalty ||
@@ -1514,6 +1519,11 @@ export function drivePlayer(c) {
     if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
     if (!(c.pack().kitUses>=6)) return "supplies";
     const g=continuing && c.goal;
+    const revisit=g?.paidSight || offer?.paidSight;
+    if (revisit && (!(c.now-quietSince>=5000 && c.now-stableSince>=30000) ||
+        readPenalty()!==c.lastPenalty || g && (g.entryPenalty!==c.lastPenalty || !(distance(g,p)<1)) ||
+        !markerVisible(p.guid,p.flags,true) || c.portalBook.read(p,key,undefined,true)?.advertised!==revisit ||
+        visits.paidSight(key,p)!==revisit)) return "sighting";
     if (g?.fieldSurvey || visits.fieldTrial(key) && (!m.portals[key] || m.transfers?.[key] && !m.portals[key].visit?.paid)) {
       const pose=h.snap.pose;
       if (!visits.surveyReady(key) || readPenalty()!==c.lastPenalty || !isOutdoorCell(pose.objCellId) ||
@@ -4145,7 +4155,8 @@ export function drivePlayer(c) {
               resupply?priorities.peer+qualityShop:ingredients && v?priorities.newShop+12:v?20:priorities.newShop);
           }
         }
-        if (p.kind==="portal" && c.lastPenalty && !visits.surveyReady(key)) continue;
+        const paidSight=p.kind==="portal" && !indoor && visits.paidSight(key,p);
+        if (p.kind==="portal" && c.lastPenalty && !paidSight && !visits.surveyReady(key)) continue;
         if (!indoor && p.kind==="portal" && isEnvCellId(p.objCellId)) {
           if (c.lastPenalty>5 || !openForTrial(p,key)) continue;
           const again=!!m.portals[key];
@@ -4161,9 +4172,10 @@ export function drivePlayer(c) {
           continue;
         }
         if (m.portals[key] && visits.repeatable(key,p)) {
-          if (openForTrial(p,key)) {
+          const sample=paidSight && {paidSight,entryPenalty:c.lastPenalty};
+          if (openForTrial(p,key,sample)) {
             const transfer=visits.transfer(key,p);
-            add({...p,key,repeatVisit:true,...(transfer && {transfer}),
+            add({...p,key,repeatVisit:true,...sample,...(transfer && {transfer}),
               ...(transfer && visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
           }
         } else if (!m.portals[key]) {
@@ -4629,8 +4641,14 @@ export function drivePlayer(c) {
         const course=!lead && destination?.committed && freeChoice && fieldWalk(g) && g.kind==="scout" &&
           !g.emptySearch && pose.cellResolved!==false && !loading && !preparing && !provision.seeking() &&
           !openings.length && !companyRisk.length && !hard.length && c.lastPenalty===0 && destination;
-        const survey=!lead && !short && freeChoice && provisioned && c.lastPenalty===0 &&
-          m.vitae===0 && !interested() && !loading && !preparing && !provision.seeking() &&
+        // Recovery still needs a way around a ridge. Preserve the current
+        // plan and only reconsider the geometry of a free, quiet scout.
+        const clearRecovery=c.lastPenalty>0 && c.lastPenalty<15 && m.vitae===c.lastPenalty &&
+          supplied && hp()>=.95 && c.now-stableSince>=30000 && c.now-quietSince>=45000 &&
+          !live.some(p=>p.kind==="creature") && readPenalty()===c.lastPenalty;
+        const survey=!lead && !short && freeChoice &&
+          (provisioned && c.lastPenalty===0 && m.vitae===0 || clearRecovery) &&
+          !interested() && !loading && !preparing && !provision.seeking() &&
           !openings.length && !companyRisk.length && !hard.length && fieldWalk(g) &&
           !live.some(p=>p.kind==="portal" && p.distance<60) ? (since,unseen,avoid,stalled)=>{
             const route=surveyRidge(pose,c.now,since,h.s,walls,unseen,avoid,stalled && skipped.steep>0);
@@ -4641,6 +4659,7 @@ export function drivePlayer(c) {
           } : undefined;
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
           {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,survey,
+            recoverySurvey:clearRecovery ? quietSince : undefined,
             quietSince:!lead && freeChoice && !short && provisioned && !c.lastPenalty && !m.vitae &&
               !loading && !preparing && !provision.seeking() && !openings.length &&
               fieldWalk(g) ? quietSince : undefined,
@@ -5504,7 +5523,7 @@ export function drivePlayer(c) {
       if (g.enter && ((g.inRoom || g.enteredEarly) && entering || pose.cellResolved===false ||
           target.objCellId!==g.objCellId || !(distance(target,g)<1))) return c.finish("lost");
       if (c.lastPenalty && !(g.enter && !entering && c.lastPenalty===g.entryPenalty) &&
-          !g.departure && !outdoorExit(target,g.key) &&
+          !g.departure && !g.paidSight && !outdoorExit(target,g.key) &&
           !((g.untried || g.repeatVisit) && visits.surveyReady(g.key))) return c.finish("interrupted");
       if (g.quietRoomMs && (pose.cellResolved!==true || target.objCellId!==g.objCellId ||
           !(distance(target,g)<1) || live.some(p=>p.kind==="creature") ||

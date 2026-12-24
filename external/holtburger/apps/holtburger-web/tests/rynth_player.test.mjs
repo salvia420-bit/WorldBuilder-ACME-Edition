@@ -37543,6 +37543,165 @@ test("an indoor hunt keeps routine scouts off occupied portal centres across sev
   }
 });
 
+function paidDoor(mode="again") {
+  const debt=mode==="well"?0:mode==="high"?16:7;
+  const f=searchField(debt,mode==="far"?49:44);
+  const {h,c,now:start,memory:m,key,pose,rows,record,visible,tick}=f;
+  const now=start+37000000;
+  pose.cellResolved=true;
+  const visit={reason:"returned",at:now-14500000,level:m.level-1,paid:5,xp:28000,inside:151000,
+    travel:99000,recovery:0,duration:250000,lowHp:96,risk:false,baseline:1250,rate:6720};
+  const entry=m.portals[key]={wcid:371,cell:0x31890103,from:{...record},at:visit.at-visit.inside,life:1,visit};
+  m.metrics.deaths=2;
+  m.recentDeaths=[now-265000];
+  m.deathSite={...pose,objCellId:0x33110001};
+  if (mode==="well") {
+    m.metrics.deaths=entry.life;
+    m.recentDeaths=[];
+    delete m.deathSite;
+  }
+  m.vitae=debt;
+  m.economy={...m.economy,last:{ms:1240000,rate:117000,paid:17,deaths:1,closed:now-310000}};
+  m.progress=m.metrics.lastXpMs=now-130000;
+  h.TryGetObjectState=()=>0xc;
+  h.CanUseObject=()=>true;
+  h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+    ints:{MinLevel:8},strings:{AppraisalPortalDestination:"Any description"}}});
+  h.TryGetObjectPosition=g=>g===81?{...record,cellResolved:true}:{...pose,x:pose.x+rows[g].distance};
+  c.now=now-320000;
+  c.voyages.arrived(null,pose.objCellId);
+  c.voyages.observe(pose,1,1,true);
+  c.now=now-115000;
+  c.voyages.paid({wcid:555,pose,gain:1700});
+  tick(now-40000);
+  tick(now-6000);
+  visible(44);
+  return {...f,now,visit,entry};
+}
+
+test("a live paid entrance can earn a single second look after an unrelated loss",()=>{
+  for (const mode of ["again","well","at limit","two recent","no approach","far","high","fresh death","two deaths",
+      "local death","inside death","unknown death","unresolved","quiet","hurt","cast pending","danger",
+      "no retreat","low stock","no trigger","no appraisal","denied","no sign","hidden","moved","prior injury",
+      "risk","recovery","short","few","expired","outgrown","higher level","old pace","current pace",
+      "previous pace","missing price","too soon","other route","hold","blocked","other payment","too late",
+      "paid","late inactive","late changed","late threat","late hidden","late penalty","late gate","late moving",
+      "stale contact","late price"]) {
+    const {h,c,now,memory:m,key,pose,rows,record,step,entry,visit,events}=paidDoor(mode);
+    const {router}=c.bot;
+    if (mode==="two recent") m.economy.last.deaths=2;
+    if (mode==="fresh death") m.recentDeaths=[now-55000];
+    if (mode==="two deaths") m.recentDeaths.unshift(now-480000);
+    if (mode==="local death") m.deathSite={...record,x:record.x+55};
+    if (mode==="inside death") m.deathSite={...record,objCellId:entry.cell+3};
+    if (mode==="unknown death") delete m.deathSite;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="quiet") rows[82]={wcid:866,flags:20,distance:19};
+    if (mode==="hurt") c.stats.vitals[1].current=87;
+    if (mode==="cast pending") h.snap.castBusy=true;
+    if (mode==="danger") m.danger[entry.cell]=now+60000;
+    if (mode==="no retreat") delete h.RecallToLifestone;
+    if (mode==="low stock") c.pack=()=>({kitUses:5});
+    if (mode==="no trigger") {h.TryGetObjectState=()=>0x14;h.CanUseObject=()=>false;}
+    if (mode==="no appraisal") h.TryGetObjectAppraisal=()=>null;
+    if (mode==="denied" || mode==="no sign") h.TryGetObjectAppraisal=guid=>({guid,
+      identifySuccess:true,properties:{ints:{MinLevel:mode==="denied"?m.level+2:1},
+        ...(mode==="denied" && {strings:{AppraisalPortalDestination:"A restricted room"}})}});
+    if (mode==="hidden") h.TryGetObjectState=()=>0x2c;
+    if (mode==="moved") entry.from.x-=1.25;
+    if (mode==="prior injury") visit.lowHp=77;
+    if (mode==="risk") visit.risk=true;
+    if (mode==="recovery") visit.recovery=2500;
+    if (mode==="short") {
+      visit.inside=99000;
+      visit.duration=visit.inside+visit.travel;
+      entry.at=visit.at-visit.inside;
+    }
+    if (mode==="few") visit.paid=2;
+    if (mode==="expired" || mode==="too soon") {
+      visit.at=now-(mode==="expired"?86400001:200000);
+      entry.at=visit.at-visit.inside;
+    }
+    if (mode==="outgrown") visit.level=Math.floor(m.level/2);
+    if (mode==="higher level") visit.level=m.level+1;
+    if (mode==="old pace") visit.baseline=7200;
+    if (mode==="current pace") {c.now=now-3500;c.voyages.paid({wcid:445,pose,gain:41000});}
+    if (mode==="previous pace") m.economy.last.rate=500000;
+    if (mode==="missing price") delete m.economy.last;
+    if (mode==="other route") m.cooldown.untriedPortal=now+240000;
+    if (mode==="hold") m.cooldown["seek:"+key]=now+90000;
+    if (mode==="blocked") m.places[key]={failures:1,streak:1};
+    if (mode==="no approach") delete rows[81];
+    if (mode==="at limit") {entry.from.x=record.x=pose.x-48;}
+    if (mode==="other payment") {
+      c.now=now-1000;
+      c.voyages.profitable(key);
+      m.expeditions[key].history.n++;
+    }
+    if (mode==="too late") m.economy.last.closed=now-1800000;
+    step(now);
+    const wait=["again","well","at limit","paid","stale contact"].includes(mode) ||
+      mode.startsWith("late ");
+    assert.equal(!!c.goal?.paidSight,wait,mode);
+    assert.equal(events.some(e=>e.type==="interior-start"),false,mode);
+    if (!wait) {
+      assert.notEqual(c.goal?.key,key,mode);
+      c.detach();
+      continue;
+    }
+    assert.ok(c.goal.repeatVisit && !c.goal.untried && !c.goal.fieldSurvey);
+    assert.equal(c.goal.paidSight,m.portalFacts[key].advertised);
+    assert.equal(router.state,"WALK");
+    assert.ok(router.route.at(-1).portal);
+    assert.equal(visit.paid,5);
+    if (mode==="late inactive") {h.TryGetObjectState=()=>0x14;h.CanUseObject=()=>false;}
+    if (mode==="late threat") rows[82]={wcid:866,flags:20,distance:19};
+    if (mode==="late hidden") h.TryGetObjectState=()=>0x2c;
+    if (mode==="late gate") m.danger[entry.cell]=now+60000;
+    if (mode==="late moving") record.x+=2;
+    if (mode==="late price") m.economy.last.rate=500000;
+    if (mode==="late penalty") h.TryGetVitae=()=>.95;
+    if (mode==="late changed") h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+      properties:{strings:{AppraisalPortalDestination:"A different message"}}});
+    pose.x-=16;
+    step(now+1900);
+    if (mode.startsWith("late ")) {
+      assert.ok(!c.goal?.paidSight,mode);
+      assert.ok(!events.some(e=>e.type==="portal-contact"),mode);
+    } else {
+      assert.equal(c.goal?.key,key,mode);
+      Object.assign(pose,{objCellId:record.objCellId,x:record.x+1.7,y:record.y,z:record.z});
+      rows[81].distance=1.7;
+      if (mode==="stale contact") {
+        h.TryGetObjectAppraisal=()=>null;
+        c.observeContact();
+        assert.equal(c.goal.contactAt,undefined);
+      } else {
+        step(now+5500);
+        c.observeContact();
+        assert.equal(c.goal.contactAt,now+5500);
+        c.now=now+6000;
+        c.arrived(entry.cell);
+        delete rows[81];
+        pose.objCellId=entry.cell;
+        step(now+6500);
+        assert.equal(events.filter(e=>e.type==="interior-start").length,1);
+        assert.equal(m.expeditions[key].history.n,1);
+        if (mode==="paid") {
+          c.now=now+19500;
+          c.award({pose,wcid:891,creatureLevel:17,gain:2400});
+        }
+        c.now=now+35000;c.arrived(record.objCellId);
+        Object.assign(pose,record);
+        step(now+36000);
+        assert.equal(m.expeditions[key].history.n,2,mode);
+        assert.equal(m.expeditions[key].history.xp,28000+(mode==="paid"?2400:0),mode);
+      }
+    }
+    c.detach();
+  }
+});
+
 test("one clean shorter paid record can earn a conservative second trip",()=>{
   for (const mode of ["worthwhile","ordinary","minimum","few","brief","matched time","danger",
       "price","thin","distant","wrong life","prior level","expired","withdrawn","few charges","blocked",
@@ -38862,49 +39021,76 @@ test("a quiet free scout can follow a screened ridge turn without claiming unocc
 });
 
 test("an ordinary stalled exploration walk can take a resident ridge path and still requires an observed crossing",()=>{
-  const {c,h,tick,now,memory:m,pose,step}=freeExplorer();
-  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
-  pose.cellResolved=true;
-  let calls=0;
-  h.s={terrainHeightAt:(u,v)=>{calls++;return 1+2*Math.max(0,Math.min(u-x-24,x+72-u,120-(v-y)));}};
-  c.detach();
-  c.now=m.elapsed=now-66000;
-  drivePlayer(c);
-  c.pack=()=>({free:16,kitUses:12});
-  const here=pose.objCellId>>>16;
-  m.strategy.plan={mode:"explore",start:now-80000,estimate:18000,bonus:2400,risk:0,reference:42000};
-  m.discovery.frontier={block:here+256,x:x+192,y,best:192,at:now-35000,start:now-45000,
-    misses:[{block:here+257,at:now-146000},{block:here+255,at:now-45000}]};
-  m.discovery.blocks.last=now-290000;
-  for(let i=60;i>0;i-=2) tick(now-i*1000);
-  const count=m.discovery.blocks.count;
-  step(now);
-  assert.equal(m.discovery.blocks.count,count);
-  assert.ok(c.goal?.frontier?.ridgeSearch>0);
-  const before={...m.discovery.blocks.words},entered=new Set();
-  let t=now,turns=0;
-  for(let n=0;n<12 && m.discovery.blocks.count===count;n++){
-    const g=c.goal;
-    if(g?.frontier?.ridgeSearch>=0) turns++;
-    assert.ok(g?.kind==="scout");
-    const [a,b]=worldXY(pose.objCellId,pose.x,pose.y);
-    const [u,v]=worldXY(g.objCellId,g.x,g.y);
-    const k=Math.ceil(Math.hypot(a-u,b-v)/7);
-    for(let j=1;j<=k;j++) {
-      const wx=a+(u-a)*j/k,wy=b+(v-b)*j/k, {lb,...p}=worldToOutdoorCell(wx,wy,h.s.terrainHeightAt(wx,wy));
-      Object.assign(pose,p,{objCellId:lb});
-      t+=1000;
-      const block=lb>>>16;
-      if (!(before[block>>>5]&1<<(block&31))) entered.add(block);
-      tick(t);
-      assert.equal(m.discovery.blocks.count,count+entered.size);
+  for (const mode of ["normal","recover","free","explore","limit","high","health","stamina","short",
+      "death","limited","unresolved","creature","one","earnings","portal"]) {
+    const rows={}, penalty=mode==="normal"?0:mode==="limit"?14:mode==="high"?15:7;
+    const {c,h,tick,now,memory:m,pose,step}=freeExplorer(penalty,rows);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    if (mode==="limit" || mode==="high") {
+      h.TryGetPlayerInventory=()=>[{guid:11,wcid:43,itemType:128,flags:0x10000,equipMask:0,stackSize:1}];
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,
+        properties:{ints:{Structure:12},floats:{HealkitMod:1}}});
     }
-    c.finish("success");
-    t+=500;
-    step(t);
+    pose.cellResolved=true;
+    let calls=0;
+    h.s={terrainHeightAt:(u,v)=>{calls++;return 1+2*Math.max(0,Math.min(u-x-24,x+72-u,120-(v-y)));}};
+    c.detach();
+    c.now=m.elapsed=now-66000;
+    drivePlayer(c);
+    c.pack=()=>({free:16,kitUses:12});
+    const here=pose.objCellId>>>16;
+    m.vitae=penalty;
+    m.recentDeaths=[now-800000];
+    const plan=mode==="normal" || mode==="explore"?"explore":mode==="free"?"free":"recover";
+    m.strategy.plan={mode:plan,start:now-80000,estimate:18000,bonus:2400,risk:0,reference:42000};
+    m.discovery.frontier={block:here+256,x:x+192,y,best:192,at:now-35000,start:now-45000,
+      misses:[{block:here+257,at:now-146000},{block:here+255,at:now-45000}]};
+    m.discovery.blocks.last=now-290000;
+    for(let i=mode==="short"?32:60;i>0;i-=2) tick(now-i*1000);
+    if (mode==="health") c.stats.vitals[1].current=91;
+    if (mode==="stamina") c.stats.vitals[3].current=76;
+    if (mode==="death") m.recentDeaths.push(now-60000);
+    if (mode==="limited") c.pack=()=>({free:16,kitUses:4});
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="creature") rows[23]={flags:20,wcid:314,level:12,distance:43};
+    if (mode==="one") m.discovery.frontier.misses.pop();
+    if (mode==="earnings") m.metrics.lastXpMs=now-19000;
+    if (mode==="portal") rows[91]={flags:0x40000,wcid:987,itemType:65536,distance:31};
+    const count=m.discovery.blocks.count;
+    step(now);
+    assert.equal(m.discovery.blocks.count,count);
+    if (!["normal","recover","free","explore","limit"].includes(mode)) {
+      assert.equal(c.goal?.frontier?.ridgeSearch,undefined,mode);
+      c.detach();
+      continue;
+    }
+    assert.ok(c.goal?.frontier?.ridgeSearch>0,mode);
+    assert.equal(m.strategy.plan.mode,plan);
+    const before={...m.discovery.blocks.words},entered=new Set();
+    let t=now,turns=0;
+    for(let n=0;n<12 && m.discovery.blocks.count===count;n++){
+      const g=c.goal;
+      if(g?.frontier?.ridgeSearch>=0) turns++;
+      assert.ok(g?.kind==="scout");
+      const [a,b]=worldXY(pose.objCellId,pose.x,pose.y);
+      const [u,v]=worldXY(g.objCellId,g.x,g.y);
+      const k=Math.ceil(Math.hypot(a-u,b-v)/7);
+      for(let j=1;j<=k;j++) {
+        const wx=a+(u-a)*j/k,wy=b+(v-b)*j/k, {lb,...p}=worldToOutdoorCell(wx,wy,h.s.terrainHeightAt(wx,wy));
+        Object.assign(pose,p,{objCellId:lb});
+        t+=1000;
+        const block=lb>>>16;
+        if (!(before[block>>>5]&1<<(block&31))) entered.add(block);
+        tick(t);
+        assert.equal(m.discovery.blocks.count,count+entered.size);
+      }
+      c.finish("success");
+      t+=500;
+      step(t);
+    }
+    assert.ok(turns>=2 && entered.size>0 && calls<14000);
+    c.detach();
   }
-  assert.ok(turns>=2 && entered.size>0 && calls<14000);
-  c.detach();
 });
 
 test("two aligned timeouts can price the walk toward another nearby unknown block",async()=>{

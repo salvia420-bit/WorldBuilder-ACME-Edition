@@ -1431,14 +1431,16 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // A string of missed bearings may reflect one long ridge. Before
   // another ordinary walk, check for a way to a nearby unvisited block
   // on the visible floor. Keep crossings and directed searches first.
+  const surveySince=context.quietSince ?? context.recoverySurvey;
   if (context.survey && !lead && !detail?.crossing && !glance && !context.course && !context.pocket &&
-      intent?.mode==="explore" && !intent.returning && !threats.length && !m.discovery.outing &&
+      (intent?.mode==="explore" || intent?.mode==="free" && context.recoverySurvey!=null) &&
+      !intent.returning && !threats.length && !m.discovery.outing &&
       pose.cellResolved===true && first.kind==="scout" && !first.relief && !first.streetStep &&
       !first.departure && (!first.emptySearch || first.emptySearch.cleared && !first.emptySearch.rechecked) &&
-      goal.pressureShift==null && goal.earningShift==null && Number.isFinite(context.quietSince) &&
-      context.quietSince>=0 && map.last>=0 && now-map.last>=150000) {
+      goal.pressureShift==null && goal.earningShift==null && Number.isFinite(surveySince) &&
+      surveySince>=0 && map.last>=0 && now-map.last>=150000) {
     const reset=Math.max(map.last,m.sanctuary?.at ?? 0,m.recentDeaths?.at(-1) ?? 0);
-    const since=Math.max(context.quietSince,reset,m.metrics?.lastXpMs ?? 0,m.economy?.productive ?? 0);
+    const since=Math.max(surveySince,reset,m.metrics?.lastXpMs ?? 0,m.economy?.productive ?? 0);
     const missed=goal.misses.filter(r=>r.at>=reset && !r.blocked && validBlock(r.block) &&
       Math.hypot((r.block>>>8)*192+96-x,(r.block&255)*192+96-y)<=4*192);
     if (now-since>=45000 && new Set(missed.map(r=>r.block)).size>=2) {

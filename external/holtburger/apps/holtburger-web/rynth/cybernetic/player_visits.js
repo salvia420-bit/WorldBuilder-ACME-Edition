@@ -628,11 +628,11 @@ export function portalVisits(c) {
   // A voluntary search needs a way out. A small, currently visible
   // penalty after recovery need not veto a travel decision. It never
   // changes the opponent limits or the clearance required for the walk.
-  function travelWindow(allowance,earned=false) {
+  function travelWindow(allowance,earned=false,delay=600000) {
     return !!(outdoors(c.bot.host.snap?.pose) && m.discovery?.blocks?.count>=8 &&
       typeof c.bot.host.RecallToLifestone==="function" && (earned || !(m.cooldown.recall>c.now)) &&
       !(m.cooldown.surveyPortal>c.now) && !m.discovery.outing && !trip && m.lossAt==null &&
-      !m.recentDeaths?.some(at=>c.now-at<600000) && (!c.lastPenalty ||
+      !m.recentDeaths?.some(at=>c.now-at<delay) && (!c.lastPenalty ||
         m.vitae===c.lastPenalty && m.vitae>0 && (m.vitae<15 || allowance)));
   }
   // Keep the normal travel reserve. A smaller pack can cover a known
@@ -797,8 +797,49 @@ export function portalVisits(c) {
     const live=c.portalBook.read(p,key,undefined,true);
     return !!live && c.portalBook.allows(key) && c.portalBook.contactEvidence(p,key,live)===true;
   }
+  // A scout can see the entrance of a clean, productive first trip
+  // again long after leaving the area. Price just one live second look.
+  // No remembered position can start a search under this rule.
+  function paidSight(key,p) {
+    const rec=m.portals[key], v=rec?.visit, pose=c.bot.host.snap?.pose;
+    if (!v || !p?.guid || p.at!==c.now || p.kind!=="portal" || p.wcid!==rec.wcid ||
+        !outdoors(p) || !outdoors(rec.from) || p.objCellId!==rec.from.objCellId ||
+        p.cellResolved===false || p.uncertainPosition || pose?.cellResolved!==true ||
+        !(distance(rec.from,p)<1 && distance(pose,p)<=48 && p.distance<=48) ||
+        !isEnvCellId(rec.cell) || m.transfers?.[key] || m.portalDenials?.[key] ||
+        lead && lead.key!==key || m.cooldown.fieldSurvey>c.now ||
+        m.danger[rec.cell]>c.now || m.danger[tile(pose)]>c.now ||
+        m.places[key]?.failures || m.places[key]?.deaths || m.recoveringSince!=null ||
+        !(since!=null && c.now-since>=180000 && c.pack?.().kitUses>=12 &&
+          c.lastPenalty>=0 && c.lastPenalty<15 && m.vitae===c.lastPenalty &&
+          travelWindow(undefined,false,180000))) return;
+    if (v.reason!=="returned" || v.risk!==false || v.recovery!==0 ||
+        !(v.paid>=3 && v.inside>=120000 && v.lowHp>=90 && v.baseline>0 &&
+          v.at===rec.at+v.inside && c.now-v.at>=REVIEW_MS && c.now-v.at<=86400000 &&
+          v.level>0 && m.level>=v.level && m.level-v.level<=Math.max(1,.2*v.level) &&
+          rec.life>=0 && rec.life<=m.metrics.deaths)) return;
+    const death=m.deathSite, recent=m.recentDeaths?.filter(t=>c.now-t<4*REVIEW_MS) || [];
+    if (recent.length>1 || recent.length && !death ||
+        death && (isEnvCellId(death.objCellId) ? sameInterior(rec.cell,death) :
+          !(distance(rec.from,death)>=192 && distance(pose,death)>=192))) return;
+    const facts=m.portalFacts?.[key], last=m.economy?.last;
+    if (!(last?.ms>=REVIEW_MS*.75 && last.closed<=c.now && c.now-last.closed<=REVIEW_MS &&
+          !last.skipped && last.rate>=0 && last.deaths>=0 && last.deaths<=1 && facts?.advertised>0 &&
+          c.portalBook.contactEvidence(p,key,facts)===true) ||
+        accessStop(key,rec,p,facts,p)) return;
+    const q=expeditions.quote(key), s=m.expeditions[key];
+    if (!q || q.n!==1 || q.blocked || q.concern || s.returns!==1 || s.stopped ||
+        s.deaths || s.withdrawals || s.dry) return;
+    if (c.lastPenalty<=5 && travelWindow() && profitable(key,p)) return;
+    // Charge the whole original walk, a payment uncertainty allowance
+    // and current vitae. Keep both field comparisons and the last window.
+    const field=Math.max(last.rate,60*v.baseline,60*alternative(key));
+    const value=Math.min(q.value,q.estimate-q.noise)*(1-c.lastPenalty/100);
+    if (value>1.15*field) return facts.advertised;
+  }
+
   function repeatable(key,p,walk=0) {
-    return pays(key,p,walk) || !!transfer(key,p,walk) || secondLook(key,p);
+    return pays(key,p,walk) || !!transfer(key,p,walk) || secondLook(key,p) || !walk && !!paidSight(key,p);
   }
   // A resemblance may rank a trial that already qualified. It cannot
   // grant an allowance or make a remembered object usable.
@@ -2040,7 +2081,7 @@ export function portalVisits(c) {
     }
     return true;
   }
-  return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
+  return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,paidSight,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     deferStreet,blockedDetour,approachRecovery,approached,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,quietRoom,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&

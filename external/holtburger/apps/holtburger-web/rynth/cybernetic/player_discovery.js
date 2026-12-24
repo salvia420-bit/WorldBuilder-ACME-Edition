@@ -945,8 +945,9 @@ export function discovery(c) {
     const t=db.outing, run=db.smaller;
     const survey=c.voyages?.surveyReady(key);
     const seen=!t && survey && c.voyages?.sighting?.(p,key);
-    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty && !survey ||
-        m.recentDeaths?.some(at=>c.now-at<600000) ||
+    const here=!t && c.voyages?.paidSight?.(key,p);
+    if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null ||
+        !here && (c.lastPenalty && !survey || m.recentDeaths?.some(at=>c.now-at<600000)) ||
         !(seen || p.distance<=(isEnvCellId(p.objCellId) && c.lastPenalty<=5 ? 96 : 48))) return false;
     // A chance sighting can be useful between longer trips, under the
     // same travel safeguards. Never divert a directed walk or return.
