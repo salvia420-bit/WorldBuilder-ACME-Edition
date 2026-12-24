@@ -1248,6 +1248,16 @@ export function portalVisits(c) {
       // a live portal can be considered. A recent contact-capable sighting
       // can justify screening one shorter step after a measured loop.
       const vicinity=db.openings?.[lead.key];
+      // A remembered outdoor height can help compare the last few
+      // ordinary steps. It is never a waypoint or a contact instruction.
+      if (lead.opening && lead.opening===vicinity && !rec && !lead.similar && !lead.checks &&
+          lead.appraised===m.portalFacts[r.key].at && outdoors(vicinity) &&
+          vicinity.triggerAt===vicinity.at && vicinity.inactiveAt==null &&
+          vicinity.at>=0 && vicinity.at<=c.now && c.now-vicinity.at<6*3600000 &&
+          r.d<=144 && Math.abs(vicinity.z-pose.z)>=12 && pose.cellResolved!==false &&
+          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
+          c.lastPenalty<=5 && m.vitae===c.lastPenalty && !m.pending)
+        r.targetZ=vicinity.z;
       if (!rec && !lead.repeat && !lead.fieldSurvey && !lead.inspect && !lead.similar &&
           !lead.sidestepped && !lead.usedAdvance && !lead.checks && lead.closest>48 && r.d<=84 &&
           outdoors(vicinity) && vicinity.triggerAt===vicinity.at && vicinity.inactiveAt==null &&

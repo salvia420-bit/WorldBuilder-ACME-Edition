@@ -1185,6 +1185,30 @@ function passingReturn(m,x,y,context) {
   return {count,gain,clear};
 }
 
+// Price only the extra progress the local floor can substantiate.
+// A body on a bridge and an elevated portal can both be far above
+// the terrain. In either case retain the ordinary horizontal ranking.
+function approachHeight(session,pose,x,y,lead,before) {
+  if (!Number.isFinite(lead?.targetZ) || pose.cellResolved===false ||
+      typeof session?.terrainHeightAt!=="function" || !(before>0 && before<=144)) return;
+  function floor(u,v) {
+    try { return session.terrainHeightAt(u,v); }
+    catch { return undefined; }
+  }
+  const start=floor(x,y), finish=floor(lead.x,lead.y);
+  if (!(Number.isFinite(start) && Number.isFinite(finish) &&
+      Math.abs(start-pose.z)<=1 && Math.abs(finish-lead.targetZ)<=3)) return;
+  const difference=Math.abs(finish-start), range=Math.hypot(before,difference);
+  return (u,v,gain)=>{
+    const step=Math.hypot(x-u,y-v);
+    if (!(step>0 && step<=54.01 && gain>=0)) return 0;
+    const z=floor(u,v);
+    if (!(Number.isFinite(z) && Math.abs(z-start)<=step && Math.abs(finish-z)<difference)) return 0;
+    const spatial=range-Math.hypot(before-gain,finish-z);
+    return Math.max(0,spatial-gain);
+  };
+}
+
 // An actual step into unknown ground outranks another circuit of the
 // same area. Between crossings choose progress, including lateral moves
 // round obstacles. A remembered portal can supply a separate bearing.
@@ -1211,6 +1235,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     lead.retraceSince>=0 && now-lead.retraceSince>=12000 && now-lead.retraceSince<=70000;
   const gap=(u,v)=>Math.hypot(goal.x-u,goal.y-v);
   const before=gap(x,y);
+  const elevation=!bend && !line && approachHeight(session,pose,x,y,lead,before);
   const bypass=!bend && !line && before>144 && pastStop(lead,x,y);
   const circuit=lead?.key && !bend && !line && !lead.transfer && !lead.continuing &&
     !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
@@ -1262,7 +1287,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       Math.min(42,Math.max(0,line.d-gapToLine)) : 0;
     const detour=bypass && gain>0 && !recent && !g.relief && !g.emptySearch &&
       Math.hypot(u-x,v-y)<=54.01 ? bypass(u,v) : 0;
-    const score=newGround+gain+along+detour-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
+    const heightGain=elevation && !recent && !g.streetStep && !g.departure && !g.relief &&
+      !g.emptySearch ? elevation(u,v,gain) : 0;
+    const score=newGround+gain+heightGain+along+detour-(recent?28:0)+Math.max(-10,Math.min(10,(g.score || 0)*.3));
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
@@ -1296,6 +1323,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(lead?.inspect && {reinspect:true}),
       ...(bend && {shore:bend.metres}),
       ...(along>0 && {trailMetres:line.metres}),
+      ...(heightGain>=.5 && {heightGain:Math.round(heightGain)}),
       ...(detour>=.5 && {pastStop:Math.round(detour)}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer-cost;

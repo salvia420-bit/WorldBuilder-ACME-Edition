@@ -98,22 +98,56 @@ class GuardTests(unittest.TestCase):
 
     @patch.object(signal, 'signal')
     def test_running_campaign_has_room_for_a_brief_dip(self, _):
-        for available in (2560, 2559, 2432, 2048, 2047):
+        for available in (2560, 2559, 2432, 2048, 2047, 1792, 1791, 1535, 500):
             with self.subTest(available=available):
                 m = dict(g.sample(), available=available)
                 self.assertEqual(bool(g.reason(m)), available < 2560)
-                self.assertEqual(bool(g.reason(m, playing=True)), available < 2048)
+                self.assertEqual(bool(g.reason(m, playing=True)), available < 1792)
                 proc = Mock(returncode=0)
                 proc.poll.side_effect = [None, 0]
                 with patch.object(g, 'sample', return_value=m), patch.object(g, 'record_trip') as trip:
                     g.watch(proc, 0)
-                self.assertEqual(trip.called, available < 2048)
-                self.assertEqual(proc.terminate.called, available < 2048)
+                self.assertEqual(trip.called, available < 1792)
+                self.assertEqual(proc.terminate.called, available < 1792)
         m = dict(g.sample(), available=2200)
         for key, value in [('swapFree', 1023), ('diskFree', 15359)]:
             self.assertTrue(g.reason(dict(m, **{key:value}), playing=True))
         m[g.BUILD]['swap'] = 256
         self.assertTrue(g.reason(m, playing=True))
+
+    def test_small_play_never_changes_admission_or_starts_a_reviewer(self):
+        m = dict(g.sample(), available=1792, swapFree=2048)
+        self.assertIsNone(g.reason(m, playing=True))
+        self.assertTrue(g.reason(m))
+        self.assertTrue(g.reason(m, light=True, packet=True))
+        for group, limit in ((g.BUILD, 1536), (g.LIGHT, 128)):
+            with patch.dict(m[group], used=limit):
+                self.assertEqual(g.reserve(m, playing=True), 1792)
+            for change in (dict(used=limit+1), dict(swap=1)):
+                with patch.dict(m[group], change):
+                    self.assertEqual(g.reserve(m, playing=True), 2048)
+                    self.assertEqual(g.reason(m, playing=True), 'RAM reserve')
+                    self.assertTrue(g.urgent_logout(m))
+        with patch.dict(m, swapFree=2047):
+            self.assertEqual(g.reserve(m, playing=True), 2048)
+            self.assertTrue(g.urgent_logout(m))
+
+    def test_reserve_can_stop_play_while_a_normal_logout_still_fits(self):
+        for available in (2048, 1792, 1791, 1664, 1663, 1536, 1535, 500):
+            m = dict(g.sample(), available=available)
+            self.assertEqual(g.urgent_logout(m), available < 1664)
+            self.assertEqual(g.severe(m), available < 1536)
+            with patch.object(g, "cooling", return_value=800), patch.object(
+                    g, "last_trip", return_value=(1, "RAM reserve")):
+                self.assertEqual(g.urgent_logout(m), available < 1664)
+            with patch.object(g, "cooling", return_value=800), patch.object(
+                    g, "last_trip", return_value=(1, "build group pressure")):
+                self.assertTrue(g.urgent_logout(m))
+        m = dict(g.sample(), available=1760)
+        for change in (dict(diskFree=15359), dict(swapFree=1000)):
+            self.assertTrue(g.urgent_logout(dict(m, **change)))
+        with patch.object(g, 'capped', return_value=False):
+            self.assertTrue(g.urgent_logout(m))
 
     def test_compact_review_reserve_is_conditional(self):
         m = dict(g.sample(), available=2432)
@@ -180,6 +214,8 @@ class GuardTests(unittest.TestCase):
 
     @patch.object(signal,'signal')
     def test_low_memory_requests_checkpoint(self,_):
+        # A swapped campaign keeps the 2,048 MiB reserve even if it is small.
+        (g.CG/g.BUILD/'memory.swap.current').write_text(str(g.MIB))
         (g.PROC/'meminfo').write_text('MemAvailable: 2000000 kB\nSwapFree: 3000000 kB\n')
         proc=Mock(returncode=0)
         proc.poll.side_effect=[None,0]

@@ -21,6 +21,8 @@ TRIP = ROOT / 'memory-trip.json'
 COOLDOWN = 900
 START_MIB = 2560
 PLAY_MIB = 2048
+SMALL_PLAY_MIB = 1792
+LOGOUT_MIB = 1664
 PACKET_MIB = 2432
 OPTIONAL_MIB = 3072
 ERRORS = (OSError, KeyError, ValueError, IndexError)
@@ -72,15 +74,25 @@ def sample():
                 builds=group_stats(BUILD), wireagent=group_stats(LIGHT))
 
 
+def compact(m):
+    b, w = m[BUILD], m[LIGHT]
+    return b['used'] <= 1536 and w['used'] <= 128 and b['swap'] == w['swap'] == 0
+
+
+def small_session(m):
+    return compact(m) and m['swapFree'] >= 2048 and m['diskFree'] >= 15 * 1024
+
+
 def reserve(m, *, light=False, playing=False, packet=False):
     # Starting a fresh browser or another heavy job needs extra room.
     # A running session can save normally at its own lower threshold.
     if not light:
-        return PLAY_MIB if playing else START_MIB
+        if not playing:
+            return START_MIB
+        return SMALL_PLAY_MIB if small_session(m) else PLAY_MIB
     # Only a small, explicitly selected diagnostic can use this margin.
     # If either group starts swapping or grows, reapply the full reserve.
-    b, w = m[BUILD], m[LIGHT]
-    if packet and b['used'] <= 1536 and w['used'] <= 128 and b['swap'] == w['swap'] == 0:
+    if packet and compact(m):
         return PACKET_MIB
     return OPTIONAL_MIB
 
@@ -126,6 +138,20 @@ def last_trip():
 
 def cooling():
     return max(0, last_trip()[0] + COOLDOWN - int(time.time()))
+
+
+def urgent_logout(m):
+    # A reserve stop already prevents further play and restarts. Give
+    # an otherwise healthy client time to receive the roster reply.
+    # The supervisor checks again every second, even during logout.
+    if not capped(BUILD) or m['available'] < LOGOUT_MIB:
+        return True
+    fault = reason(m, playing=True)
+    if cooling():
+        if last_trip()[1] != 'RAM reserve':
+            return True
+        fault = fault or 'RAM reserve'
+    return bool(fault and (fault != 'RAM reserve' or not small_session(m)))
 
 
 def optional_ok(starting=False):
@@ -291,7 +317,8 @@ def status():
     try:
         result.update(sample(), heavyBusy=busy(), cooldownSeconds=cooling(),
                       lastStop=last_trip()[1], paused=(ROOT / 'paused').exists())
-        result['reservesMiB'] = dict(start=START_MIB, playing=PLAY_MIB, optional=OPTIONAL_MIB,
+        result['reservesMiB'] = dict(start=START_MIB, playing=reserve(result, playing=True),
+                                     normalPlay=PLAY_MIB, logout=LOGOUT_MIB, optional=OPTIONAL_MIB,
                                      packet=reserve(result, light=True, packet=True))
     except ERRORS + (TypeError,):
         result['unavailable'] = True

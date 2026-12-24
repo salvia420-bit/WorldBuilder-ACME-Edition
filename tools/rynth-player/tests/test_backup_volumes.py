@@ -101,6 +101,20 @@ class Volumes(unittest.TestCase):
                                                     MALLOC_ARENA_MAX='2'))
             self.assertEqual((self.home/'logs/ace.pid').read_text(), '17\n')
 
+    def test_logout_escalates_if_reserve_deteriorates_while_waiting(self):
+        _, supervisor = self.load_owners()
+        directory = supervisor.CAMP
+        directory.mkdir()
+        samples = iter((1760, 1620))
+        supervisor.guard = SimpleNamespace(sample=lambda: next(samples), urgent_logout=lambda m: m < 1664,
+                                            severe=lambda m: m < 1536, ERRORS=(OSError,))
+        seen = []
+        def wait(timeout):
+            self.assertLessEqual(timeout, 1)
+            seen.append(((directory/'stop').exists(), (directory/'stop-urgent').exists()))
+        supervisor.stop_player(SimpleNamespace(poll=lambda: 0 if len(seen)==2 else None, wait=wait))
+        self.assertEqual(seen, [(True,False), (True,True)])
+
     def test_release_only_after_logout_and_before_the_player_archive(self):
         owner, supervisor = self.load_owners()
         for urgent in (True, False):

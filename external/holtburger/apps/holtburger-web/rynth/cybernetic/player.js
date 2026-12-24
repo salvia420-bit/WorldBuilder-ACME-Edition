@@ -816,10 +816,17 @@ export function drivePlayer(c) {
                 // The actor moved towards the same point at our feet.
                 // Compare levels again after the current survey has
                 // resolved personal estimates, excluding changing types.
-                if (continuous && row.distance<=12 && row.distance-2000*gain/gap<=6 &&
-                    prior.distance>row.distance && prior.distance<=24 && prior.distance-row.distance<=.04*gap &&
-                    distance(prior,row)<=.02*gap && Math.abs(row.z-pose.z)<=1+.5*row.distance)
-                  row.closingLevel=levelOf(prior);
+                const closer=prior.distance-row.distance;
+                if (continuous && row.distance<=24 && closer>0 && closer<=.04*gap &&
+                    distance(prior,row)<=.02*gap && Math.abs(row.z-pose.z)<=1+.5*row.distance) {
+                  if (prior.distance<=24 && row.distance<=12 && row.distance-2000*gain/gap<=6)
+                    row.closingLevel=levelOf(prior);
+                  // For an earlier warning, the actor's own motion and
+                  // the actual loss of separation must both qualify.
+                  const projected=row.distance-2000*Math.min(gain,closer)/gap;
+                  if (projected<=12 && levelOf(prior)>trialCeiling(m.level))
+                    row.pursuit={level:levelOf(prior),direct:!!prior.level,close:projected<=6};
+                }
               }
             }
           }
@@ -2122,7 +2129,7 @@ export function drivePlayer(c) {
     const pressed=fresh && hp()<.9;
     if (!walk && !fresh) return;
     const near=new Set(), measured=new Set(), high=new Set();
-    let closing;
+    let closing, first, direct, imminent;
     const limit=trialCeiling(m.level);
     for (const p of live) {
       if (!nearbyFoe(p) || !p.guid || p.guid===cleared || p.at!==c.now || !isOutdoorCell(p.objCellId)) continue;
@@ -2136,6 +2143,17 @@ export function drivePlayer(c) {
       }
       if (p.level>limit) measured.add(p.guid);
       if (walk && near.size && measured.size>=2) return "measured";
+      // Don't wait for two opponents to enter melee range together.
+      // Require two independent tracks, one repeated direct reading
+      // and one projection to within six metres in two seconds.
+      if (walk && p.pursuit && p.pursuit.level===levelOf(p) && beyondTrials(p,limit) &&
+          !m.types[p.wcid]?.variable) {
+        first ??=p;
+        direct ||= p.pursuit.direct && p.level>0;
+        imminent ||= p.pursuit.close;
+        if (p.guid!==first.guid && p.distance>12 && direct && imminent)
+          return {converging:Math.ceil(first.distance)};
+      }
       if (pressed && beyondTrials(p,limit)) high.add(p.guid);
     }
     if (near.size>=3 && high.size>=3) return "after win";
@@ -2714,6 +2732,7 @@ export function drivePlayer(c) {
         ...(unprotected && {unprotected:true}),
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
         ...(outmatched==="closing" && {closing:true}),
+        ...(outmatched?.converging && {converging:outmatched.converging}),
         ...(switchLoss && {loss:switchLoss}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),

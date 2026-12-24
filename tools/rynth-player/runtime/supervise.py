@@ -61,7 +61,7 @@ def stop_player(bot):
     while bot.poll() is None:
         try:
             m=guard.sample()
-            urgent=guard.reason(m, playing=True) or guard.cooling() or not guard.capped(guard.BUILD)
+            urgent=guard.urgent_logout(m)
             severe=guard.severe(m)
         except guard.ERRORS:
             urgent=severe=True

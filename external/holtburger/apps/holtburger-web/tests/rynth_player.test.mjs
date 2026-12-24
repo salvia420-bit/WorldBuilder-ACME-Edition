@@ -33364,3 +33364,144 @@ test("an intervening field win and easing penalty can leave one measured turn on
     c.detach();
   }
 });
+
+function convergingPair(mode="both",level=28,step=.5) {
+  const now=100000000,top=Math.floor(2.5*level),left={wcid:3901,level:top+11,flags:20,distance:18},
+    right={wcid:3902,level:top+1,flags:20,distance:22};
+  if(mode==="threshold") left.level=top;
+  if(mode==="both far") left.distance=18;
+  if(mode==="short" || mode==="beyond") left.distance=18.5;
+  if(mode==="no movement") left.distance=14;
+  const rows={22:left,23:right}, f=scene(rows);
+  const {h,c,combat,memory:m,tick,events}=f,pose=h.snap.pose;
+  m.level=c.stats.level=level;
+  if(!["direct","threshold"].includes(mode)) {
+    m.types[left.wcid]={level:left.level,at:mode==="expired"?now-86400000:mode==="future"?now+900:now-500,
+      variable:mode==="variable"};
+    left.level=0;
+  }
+  if(mode==="unmeasured") {
+    m.types[right.wcid]={level:right.level,at:now-500};
+    right.level=0;
+  }
+  if(mode!=="late" && mode!=="no attack") combat.attacker=99;
+  tick(now);
+  if(mode==="late") combat.attacker=99;
+  if(mode==="cleared") combat.attacker=0;
+  if(mode==="locked") combat.locked=22;
+  if(mode==="changed") right.level++;
+  if(mode==="switched") right.wcid++;
+  if(mode==="player moved") pose.x+=4;
+  if(mode==="single") delete rows[23];
+  if(mode==="duplicate") {delete rows[23];h.NearbyGuids=()=>[22,22];}
+  if(mode==="replaced") {rows[24]=right;delete rows[23];}
+  if(mode==="unresolved") pose.cellResolved=false;
+  left.distance=mode==="both far"?16:mode==="short"?16:mode==="beyond"?16.001:14;
+  right.distance=mode==="static"?22:mode==="slow"?21:mode==="separating"?25:
+    mode==="miss"?20.001:mode==="second" || mode==="both far" || mode==="short" || mode==="beyond"?20:18;
+  if(mode==="warp") left.distance=7;
+  if(mode==="height") {
+    h.TryGetObjectPosition=g=>({...pose,x:pose.x+(g===22?3:18),z:pose.z+(g===22?13:0)});
+  }
+  c.goal={kind:mode==="task"?"attune":"scout",key:"walk",start:now,
+    objCellId:pose.objCellId,x:pose.x+40,y:pose.y,z:pose.z,contact:mode==="contact",refuge:mode==="return"};
+  if(mode==="idle") c.goal=undefined;
+  c.now=now+step*1000;
+  c.observe({continuous:mode!=="gap"});
+  const stop=events.find(e=>e.type==="retreat");
+  const sight=c.lastSight();
+  c.detach();
+  return {stop,sight,m,pose};
+}
+
+test("two separately observed overpowering pursuers can close the retreat window before either is near",()=>{
+  for(const mode of ["both","direct","short","second","threshold","variable","expired","future","unmeasured",
+      "both far","static","slow","no movement","separating","single","duplicate","switched","changed",
+      "player moved","replaced","unresolved","locked","no attack","late","cleared","beyond","miss","warp",
+      "height","task","contact","return","idle","gap"]){
+    const {stop,sight,m,pose}=convergingPair(mode);
+    const expected=["both","direct","short","second"].includes(mode);
+    assert.equal(!!stop?.converging,expected,mode);
+    if(expected){
+      assert.equal(stop.cause,"outmatched");
+      assert.equal(stop.hp,1);
+      assert.equal(sight.close,0);
+      assert.equal(stop.converging,mode==="short"?16:14);
+      assert.ok(m.danger[tile(pose)]>0);
+      assert.ok(!m.cooldown["risk:3901"] && !m.cooldown["risk:3902"]);
+    } else if (mode==="locked") assert.equal(stop?.cause,"level",mode);
+    else assert.equal(stop,undefined,mode);
+  }
+  for(const dt of [.19,1.501]) assert.equal(convergingPair("both",28,dt).stop,undefined);
+});
+
+function gradedApproach(mode="up",dz=48) {
+  const {m,pose,now}=openMargins(),[x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const first={...pose,x:pose.x-36,kind:"scout",distance:36,score:1};
+  const side={...pose,x:pose.x-32,y:pose.y+16,kind:"scout",distance:Math.hypot(32,16),score:1};
+  const targetZ=pose.z+(mode==="down"?-dz:dz);
+  const lead={key:"observed",x:x-80,y,d:Math.hypot(80,dz),targetZ};
+  if(mode==="narrow") side.narrow=true;
+  if(mode==="crowded") side.crowded=true;
+  if(mode==="danger") m.danger[tile(side)]=now+7000;
+  if(mode==="recent") m.visits[tile(side)]=now-1000;
+  if(mode==="missing") delete lead.targetZ;
+  if(mode==="unresolved") pose.cellResolved=false;
+  const calls=[];
+  const session={terrainHeightAt(a,b){
+    calls.push([a,b]);
+    if(mode==="error") throw new Error("unloaded");
+    if(a===x && b===y) return pose.z+(mode==="bridge"?9:0);
+    if(a===lead.x && b===y) return mode==="floating"?pose.z:targetZ;
+    if(a===x-32 && b===y+16) return mode==="unknown"?NaN:pose.z+
+      (mode==="down"?-1:mode==="opposite"?-1:1)*(mode==="cliff"?80:mode==="flat"?0:28);
+    return pose.z;
+  }};
+  const chosen=frontierChoice(first,[first,side],m,pose,now,q=>mode!=="wall" || q!==side,
+    lead,undefined,[],{session});
+  return {chosen,first,side,calls};
+}
+
+test("a near opening on a different level can favor a clear step that actually climbs or descends",()=>{
+  for(const mode of ["up","down","missing","unresolved","error","bridge","floating","flat","opposite",
+      "unknown","cliff","narrow","crowded","wall","danger","recent"]) {
+    const {chosen,first,side,calls}=gradedApproach(mode);
+    const better=mode==="up" || mode==="down";
+    assert.equal(chosen,better?side:first,mode);
+    assert.equal(!!chosen.frontier?.heightGain,better,mode);
+    assert.ok(calls.length<=4);
+  }
+});
+
+test("only a current active outdoor observation on a quiet walk supplies a remembered height",()=>{
+  for(const mode of ["clear","mild","passive","inactive","changed","moved","busy","unresolved","hurt",
+      "attack","distant","level","old","tired","checked"]) {
+    const start=320, end=mode==="distant"?160:90;
+    const {c,pose,now,step,record,key,calls,memory:m}=searchField(mode==="mild"?3:0,start);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y),v=c.voyages;
+    record.z=pose.z+(mode==="level"?2:42);
+    if(mode==="old") record.at=m.portalFacts[key].at=now-7*3600000;
+    if(mode!=="passive") record.triggerAt=record.at;
+    step(now);
+    assert.equal(v.searchKey(),key,mode);
+    for(let i=8;i<start-end;i+=8) {
+      c.now+=1000;
+      const p=worldToOutdoorCell(x-i,y,pose.z);
+      Object.assign(pose,{objCellId:p.lb,x:p.x,y:p.y});
+      v.observe(pose,1,1,true);
+    }
+    if(mode==="inactive") record.inactiveAt=c.now;
+    if(mode==="changed") m.portalFacts[key].at++;
+    if(mode==="moved") m.discovery.openings[key]={...record};
+    if(mode==="busy") m.pending={kind:"equip"};
+    if(mode==="unresolved") pose.cellResolved=false;
+    if(mode==="checked") v.checkOpening({...record,kind:"portal",guid:50,distance:42,at:c.now},key,"company");
+    c.now+=1000;
+    v.observe(pose,mode==="hurt"?.86:1,mode==="tired"?.6:1,mode!=="attack");
+    const lead=v.direction(pose,[],c.interactions.model.eligibleOpening);
+    assert.equal(lead?.targetZ,mode==="clear" || mode==="mild"?record.z:undefined,mode);
+    assert.deepEqual(calls,[]);
+    assert.equal(Object.keys(m.portals).length,0);
+    c.detach();
+  }
+});
