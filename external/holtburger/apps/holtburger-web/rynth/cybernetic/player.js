@@ -4,14 +4,15 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { treatments } from "./player_treatment.js";
 import { edgeKey, isDropEdge } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
+import { exposure, lossStudy } from "./player_reserve.js";
 import { portalSpaceActive } from "../portal_gate.js";
 import { firstBlockingDisk } from "../portal_hazards.js";
 import { approach, clearCounter, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
 import { launchCount, recentFlights } from "./player_motion.js";
-import { distance, distanceToGoal, serviceWindow, tile, route, sidestep } from "./planner.js";
+import { distance, distanceToGoal, serviceWindow, tile, route, sidestep, raisedBarriers } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
-import { nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
+import { clearDoorway, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre, shorterScout } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
 import { entranceBend, streetPlan, streetRouter } from "./streets.js";
@@ -168,6 +169,7 @@ export function drivePlayer(c) {
     if (needsQuest(r.outcome)) c.portalBook.deny(key,r.outcome,r.at);
   }
   const seen = new Map(), requested = new Map(), known = new Map();
+  const losses=lossStudy(c);
   let previousSurvey, strongSight;
   // Snapshot only scalars on a normal tick. Construct the anonymous
   // account of the last view on demand, before clearing this life.
@@ -382,6 +384,7 @@ export function drivePlayer(c) {
     else if (p.wcid) m.cooldown["risk:"+p.wcid]=c.now+300000;
   }
   c.died=()=>{
+    losses.died(items,known,!!shop);
     closeGroup=undefined;
     releasedRecall=undefined;
     rates.died();
@@ -426,6 +429,7 @@ export function drivePlayer(c) {
     if (m.recentDeaths.length>=3) kernel.holdForOperator();
   };
   c.arrived=cell=>{
+    losses.arrived(cell);
     merchants.cancel("transfer");
     if (spentReserve) {
       if (spentReserve.death!=null && spentReserve.death===m.recoveringSince &&
@@ -1123,17 +1127,19 @@ export function drivePlayer(c) {
       const coins=balance(h,items,0);
       const sizes=study.sizeReport();
       const arms=weapons.summary(items,known);
-      const reserve=portableReserve(items,known);
+      const risk=losses.policy(), reserve=portableReserve(items,known,risk), target=exposure(items,risk);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
         ...(arms && {arms}),
         ...(reserve.size && {valuables:reserve.size}),
+        ...(target && {itemLoss:{observations:risk.samples || 0,comparisons:risk.comparisons || 0,
+          reference:target.highest,marginBps:target.margin,target:target.limit,held:reserve.size}}),
         ...(sizes && {sizes}),
         ...(outerChecks && {outerChecks}),
         ...(outerReadings && {outerReadings}),
         ...(treatments && {treatments}),
         ...(Number.isSafeInteger(burden) && burden>=0 && {burdenPercent:burden}),
         ...(Number.isSafeInteger(coins) && coins>=0 && {coins}),
-        spares:goods.size?spareItems(items,known,goods).length:0,
+        spares:goods.size?spareItems(items,known,goods,risk).length:0,
         ...((checks || answers) && {distant:{checks,answers,alternatives,alternativeAnswers}}),
         ...((compared || revisedAnswers) && {assessmentOrder:{compared,usableFirst,rateFirst,revisedAnswers}}),
         ...(live.some(p=>p.kind==="shop" && p.distance<30) && {shopNearby:true}),
@@ -1879,7 +1885,7 @@ export function drivePlayer(c) {
         return materials.drop(c.now,guid,h.TryGetPlayerInventory(),room);
       if (type===0x8000)
         return castingDrop(h,guid,h.TryGetPlayerInventory(),known,c.stats,room,book,m.magic?.tools,c.now);
-      return ordinaryDrop(h,guid,items,known,c.stats,room,m.kitTypes,care.remember);
+      return ordinaryDrop(h,guid,items,known,c.stats,room,m.kitTypes,care.remember,losses.policy());
     };
     // Let the loot loop request an appraisal and apply its normal timeout.
     // Its own recovery, reserved actions and existing profile take precedence.
@@ -2781,6 +2787,7 @@ export function drivePlayer(c) {
         distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     const before=m.discovery.blocks?.count;
     survey(pose,continuous);
+    losses.view(items,wall,!!shop,continuous);
     observePass(pose,continuous);
     viewWall=wall;
     viewHp=health;
@@ -3340,7 +3347,7 @@ export function drivePlayer(c) {
       const firstKit=shop.resupply && !stats.orders && depleted() && suppliesLow() &&
         !social.lootTask() && !social.seeking() && !interested() && !m.discovery.outing;
       let order=trade(v,h.TryGetVendorProfile(guid),items,known,earnedItems(),money,offers,
-        pack.free,shop.reserve,pack.main,firstKit);
+        pack.free,shop.reserve,pack.main,firstKit,losses.policy());
       if (written) stats.written=Math.max(stats.written || 0,written);
       const freeToAsk=!order && !blocked("trade:"+guid) &&
         !social.lootTask() && !social.seeking() && m.lossAt==null && !m.discovery.outing;
@@ -3449,7 +3456,7 @@ export function drivePlayer(c) {
         pose.objCellId>>>16===p.objCellId>>>16) &&
       (isOutdoorCell(p.objCellId) || isEnvCellId(p.objCellId)) && pose.cellResolved!==false &&
       hp()>=.95 && stam()>=.8 &&
-      m.vitae===c.lastPenalty && c.lastPenalty<=5 && readPenalty()===c.lastPenalty &&
+      m.vitae===c.lastPenalty && c.lastPenalty<15 && readPenalty()===c.lastPenalty &&
       !m.discovery.outing && !returns.length &&
       m.lossAt==null && m.recoveringSince==null && !m.recentDeaths?.some(t=>c.now-t<120000) &&
       !social.seeking() && !social.lootTask() &&
@@ -3457,7 +3464,13 @@ export function drivePlayer(c) {
       !provision.seeking() && !busyLoot() && !interested() && safeEnquiry(p) &&
       !live.some(q=>q.kind==="creature" && q.distance<48) && !crossings(pose,p,live,48) &&
       !crossesOpening(pose,p,openings) &&
-      (walking || !!shoppingList());
+      // During recovery, an actual refusal can justify one short
+      // enquiry along the way. Keep the normal material-walk clock,
+      // even on a failed approach. A spell card alone is insufficient.
+      (c.lastPenalty<=5 ? walking || !!shoppingList() :
+        p.distance<=24 && hp()>=.98 && stam()>=.9 && !second &&
+        stock.kits>=supplyTarget && stock.staminaDoses>=supplyTarget &&
+        !m.recentDeaths?.some(t=>c.now-t<300000) && !!shoppingList()?.refused);
   }
   function safeShop(p) {
     if (p.kind!=="shop" || !safeEnquiry(p)) return false;
@@ -3474,7 +3487,7 @@ export function drivePlayer(c) {
     if (roomForDrops(free) && (stock.kits<supplyTarget || stock.staminaDoses<supplyTarget)) return true;
     // Full packs can still make room for a purchase by selling a spare.
     return (free<=12 || main<=1 || h.TryGetBurden?.()>=100) &&
-      spareItems(items,known,earnedItems()).some(i=>main==null || main>1 || !i.containerId);
+      spareItems(items,known,earnedItems(),losses.policy()).some(i=>main==null || main>1 || !i.containerId);
   }
   const sessionStart=c.now;
   function firstRoomReady(pose,skirt=false) {
@@ -3828,7 +3841,11 @@ export function drivePlayer(c) {
         // A dungeon can have travel portals and no outdoor boundary.
         // A cell centre is never an exit on its own.
         if (street) add({...point(pose,"leave"),preferGround:true},loop || field || leave?104:24);
-        for (const id of reachable) {
+        // Scout and route with the same floor evidence. A single
+        // inaccessible gallery can otherwise waste a walk per room.
+        const barriers=raisedBarriers(rooms,exclude || undefined);
+        const walkable=barriers.size ? reachableRooms(rooms,pose.objCellId,barriers) : reachable;
+        for (const id of walkable) {
           if (id!==pose.objCellId && !m.visits[id]) add(point(roomCentre(graph,id),"scout"),28);
         }
         // If every new objective shares the same jammed approach, step
@@ -4359,6 +4376,16 @@ export function drivePlayer(c) {
       distance(point,g)<=48 &&
       !(m.danger[tile(point)]>c.now) && !crossings(pose,point,live,24) &&
       !crossesOpening(pose,leg,other.map(portalDisk));
+  }
+  function offsetDeparture(pose,g,plan,legs,retry=false) {
+    if (g.kind!=="leave" || !g.preferGround || !legs[0]?.doorway || escape || combat.underAttack() ||
+        combat.locked || shop || m.pending || !(hp()>=.9 && stam()>=.7 && grounded(pose)) ||
+        live.some(p=>(p.kind==="portal" || p.kind==="creature") && p.distance<=18)) return;
+    const turn=clearDoorway(h.s,plan,pose,legs);
+    if (!turn) return;
+    emit("room-path",{obstacle:turn.kind,probes:turn.probes,queries:turn.queries,
+      steps:turn.via.length,doorway:true,...(retry && {retry:true}),...(turn.touching && {touching:true})});
+    if (turn.via.length) return [...turn.via,...legs.slice(1)];
   }
   function aroundObstacle(pose,g,leg,final) {
     if (escape || !canRoute(g,final) || combat.locked || combat.underAttack() ||
@@ -5005,6 +5032,16 @@ export function drivePlayer(c) {
             return followWalk(g,joined);
           }
         }
+        // A prop close to the initial feet can obscure the opening.
+        // Recheck from the actual stop on the original detour budget.
+        if (!local && g.kind==="leave" && remaining[0]?.doorway) {
+          const path=offsetDeparture(pose,g,passage.view(graph,doors),remaining,true);
+          if (path) {
+            g.detours=attempt+1;
+            anchor={...coord(pose),at:c.now};
+            return followWalk(g,path);
+          }
+        }
         const failed=remaining[0];
         if (failed.dodgeStep) remaining=remaining.filter(p=>!p.dodgeStep);
         if (failed.escapeStep && remaining.length>1) remaining=remaining.slice(1);
@@ -5118,6 +5155,7 @@ export function drivePlayer(c) {
       } else if (combat.underAttack()) return c.finish("unsafe");
     }
     requireDoorCrossings(legs);
+    legs=offsetDeparture(pose,g,plan,legs) || legs;
     if (g.kind==="portal" && !g.streetStep) legs.at(-1).portal=true;
     // Even the router's double-radius completion must fit use range.
     else if (g.kind==="attune") legs.at(-1).arriveM=1.1;

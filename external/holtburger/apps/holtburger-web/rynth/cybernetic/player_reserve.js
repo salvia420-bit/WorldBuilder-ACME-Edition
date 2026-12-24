@@ -1,0 +1,227 @@
+import { lightEnough } from "./player_weapons.js";
+
+// Keep a small assortment of light valuables above the value of
+// equipment this character stands to lose. No death formula or promise
+// of protection. Use inventory value for comparisons, not a vendor bid.
+export const portableKinds=[1,2,4,8,128,0x100,0x800,0x80000];
+export function exposure(items,preference) {
+  let highest=0;
+  for (const i of items) if ((i.equipMask || preference?.used?.get(i.guid)===i.wcid && i.wcid) &&
+      !i.bonded && !i.attuned &&
+      Number.isSafeInteger(i.value) && i.value>0) {
+    highest=Math.max(highest,i.value);
+  }
+  return highest ? {highest,margin:preference?.margin ?? 0,limit:preference?.limit ?? 2} : undefined;
+}
+export const expensive=(value,plan)=>Number.isSafeInteger(value) && value<=0x7fffffff &&
+  !!plan && (value-plan.highest)*10000>plan.highest*plan.margin;
+function portable(i,r,plan) {
+  return !!(r && r.guid===i.guid && r.wcid===i.wcid && i.guid && i.wcid && i.itemType===r.itemType &&
+    portableKinds.includes(i.itemType) && !i.equipMask && !i.bonded && !i.attuned &&
+    !i.requiresBackpackSlot && !i.itemsCapacity && !i.containersCapacity &&
+    i.stackSize===1 && !(i.maxStackSize>1) && r.flags!=null && !r.restricted && !r.special &&
+    (r.value==null || r.value===i.value) && (r.stackSize==null || r.stackSize===1) && !(r.maxStackSize>1) &&
+    !r.lesson && !r.role && !r.charges && !r.boost && Number.isSafeInteger(r.weight) &&
+    r.weight>=0 && expensive(i.value,plan));
+}
+export function portableReserve(items,known,preference) {
+  const plan=exposure(items,preference), keep=new Set(), types=new Set(), copies=new Set();
+  if (plan) {
+    const rows=items.filter(i=>portable(i,known.get(i.guid),plan));
+    rows.sort((a,b)=>b.value/(1+known.get(b.guid).weight)-a.value/(1+known.get(a.guid).weight) ||
+      b.value-a.value || a.guid-b.guid);
+    // Keep different kinds first. Retain no more than one equivalent
+    // copy when other ordinary goods could pay for supplies.
+    for (const unique of [true,false]) for (const i of rows) {
+      if (keep.size>=plan.limit) break;
+      if (unique && types.has(i.itemType) || copies.has(i.wcid)) continue;
+      keep.add(i.guid);
+      copies.add(i.wcid);
+      types.add(i.itemType);
+    }
+  }
+  return keep;
+}
+export function portableFind(h,row,items,known,plan) {
+  if (!portable(row,row,plan) || !lightEnough(h,row.weight) ||
+      !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
+  let held=0, same=0;
+  for (const i of items) {
+    // A previous purchase or pickup may still await appraisal. Reserve
+    // space for it now. Do not turn a delayed response into extra loot.
+    if (i.equipMask || !portableKinds.includes(i.itemType) || !expensive(i.value,plan) ||
+        i.bonded || i.attuned || i.stackSize!==1) continue;
+    const r=known.get(i.guid);
+    if (r && r.wcid===i.wcid && !portable(i,r,plan)) continue;
+    if (i.wcid===row.wcid || ++held>=plan.limit) return false;
+    if (i.itemType===row.itemType && ++same>1) return false;
+  }
+  return true;
+}
+
+// Personal inventory evidence. Keep the two most recent client views
+// in this session only. No creature, server log or item table is used.
+// A missing price or an absent receipt never supplies a zero.
+const number=n=>Number.isSafeInteger(n) && n>0 && n<=0xffffffff;
+const horizon=24;
+const premium=(price,reference)=>Math.ceil(10000*(price-reference)/reference);
+const upper=values=>values.sort((a,b)=>a-b)[Math.ceil(.9*values.length)-1];
+
+// One vote per death, irrespective of the size of the inventory.
+// A protected equipment slot could survive for reasons unrelated to
+// price. Compare worn items with worn peers and carried with carried.
+function observeLoss(before,missing,at) {
+  const lost=[],kept=[];
+  for (const p of before) (missing.has(p.guid)?lost:kept).push(p);
+  if (!lost.length || !kept.length) return;
+  let margin,gear=0,reserved=0;
+  for (const p of lost) {
+    if (p.worn) gear++;
+    if (p.saved) reserved++;
+    // Use the closest more expensive survivor as a demonstrated
+    // counterexample. An extreme outlier cannot stand for every pair.
+    let above,comparison=false;
+    for (const r of kept) {
+      if (p.worn!==r.worn) continue;
+      comparison=true;
+      if (r.value>p.value && (!above || r.value<above)) above=r.value;
+    }
+    if (comparison) margin=Math.max(margin || 0,above ? premium(above,p.value) : 0);
+  }
+  return {at,lost:lost.length,gear,reserved,...(margin!=null && {margin})};
+}
+
+export function reservePreference(rows) {
+  if (!Array.isArray(rows)) return;
+  const losses=[],gaps=[];
+  for (const r of rows.slice(-horizon)) {
+    if (!number(r?.lost) || r.lost>512 || !Number.isSafeInteger(r.at) || r.at<0) continue;
+    losses.push(r.lost);
+    if (Number.isSafeInteger(r.margin) && r.margin>=0 && r.margin<=0xffffffff*10000) gaps.push(r.margin);
+  }
+  if (!losses.length) return;
+  return {samples:losses.length,comparisons:gaps.length,
+    margin:upper(gaps) ?? 0,limit:Math.min(6,upper(losses))};
+}
+
+function index(items) {
+  if (!Array.isArray(items) || !items.length || items.length>512) return;
+  const map=new Map();
+  for (const i of items) {
+    if (!number(i?.guid) || map.has(i.guid)) return;
+    map.set(i.guid,i);
+  }
+  return map;
+}
+const same=(a,b)=>a && b && a.wcid===b.wcid && a.value===b.value &&
+  a.itemType===b.itemType && a.stackSize===b.stackSize && a.equipMask===b.equipMask &&
+  a.bonded===b.bonded && a.attuned===b.attuned && a.containerId===b.containerId;
+
+function evidence(i,r) {
+  return number(i.value) && number(i.wcid) && number(i.itemType) && i.stackSize===1 &&
+    !(i.maxStackSize>1) && !i.attuned && !i.bonded && !i.requiresBackpackSlot &&
+    !i.itemsCapacity && !i.containersCapacity && (portableKinds.includes(i.itemType) || i.equipMask) &&
+    r?.guid===i.guid && r.wcid===i.wcid && r.itemType===i.itemType && r.flags!=null &&
+    (r.value==null || r.value===i.value) && !r.restricted && !r.charges && !r.boost && !r.role && !r.lesson;
+}
+const changing=p=>p && ["buy","sell","give","merge","take","pickup","drop","study","shop"].includes(p.kind);
+
+// The controller opens this comparison only on the player's own death
+// notification. Require a matching arrival, a playable sheet, stable
+// inventory identities, and repeated observations after the transition.
+export function lossStudy(c) {
+  const m=c.memory,host=c.bot.host;
+  let earlier,last,pending,preference=reservePreference(m.lossStudy);
+  // The most valuable tool can be back in the pack during practice.
+  // Keep only exact identities used in this session. The live view
+  // still has to show both the item and its value.
+  const used=new Map();
+  let policy={...preference,used};
+  const owner=()=>host.GetPlayerId?.();
+  function close(reason) {
+    pending=undefined;
+    c.emit("loss-review",{reason});
+  }
+  function died(items,known,busy=false,wall=Date.now()) {
+    if (pending) close("interrupted");
+    const a=earlier,b=last;
+    earlier=last=undefined;
+    if (!a || !b || items!==b.items || !number(b.owner) || a.owner!==b.owner || b.owner!==owner() ||
+        !Number.isFinite(wall) || !(wall>=b.wall && wall-b.wall<=3000 && b.wall>a.wall &&
+        b.wall-a.wall<=2000) || busy || changing(m.pending) || a.busy || b.busy) return close("uncertain");
+    const prior=index(a.items),before=index(items);
+    if (!prior || !before) return close("inventory");
+    const saved=portableReserve(items,known,policy);
+    const rows=[];
+    for (const i of items) {
+      if (!same(prior.get(i.guid),i) || !evidence(i,known.get(i.guid))) continue;
+      rows.push({guid:i.guid,value:i.value,worn:!!i.equipMask,saved:saved.has(i.guid)});
+    }
+    if (rows.length<2) return close("unmeasured");
+    pending={wall,owner:b.owner,before,rows,at:c.now};
+  }
+  function arrived(cell) {
+    earlier=last=undefined;
+    if (!pending) return;
+    if (!number(cell) || pending.landed) return close("transfer");
+    pending.landed=true;
+  }
+  function compare(items,wall,busy) {
+    const p=pending;
+    if (owner()!==p.owner || busy || changing(m.pending) ||
+        !(wall>=p.wall && wall-p.wall<=90000 && c.now>=p.at && c.now-p.at<=20000))
+      return close("uncertain");
+    if (!p.landed || m.recoveringSince!=null) return;
+    const seen=index(items);
+    if (!seen || seen.size<2 || seen.size*2<p.before.size) {
+      delete p.stable;
+      return;
+    }
+    // A new inventory identity could be a split, replacement, trade
+    // or delayed container. Never infer a loss through that ambiguity.
+    for (const i of items) {
+      const b=p.before.get(i.guid);
+      if (!b || i.wcid!==b.wcid || i.itemType!==b.itemType) return close("changed");
+    }
+    const missing=new Set();
+    for (const r of p.rows) {
+      const i=p.before.get(r.guid),q=seen.get(r.guid);
+      if (q) {
+        if (!same(i,q)) return close("changed");
+      } else {
+        if (i.containerId && i.containerId!==p.owner && !seen.has(i.containerId))
+          return close("container");
+        missing.add(i.guid);
+      }
+    }
+    if (missing.size*2>p.rows.length) return close("partial");
+    const v=p.stable;
+    if (!v || v.size!==seen.size || missing.size!==v.gone.size || [...missing].some(id=>!v.gone.has(id)) ||
+        c.now-v.last>2000 || c.now<=v.last) {
+      p.stable={at:c.now,last:c.now,count:1,size:seen.size,gone:missing};
+      return;
+    }
+    v.last=c.now;
+    if (++v.count<3 || c.now-v.at<2500) return;
+    const row=observeLoss(p.rows,missing,c.now);
+    if (!row) return close("no comparison");
+    m.lossStudy=[...(Array.isArray(m.lossStudy)?m.lossStudy:[]).slice(1-horizon),row];
+    preference=reservePreference(m.lossStudy);
+    policy={...preference,used};
+    c.emit("loss-review",{reason:"observed",lost:row.lost,worn:row.gear,valuables:row.reserved,
+      ...(row.margin!=null && {gapBps:row.margin}),samples:preference.samples,
+      comparisons:preference.comparisons,marginBps:preference.margin,target:preference.limit});
+    pending=undefined;
+  }
+  function view(items,wall=Date.now(),busy=false,continuous=true) {
+    if (pending) compare(items,wall,busy);
+    if (Array.isArray(items) && items.length<=512) for (const i of items) {
+      if (!i?.equipMask || !number(i.wcid) || !number(i.guid) || used.get(i.guid)===i.wcid) continue;
+      if (used.size>=32) used.delete(used.keys().next().value);
+      used.set(i.guid,i.wcid);
+    }
+    earlier=continuous ? last : undefined;
+    last={items,wall,owner:owner(),busy:!!(busy || changing(m.pending))};
+  }
+  return {died,arrived,view,preference:()=>preference,policy:()=>policy};
+}

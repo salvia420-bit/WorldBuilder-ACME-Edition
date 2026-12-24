@@ -38,7 +38,12 @@ export function combatSignal(e,mode) {
     const result=event(dir,outcome,incoming?"physical":physicalMode(mode),
       incoming?d.attackerName:d.defenderName,outcome==="hit"?d.damage:0,d.criticalHit===true);
     if (result && !incoming && outcome==="hit" && mode===2 && d.criticalHit===false &&
-        d.attackConditions===0 && hitType(d.damageType)) result.element=hitType(d.damageType);
+        (d.attackConditions===0 || d.attackConditions===0x2) && hitType(d.damageType)) {
+      result.element=hitType(d.damageType);
+      // Only the protocol's single Recklessness flag can form a
+      // separate power-bar sample. Never fold it into ordinary hits.
+      if (d.attackConditions===0x2) result.condition=d.attackConditions;
+    }
     return result;
   }
 

@@ -34362,7 +34362,7 @@ test("portable valuables compete with actual worn value, room, available burden 
   assert.equal(take(),"pickup");
   assert.equal(take([equipped],16),"skip");
   assert.equal(take([]),"skip");
-  for(const change of [{value:360},{weight:101},{weight:undefined},{stackSize:2},{bonded:1},{attuned:1},{maxStackSize:30}]){
+  for(const change of [{value:300},{weight:101},{weight:undefined},{stackSize:2},{bonded:1},{attuned:1},{maxStackSize:30}]){
     Object.assign(loot,change);
     assert.equal(take(),"skip",JSON.stringify(change));
     delete loot.bonded;delete loot.attuned;Object.assign(loot,make(80));
@@ -34492,4 +34492,356 @@ test("a verified spare can be sold without offering the portable reserve or trus
     assert.equal(ordinaryDrop(h,29,[worn],new Map(),{},22),Object.keys(props).length?"skip":"pickup",
       JSON.stringify(props));
   }
+});
+
+test("a recurring attack condition supports a separate weapon comparison at the same power",async()=>{
+  const {weaponStudy}=await import("../rynth/cybernetic/player_weapons.js");
+  const {encounters}=await import("../rynth/cybernetic/player_encounters.js");
+  const {combatSignal}=await import("../rynth/cybernetic/player_signals.js");
+  const w=trialMelee(3),alt=trialMelee(32,17,103);
+  const items=[w,alt],known=new Map(items.map(i=>[i.guid,i]));
+  const c={now:50000,stats:{level:15,skills:{92:{current:115,training:2}},
+    vitals:{1:{current:120,max:120},3:{current:120,max:120}}},
+    memory:{cooldown:{},types:{}},bot:{host:{snap:{},GetCurrentCombatMode:()=>2},combat:{meleePower:.63}}};
+  const logs=encounters(c),study=c.weapons=weaponStudy(c,()=>w);
+  const target={kind:"creature",level:16,wcid:1111,guid:55};
+  function event(damage,attackConditions,opts={}) {
+    return {kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageDealt",defenderName:"Test",
+      damage,damageType:"piercing",attackConditions,criticalHit:false,...opts})};
+  }
+  function fight(packets,change=false) {
+    c.now+=1700;
+    const actor={...target,guid:++target.guid,at:c.now};
+    logs.begin();
+    logs.see(actor,"test");
+    c.bot.combat.locked=actor.guid;
+    logs.track(actor,1);
+    for(const packet of packets) logs.event(packet);
+    if(change) c.bot.combat.meleePower=.21;
+    logs.finish("wins");
+    c.bot.combat.meleePower=.63;
+  }
+  const choose=()=>study.choice(target,items,known,()=>false);
+  for(const packet of [event(0,1),event(0,6),event(0,8),event(0,255),event(0,"2"),event(0,null),
+      event(0,2,{criticalHit:true}),event(0,2,{damageType:"slashing/piercing"})]) {
+    assert.equal(combatSignal(packet,2).element,undefined);
+    fight([packet]);
+  }
+  fight([event(1,2),event(2,0)]);
+  fight([event(1,2)],true);
+  const profile=()=>c.memory.encounters.profiles["1111/2"];
+  assert.equal(profile()?.modifiedStrikes,undefined);
+  assert.equal(choose(),undefined);
+  fight([event(1,2)]);
+  assert.equal(choose(),undefined);
+  fight([event(23,0)]);
+  assert.equal(profile().modifiedStrikes[2].n,1);
+  assert.equal(profile().strikes[2].total,115);
+  assert.equal(choose(),undefined);
+  fight([event(0,2)]);
+  assert.equal(profile().modifiedStrikes[2].n,2);
+  assert.equal(profile().modifiedStrikes[2].total,5);
+  assert.equal(choose().guid,alt.guid);
+  assert.equal(study.summary(items,known).modified,2);
+  c.bot.combat.meleePower=.47;
+  assert.equal(choose(),undefined);
+  c.bot.combat.meleePower=.63;
+  fight([event(21,0)]);
+  assert.equal(choose(),undefined);
+  assert.equal(profile().strikes[2].n,2);
+  assert.equal(c.memory.encounters.baselines[2].modifiedStrikes[2].n,2);
+});
+
+test("room scouts respect the same raised openings as the exit and retain measured stairs",async()=>{
+  const {route,raisedBarriers}=await import("../rynth/cybernetic/planner.js");
+  const {edgeKey}=await import("../rynth/indoor_router.js");
+  const a=0x41230101,b=a+1,d=a+2;
+  const door=(other,bottom,delta)=>({other,at:{x:6,y:6,z:bottom+1},height:2.4,bottom,
+    normal:{x:delta,y:0,z:0}});
+  const node=(id,x,z,neighbors,doors)=>({pos:{x,y:6,z},floorZMin:z,floorZMax:z,neighbors,doors,exits:[]});
+  const pose={objCellId:a,x:2,y:6,z:1},goal={kind:"scout",objCellId:b,x:10,y:6,z:2.3};
+  for (const mode of ["sill","gallery","stairs","floor link","slope","missing","other door","low","alt"]) {
+    const low=node(a,2,1,[b],[door(b,2.3,1)]),high=node(b,10,2.3,[a],[door(a,2.3,-1)]);
+    const graph=new Map([[a,low],[b,high]]);
+    if(mode==="stairs") low.stairs=new Map([[b,[]]]);
+    if(mode==="floor link") high.floorLinks=new Map([[a,[]]]);
+    if(mode==="slope") low.floorZMax=2.3;
+    if(mode==="missing") high.doors=[];
+    if(mode==="other door") low.doors.push(door(b,1,1));
+    if(mode==="low") high.floorZMin=high.floorZMax=low.floorZMax;
+    if(mode==="gallery") high.floorZMin=high.floorZMax=high.pos.z=6;
+    if(mode==="alt") {
+      graph.set(d,node(d,8,1.7,[a,b],[]));
+      low.neighbors.push(d);
+      high.neighbors.push(d);
+    }
+    assert.equal(raisedBarriers(graph).has(edgeKey(a,b)),["sill","gallery","alt"].includes(mode),mode);
+    if(mode==="sill" || mode==="gallery") assert.equal(route(graph,pose,goal),null,mode);
+    if(mode==="alt") assert.equal(route(graph,pose,goal)[0]?.lb,d);
+  }
+});
+
+test("a blocked doorway centre can be skirted across a measured level opening but never through another cell",async()=>{
+  const {clearDoorway}=await import("../rynth/cybernetic/player_path.js");
+  for (const mode of ["open","one side","blocked","nothing","crowd","occupied","gap","no return","high",
+      "no support","passage","marked","raised","stairs","no reverse","sloping","other opening","wrong cell",
+      "not loaded","lost floor","unresolved","threshold","seam","no permission","stale","exception"]) {
+    const base=mode==="crowd"?"entity":mode==="nothing"?"clear":mode==="blocked"?"solid":"prop";
+    const {s,pose,to,count}=collisionRoom(base);
+    pose.cellResolved=mode!=="unresolved";
+    const cell=pose.objCellId;
+    const a={lb:cell,x:14.6,y:10,z:1,doorway:true},b={...a,lb:to,x:15.4};
+    const make=(other,n)=>({pos:{x:9615,y:3466,z:1},neighbors:[other],exits:[],floorZMin:1,floorZMax:1,
+      doors:[{other,at:{x:9615,y:3466,z:2.4},normal:{x:n,y:0,z:0},height:2.8,bottom:1}]});
+    const near=make(to,1),far=make(cell,-1),graph=new Map([[cell,near],[to,far]]);
+    if(mode==="passage") a.passage={guid:7};
+    if(mode==="marked") far.doors[0].passage={guid:7};
+    if(mode==="raised") far.doors[0].bottom+=.3;
+    if(mode==="stairs") near.stairs=new Map([[to,[]]]);
+    if(mode==="no reverse") far.doors=[];
+    if(mode==="sloping") far.floorZMax=1.39;
+    if(mode==="other opening") far.doors.push({...far.doors[0]});
+    if(mode==="wrong cell") near.neighbors=[to+1];
+    if(mode==="not loaded") s.getRenderSet=()=>[cell];
+    if(mode==="lost floor") s.resolveViewerCell=()=>to+4;
+    if(mode==="threshold") b.lb=cell&0xffff0000|5;
+    if(mode==="seam") b.y+=.35;
+    if(mode==="no permission") a.doorway=false;
+    if(mode==="stale") s.resolveViewerCell=()=>cell;
+    if(mode==="exception") s.sweepSphereAgainstCellStatics=()=>{throw Error("unloaded");};
+    const floor=s.sweepSphereAgainstCellMesh;
+    s.sweepSphereAgainstCellMesh=(x,y,z,X,Y,Z,...args)=>{
+      if(z>Z && (mode==="no support" || mode==="gap" && x>9614 && Math.abs(y-3466)>1)) return;
+      return floor(x,y,z,X,Y,Z,...args);
+    };
+    s.clipCameraToCellSpace=(x,y,z,X,Y,Z,r,id)=>{
+      if(mode==="no return" && id===to || mode==="high" && Math.abs(Y-3466)>1 ||
+          mode==="one side" && Y>3466.01) return {t:0};
+    };
+    const entity=s.sweepSphereAgainstEntities;
+    s.sweepSphereAgainstEntities=(x,y,z,X,Y,...args)=>mode==="occupied" && Math.abs(Y-3466)>.5 ?
+      {t:.2,free(){}} : entity(x,y,z,X,Y,...args);
+    const legs=[a,b],saved=structuredClone(legs);
+    const result=clearDoorway(s,graph,pose,legs);
+    assert.deepEqual(legs,saved,mode);
+    assert.equal(count.freed,count.made,mode);
+    if (result) assert.ok(result.queries<=1024 && result.probes<=96);
+    if(!["open","one side"].includes(mode)) {
+      assert.ok(!result?.via.length,mode);
+      continue;
+    }
+    assert.equal(result?.kind,"prop",mode);
+    assert.equal(result.via.length,2);
+    const [nearSide,farSide]=result.via;
+    assert.equal(nearSide.lb,cell);
+    assert.equal(farSide.lb,to);
+    assert.ok(nearSide.localStep && farSide.enterCell && farSide.localStep);
+    assert.ok(nearSide.x<15 && farSide.x>15);
+    if(mode==="one side") assert.ok(nearSide.y<10);
+    assert.ok(Math.abs(nearSide.y-10)>1 && nearSide.y===farSide.y);
+  }
+});
+
+test("a fresh refused formula warrants one nearby enquiry during mild recovery with full supplies",async t=>{
+  for (const mode of ["ready","calm","further","fresh death","heavy loss","no refusal","old refusal","new pressure",
+      "new loss","no funds","spent","no list","new supplies","new stock","low health","busy","medicine","stamina","queued"]) {
+    const {id,r,held,rows,h,c,m,step,events,calls,pose,seller,key,client}=await spellStall(t,"unknown");
+    const span=mode==="further"?29:18;
+    m.sites[tile(pose)].level=Math.max(1,Math.floor(m.level/2));
+    rows[81].distance=span;
+    seller.x=pose.x+span;
+    client.fetchEnvCellsInLandblock=async()=>[
+      {cellId:seller.objCellId,cellOriginX:9610+span,cellOriginY:3466,cellOriginZ:1,
+        takePortalCellIds:()=>[0x3212ffff],takePortalDoorways:()=>[0x3212ffff,9606+span,3466,2,-1,0,0,2,1]}];
+    h.TryGetVitae=()=>mode==="heavy loss"?.85:mode==="calm"?.94:.91;
+    if(mode!=="no refusal") {
+      m.magic??={spells:{},effects:{},tools:{}};
+      m.magic.spells[id]={attempts:0,success:0,forms:{},blocked:{},at:29900000,next:31000000,
+        shortage:{at:mode==="old refusal"?21000000:29990000,until:31000000,n:1}};
+    }
+    m.discovery.smaller={at:29998000,kills:22,total:6000,lower:22,high:4,start:29923000};
+    if(mode==="fresh death") m.recentDeaths=[29920000];
+    if(mode==="low health") c.stats.vitals[1].current*=.94;
+    if(mode==="busy") m.cooldown.market=30090000;
+    if(mode==="queued") m.cooldown.materialWalk=30090000;
+    if(mode==="medicine") held.splice(1,6);
+    if(mode==="stamina") held.find(v=>v.guid===89).stackSize=3;
+    if(mode==="no funds") held.pop();
+    if(mode==="no list") h.TryGetKnownSpells=()=>[];
+    step(30001000);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(30001500);
+    const ok=["ready","calm","new pressure","new loss","new supplies","new stock","spent"].includes(mode);
+    assert.equal(!!c.goal?.ingredients,ok,JSON.stringify([mode,c.goal?.kind,c.goal?.ingredients,
+      events.slice(-4).map(e=>[e.type,e.practical,e.count])]));
+    assert.deepEqual(calls,[]);
+    if(ok) {
+      assert.equal(c.goal.key,key);
+      assert.ok(m.cooldown.materialWalk>30001500);
+      if(mode==="new pressure") rows[82]={flags:20,wcid:823,distance:27,level:22};
+      if(mode==="new loss") h.TryGetVitae=()=>.8;
+      if(mode==="spent") held.pop();
+      if(mode==="new supplies") held.splice(0,10);
+      if(mode==="new stock") for (const n of new Set(r.components))
+        held.push({guid:500+n,wcid:900+n,stackSize:2,name:"Part "+n,itemType:4096});
+      Object.assign(pose,{...seller,x:seller.x-1});
+      step(30007000);
+      const used=["ready","calm"].includes(mode);
+      assert.deepEqual(calls,used?[["use",81]]:[],mode);
+      assert.equal(m.metrics.purchases,0);
+    }
+    c.detach();
+  }
+});
+
+function personalLoss(mode="ordinary",memory={},step=0) {
+  const make=(guid,value,more={})=>({guid,wcid:1000+guid,value,equipMask:0,itemType:8,stackSize:1,
+    weight:6,flags:0,name:"Sample "+guid,...more});
+  const gear=make(13,300,{itemType:1,equipMask:0x100000});
+  const victim=make(17,400,mode==="worn"?{equipMask:2}:{});
+  const before=[gear,victim,make(21,452),make(22,330),make(31,100),make(32,80),
+    make(33,8000,{bonded:1}),make(34,550,{stackSize:2,maxStackSize:6}),make(35,1000,{role:"kit",charges:3})];
+  if(mode==="container") victim.containerId=31;
+  const known=new Map(before.map(i=>[i.guid,i]));
+  const events=[],host={GetPlayerId:()=>94};
+  const c={memory,now:10000+step*100000,bot:{host},emit:(type,row)=>events.push({type,...row})};
+  const missing=mode==="several"?[17,21,22]:mode==="worn"?[13,17]:mode==="container"?[17,31]:[17];
+  const after=before.filter(i=>!missing.includes(i.guid)).map(i=>({...i}));
+  if(mode==="sale") memory.pending={kind:"sell"};
+  return {before,after,c,host,events,known};
+}
+
+test("personal losses teach a price margin from stable inventories and never borrow another characters evidence",async()=>{
+  const {lossStudy,exposure,expensive,portableReserve,reservePreference}=await import("../rynth/cybernetic/player_reserve.js");
+  const {ordinaryDrop}=await import("../rynth/cybernetic/player_policy.js");
+  function repeat(mode,m={},step=0) {
+    const {before,after,c,host,events,known}=personalLoss(mode,m,step);
+    const loss=lossStudy(c),wall=100000+step*50000;
+    const prior=structuredClone(before);
+    if(mode==="recently added") prior.splice(1,1);
+    if(mode==="unidentified") known.delete(17);
+    if(mode==="single use") known.get(17).role="stamina";
+    loss.view(prior,wall);
+    loss.view(before,wall+500,false,mode!=="disconnected");
+    if(mode!=="no death") loss.died(before,known,mode==="busy",wall+(mode==="late"?12000:800));
+    if(mode!=="no arrival") loss.arrived(0x12230001);
+    if(mode==="second transfer") loss.arrived(0x12230002);
+    if(mode==="other owner") host.GetPlayerId=()=>31;
+    if(mode==="replacement") after.push({...before[1],guid:72});
+    if(mode==="price changed") after[1].value++;
+    if(mode==="reused") after[1].wcid++;
+    if(mode==="rewield") after[0].equipMask=0;
+    if(mode==="duplicate") after.push(after[1]);
+    if(mode==="transition") after.splice(2);
+    if(mode==="no loss") after.push({...before[1]});
+    if(mode==="shopping") c.memory.pending={kind:"buy"};
+    if(mode==="unplayable") c.memory.recoveringSince=c.now;
+    const start=c.now;
+    for (let t=0;t<=6000;t+=500) {
+      c.now=start+t;
+      loss.view(mode==="gap" && t>=1500 ? before:after,wall+2000+t);
+      if(t<2500) assert.equal(events.some(e=>e.reason==="observed"),false);
+    }
+    assert.equal(events.filter(e=>e.reason==="observed").length,["ordinary","several","worn"].includes(mode)?1:0,mode);
+    return {before,after,c,known,loss,events};
+  }
+  for (const bad of ["late","busy","no death","no arrival","second transfer","other owner","replacement","price changed",
+      "reused","rewield","duplicate","transition","no loss","sale","shopping","gap","unplayable","disconnected",
+      "container","recently added","unidentified","single use"]) {
+    const out=repeat(bad);
+    assert.equal(out.c.memory.lossStudy,undefined,bad);
+  }
+  const {after,c,known,loss,events}=repeat("ordinary");
+  const p=loss.preference();
+  assert.deepEqual(p,{samples:1,comparisons:1,margin:1300,limit:1});
+  assert.equal(events.at(-1).gapBps,1300);
+  assert.equal(events.at(-1).valuables,1);
+  assert.deepEqual([...portableReserve(after,known,p)],[21]);
+  assert.equal(expensive(301,exposure(after)),true);
+  assert.equal(expensive(339,exposure(after,p)),false);
+  assert.equal(expensive(340,exposure(after,p)),true);
+  assert.ok(!JSON.stringify(c.memory.lossStudy).match(/Sample|wcid|guid/));
+  const restored=lossStudy({...c,memory:JSON.parse(JSON.stringify(c.memory))});
+  assert.deepEqual(restored.preference(),p);
+  const gear=after[0];
+  let value=339;
+  const h={TryGetObjectWcid:()=>1090,TryGetObjectDescFlags:()=>0,TryGetEncumbrance:()=>1200,TryGetBurden:()=>35,
+    TryGetObjectIntProperty:(_,k)=>({1:8,5:4,19:value})[k],
+    TryGetObjectAppraisal:guid=>({guid,wcid:1090,identifySuccess:true,properties:{ints:{}}})};
+  const take=()=>ordinaryDrop(h,90,[gear],new Map(),{},21,undefined,undefined,restored.preference());
+  assert.equal(take(),"skip");value++;assert.equal(take(),"pickup");
+  const worn=repeat("worn");
+  assert.equal(worn.loss.preference().comparisons,0);
+  assert.equal(worn.events.at(-1).worn,2);
+  const {memory:m}=c;
+  repeat("several",m,1);
+  assert.equal(reservePreference(m.lossStudy).limit,3);
+  for(let i=2;i<=28;i++) repeat("several",m,i);
+  assert.equal(m.lossStudy.length,24);
+  assert.equal(reservePreference(m.lossStudy).margin,0);
+});
+
+test("only one confirmed personal death and return teaches the next inventory survey",async t=>{
+  const {installController}=await import("../rynth/cybernetic/player_controller.js");
+  let now=90000;
+  t.mock.method(Date,"now",()=>now);
+  for(const mode of ["restore","others","spoof","missing","late","empty","changed"]) {
+    const {before,after}=personalLoss();
+    let tick,event,inventory=before.slice(0,-1);
+    const f=assessmentFixture({}),{bot}=f.c;
+    f.c.detach();
+    bot.kernel.status={looted:0};
+    bot.kernel.aux.slots=[];
+    const stats={...f.c.stats,level:17,totalXp:97270,unspentXp:3};
+    Object.assign(bot.host,{onTick:fn=>tick=fn,onEvent:fn=>event=fn,GetPlayerId:()=>91,
+      GetCurrentCombatMode:()=>1,TryGetPlayerStats:()=>stats,GetBusyState:()=>0,
+      TryGetPlayerInventory:()=>inventory.map(i=>({...i})),TryGetPackRoom:()=>({freeItemSlots:37,main:{free:31}}),
+      TryGetObjectIntProperty:(guid,k)=>k===1?inventory.find(i=>i.guid===guid)?.itemType:undefined,
+      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{ints:{EncumbranceVal:4}}}),
+      TryGetObjectDescFlags:()=>0});
+    const controller=installController(bot,{seed:872});
+    const advance=()=>{now+=600;tick();};
+    tick();advance();advance();
+    event({kind:K.DEATH,u32:666});
+    event({kind:K.CHAT_RECEIVED,u32:0,u32b:0,text:"You have lost an item."});
+    if(!["others","spoof"].includes(mode)) {
+      event({kind:K.DEATH,u32:91});event({kind:K.DEATH,u32:91});
+    }
+    if(mode==="late") now+=120000;
+    if(mode!=="missing") event({kind:K.TELEPORT_ARRIVED,u32:bot.host.snap.pose.objCellId});
+    inventory=mode==="empty"?[]:mode==="spoof"?before.slice(0,-1):after.slice(0,-1);
+    if(mode==="changed") inventory[0].wcid++;
+    for(let i=0;i<10;i++) advance();
+    const state=controller.sample();
+    const records=state.events.filter(e=>e.type==="loss-review" && e.reason==="observed");
+    if(mode==="restore") {
+      assert.equal(records.length,1,JSON.stringify(state.events.filter(e=>e.type==="loss-review")));
+      assert.equal(records[0].marginBps,1300);
+      assert.equal(controller.memory.lossStudy.length,1);
+    } else assert.equal(controller.memory.lossStudy,undefined,mode);
+    controller.dispose();
+  }
+});
+
+test("the highest item personally worn still counts while packed and the best reserve survives a sale",async()=>{
+  const {lossStudy,exposure,portableReserve}=await import("../rynth/cybernetic/player_reserve.js");
+  const {spareItems}=await import("../rynth/cybernetic/player_policy.js");
+  const {c,before}=personalLoss();
+  const loss=lossStudy(c);
+  const former={...before[1],value:570,equipMask:2};
+  loss.view([former],3000);
+  const packed={...former,equipMask:0};
+  const rows=[before[0],packed,before[2]];
+  assert.equal(exposure(rows,loss.policy()).highest,570);
+  assert.equal(portableReserve(rows,new Map(rows.map(i=>[i.guid,i])),loss.policy()).size,0);
+  const changed={...packed,wcid:999};
+  assert.equal(exposure([before[0],changed],loss.policy()).highest,300);
+  const worn={...before[0],itemType:2,armor:45};
+  const spare={...worn,equipMask:0,armor:30,guid:32,value:339};
+  const sale=[worn,spare],loot=new Set([32]),known=new Map(sale.map(i=>[i.guid,i]));
+  const preference={...loss.policy(),margin:1300,limit:1};
+  assert.deepEqual(spareItems(sale,known,loot,preference),[spare]);
+  spare.value++;
+  assert.deepEqual(spareItems(sale,known,loot,preference),[]);
+  assert.deepEqual([...portableReserve(sale,known,preference)],[32]);
 });

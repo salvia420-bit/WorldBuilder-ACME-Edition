@@ -49,7 +49,7 @@ export function addsCoverage(row,items,known,stats) {
 }
 
 function sameBand(r,s,now) {
-  return r && now>=r.at && now-r.at<life && r.skill===s.id && integer(s.value) &&
+  return r && now>=r.at && now-r.at<life && r.skill===s.id && r.power===s.power && integer(s.value) &&
     Math.abs(s.value-r.value)<=Math.max(2,r.value*.12);
 }
 
@@ -59,7 +59,8 @@ function sameBand(r,s,now) {
 // future fights. These ratios measure results, never immunity.
 function add(table,key,s,now,ratio,hits) {
   let r=table[key];
-  if (!sameBand(r,s,now)) table[key]=r={skill:s.id,value:s.value,n:0,total:0};
+  if (!sameBand(r,s,now)) table[key]=r={skill:s.id,value:s.value,n:0,total:0,
+    ...(s.power!=null && {power:s.power})};
   if (r.n>=6) {
     r.n=3;
     r.total=Math.round(r.total/2);
@@ -75,7 +76,8 @@ function add(table,key,s,now,ratio,hits) {
 export function weaponStudy(c,held) {
   const recent=new Map();
   let prepared, restore, lastView;
-  let contacts=0, bouts=0, zeros=0;
+  let contacts=0, bouts=0, zeros=0, modified=0;
+  const power=()=>c.bot?.combat?.meleePower;
   let proven, filtered;
   // Gear protected from ordinary replacement can still be a usable
   // main hand. Only trust the exact piece re-equipped after practice
@@ -105,9 +107,9 @@ export function weaponStudy(c,held) {
     const key=JSON.stringify(view);
     if (!contacts && !filtered && key===lastView) return;
     lastView=key;
-    const report={...view,contacts,bouts,zeros,...(filtered && {filtered})};
+    const report={...view,contacts,bouts,zeros,...(modified && {modified}),...(filtered && {filtered})};
     filtered=undefined;
-    contacts=bouts=zeros=0;
+    contacts=bouts=zeros=modified=0;
     return report;
   }
   function opponent(p) {
@@ -123,13 +125,13 @@ export function weaponStudy(c,held) {
     if (!seen || w.equipMask!==hand || !mask(w.damageType) || !integer(w.guid) || !integer(w.wcid)) return;
     const value=c.stats.skills[w.skill].current;
     if (integer(value)) return {id:w.skill,value,guid:w.guid,wcid:w.wcid,mean:seen,mask:w.damageType,
-      foe:opponent(p),hits:0,total:0};
+      foe:opponent(p),power:power(),hits:0,total:0};
   }
   function current(s) {
     const w=held();
     return w && w.guid===s.guid && w.wcid===s.wcid && w.equipMask===hand &&
       w.damageType===s.mask && w.skill===s.id && meanDamage(w,c.stats)===s.mean &&
-      c.stats.skills[s.id]?.current===s.value;
+      c.stats.skills[s.id]?.current===s.value && power()===s.power;
   }
   function hit(f,a) {
     const s=f.weapon;
@@ -138,11 +140,13 @@ export function weaponStudy(c,held) {
     if (s.skip) return;
     if (!a.element) return rejected("untyped");
     if (c.bot.combat.locked!==f.guid) return rejected("unlocked");
-    if (!(a.element&s.mask) || s.element && s.element!==a.element || !current(s)) {
+    if (!(a.element&s.mask) || s.element && s.element!==a.element ||
+        s.hits && s.condition!==a.condition || !current(s)) {
       s.skip=true; return rejected("changed");
     }
     if (s.hits>=12) return;
     s.element=a.element;
+    s.condition=a.condition;
     s.hits++;
     s.total+=a.damage;
   }
@@ -156,9 +160,17 @@ export function weaponStudy(c,held) {
     if (recent.size>=64) recent.delete(recent.keys().next().value);
     recent.set(f.guid,now);
     const ratio=Math.min(400,Math.round(100*s.total/(s.mean*s.hits)));
-    const r=add(row.strikes ??= {},s.element,s,now,ratio,s.hits);
+    // A persistent attack effect can accompany every clean swing for
+    // a whole session. Compare only like with like. No damage formula
+    // or assumed bonus enters either baseline.
+    const key=s.condition ? "modifiedStrikes" : "strikes";
+    const r=add(row[key] ??= {},s.element,s,now,ratio,s.hits);
     r.enemy=s.foe;
-    add(base.strikes ??= {},s.element,s,now,ratio,s.hits);
+    add(base[key] ??= {},s.element,s,now,ratio,s.hits);
+    if (s.condition) {
+      base.lastModified=true;
+      modified+=s.hits;
+    } else delete base.lastModified;
     contacts+=s.hits;
     bouts++;
     if (!s.total) zeros++;
@@ -170,11 +182,13 @@ export function weaponStudy(c,held) {
     if (!foe ||
         !db || blocked("wear:"+hand) || blocked("compare-weapon")) return;
     const row=db.profiles?.[p.wcid+"/2"], w=held();
-    if (!row?.strikes || row.enemy && row.enemy!==foe || !usableNow(w) || w.equipMask!==hand ||
+    const base=db.baselines?.[2], key=base?.lastModified ? "modifiedStrikes" : "strikes";
+    const strikes=row?.[key];
+    if (!strikes || row.enemy && row.enemy!==foe || !usableNow(w) || w.equipMask!==hand ||
         !items.some(i=>i.guid===w.guid && i.wcid===w.wcid && i.equipMask===hand) ||
         items.some(i=>i.guid!==w.guid && (i.equipMask&hand || i.itemType===1 && i.equipMask))) return;
-    const skill={id:w.skill,value:stats.skills[w.skill].current};
-    const typical=db.baselines?.[2]?.strikes;
+    const skill={id:w.skill,value:stats.skills[w.skill].current,power:power()};
+    const typical=base?.[key];
     let sum=0,n=0;
     for (const r of Object.values(typical || {})) if (sameBand(r,skill,now)) {
       sum+=r.total;
@@ -187,7 +201,7 @@ export function weaponStudy(c,held) {
       const type=item.damageType;
       let least, most, count=0, attempts=0, weak=false;
       for (const bit of flags.values()) if (type&bit) {
-        const r=row.strikes[bit];
+        const r=strikes[bit];
         const seen=sameBand(r,skill,now) && (r.enemy || row.enemy)===foe;
         const value=seen ? (r.total+prior)/(r.n+1) : prior;
         least=Math.min(least ?? value,value); most=Math.max(most ?? value,value);

@@ -357,7 +357,43 @@ export function streetStep(s,pose,legs,door,{nx,ny}) {
   } catch { return {reason:"unavailable",queries}; }
 }
 
-function search(s,pose,from,end,d,z,cells,enter,finish) {
+// A furnishing can block the middle of a perfectly good opening.
+// Only offset a measured, level indoor seam. A real door, stairs or
+// the actual outdoor transition keep their original movement rules.
+export function clearDoorway(s,graph,pose,legs) {
+  const [a,b]=legs,cell=pose?.objCellId,to=b?.lb;
+  if (pose?.cellResolved!==true || !isEnvCellId(cell) || !isEnvCellId(to) ||
+      cell!==a?.lb || cell===to || cell>>>16!==to>>>16 || methods.some(k=>typeof s?.[k]!=="function") ||
+      [a,b].some(p=>!p.doorway || p.localStep || p.stair || p.stitch || p.portal || p.passage ||
+        !(Math.abs(p.z-pose.z)<=.12))) return;
+  const from={x:worldX(cell,pose.x),y:worldY(cell,pose.y)};
+  const end={x:worldX(to,b.x),y:worldY(to,b.y)};
+  const d=distance(from,end);
+  if (!(d>=2 && d<=11 && distance(a,b)>.55 && distance(a,b)<=1)) return;
+  // Both legs must straddle the same single opening. Never infer
+  // width from cell centres or collision-free endpoints alone.
+  const seam={x:(worldX(cell,a.x)+end.x)/2,y:(worldY(cell,a.y)+end.y)/2};
+  const w=distance(a,b),u=(b.x-a.x)/w,v=(b.y-a.y)/w;
+  for (const [id,other,dir] of [[cell,to,1],[to,cell,-1]]) {
+    const room=graph?.get(id), doors=room?.doors?.filter(p=>p.other===other);
+    if (!room?.neighbors?.includes(other) || room.stairs?.has(other) || room.floorLinks?.has(other) ||
+        !(Math.abs(room.floorZMin-pose.z)<=.12 && Math.abs(room.floorZMax-pose.z)<=.12) ||
+        doors?.length!==1) return;
+    const p=doors[0];
+    if (p.passage || !p.at || !p.normal || !(p.height>=1.9 && Math.abs(p.bottom-pose.z)<=.12 &&
+        distance(p.at,seam)<.06 && Math.abs(p.normal.z)<.02 &&
+        dir*(u*p.normal.x+v*p.normal.y)>.99)) return;
+  }
+  const gap=(seam.x-from.x)*u+(seam.y-from.y)*v;
+  if (!(gap>=1.2 && gap<=10.5)) return;
+  try {
+    const resident=s.getRenderSet(1);
+    if (!resident?.includes(cell) || !resident.includes(to) || !s.getRenderSet(0)?.includes(cell)) return;
+    return search(s,pose,from,end,d,pose.z,Uint32Array.of(cell,to),true,false,{seam,u,v,gap});
+  } catch { return; }
+}
+
+function search(s,pose,from,end,d,z,cells,enter,finish,opening) {
   const cell=cells[0], to=cells.at(-1);
   let probes=0, queries=2, limited=false, touching=false; // two render-set queries
   function support(x,y) {
@@ -398,7 +434,7 @@ function search(s,pose,from,end,d,z,cells,enter,finish) {
         Math.hypot(hit.x-reverseOf.x,hit.y-reverseOf.y,hit.z-reverseOf.z)<=.09);
     } finally { hit.free?.(); }
   }
-  function blocked(a,b) {
+  function blocked(a,b,origin=cell,target=b===end?to:cell) {
     const n=Math.ceil(distance(a,b)/.5);
     // Reserve the worst case before each segment. Two heights in four
     // layers, possible reverse sweeps, boundary and initial floor checks,
@@ -414,7 +450,7 @@ function search(s,pose,from,end,d,z,cells,enter,finish) {
     for (let layer=0;layer<layers.length;layer++)
       if (wall(layer,a,b,.7,radius) || wall(layer,a,b,1.3,radius)) return kinds[layer];
     queries++;
-    if (s.clipCameraToCellSpace(a.x,a.y,z+1,b.x,b.y,z+1,.45,cell)!=null) return "boundary";
+    if (s.clipCameraToCellSpace(a.x,a.y,z+1,b.x,b.y,z+1,.45,origin)!=null) return "boundary";
     // Added turns stay in this room. Only the original leg may cross
     // into its already authorized neighbour. Check floor support along
     // the segment too, including gaps with no wall in front of them.
@@ -422,9 +458,9 @@ function search(s,pose,from,end,d,z,cells,enter,finish) {
     for (let i=1;i<=n;i++) {
       const x=a.x+(b.x-a.x)*i/n, y=a.y+(b.y-a.y)*i/n;
       queries++;
-      const id=s.resolveViewerCell(a.x,a.y,z+1,x,y,z+1,.3,cell);
-      if (id!==cell) {
-        if (b!==end || id!==to) return "boundary";
+      const id=s.resolveViewerCell(a.x,a.y,z+1,x,y,z+1,.3,origin);
+      if (id!==origin) {
+        if (id!==target) return "boundary";
         crossed=true;
       } else if (crossed) return "boundary";
       if (!support(x,y)) return "floor";
@@ -432,12 +468,39 @@ function search(s,pose,from,end,d,z,cells,enter,finish) {
     // Intermediate approach points can deliberately be on this side
     // of the opening, even though the route uses the neighbour's id.
     // Require a crossing on a requested entry or a proposed bypass.
-    if (b===end && to!==cell && !crossed && (enter || a!==from)) return "boundary";
+    if (target!==origin && !crossed && (enter || a!==from)) return "boundary";
   }
   const kind=blocked(from,end);
   if (finish) return !kind && support(from.x,from.y);
   if (!kind || !support(from.x,from.y)) return;
   const result=via=>({kind,probes,queries,via,...(touching && {touching:true})});
+  // A bypassed doorway retains the original far-side leg. Test the
+  // departure, the offset crossing and the return to that leg. Repeat
+  // the checks at the earliest possible turn from each arrival radius.
+  if (opening) {
+    if (kind!=="prop") return;
+    const {seam,u,v,gap}=opening;
+    const at=(forward,side)=>({x:seam.x+forward*u-side*v,y:seam.y+forward*v+side*u});
+    const turn=(a,b)=>{
+      const t=Math.min(1,.65/distance(a,b));
+      return {x:b.x+t*(a.x-b.x),y:b.y+t*(a.y-b.y)};
+    };
+    const waypoint=(q,lb)=>({lb,x:pose.x+q.x-from.x,y:pose.y+q.y-from.y,z,
+      arriveM:.65,localStep:true,...(lb===to && {doorway:true,enterCell:true})});
+    const side=(from.y-seam.y)*u-(from.x-seam.x)*v<0 ? -1 : 1;
+    for (const offset of [1.45,-1.45,2.1,-2.1,2.7,-2.7]) {
+      if (limited) break;
+      const ahead=at(-Math.min(3.2,gap+.75),side*offset);
+      const across=at(1.1,side*offset);
+      if (!(distance(from,ahead)>.8) || blocked(from,ahead) ||
+          blocked(ahead,across,cell,to) || blocked(across,end,to,to)) continue;
+      const short=turn(from,ahead);
+      if (blocked(short,across,cell,to) || blocked(turn(short,across),end,to,to) ||
+          blocked(turn(ahead,across),end,to,to)) continue;
+      return result([waypoint(ahead,cell),waypoint(across,to)]);
+    }
+    return result([]);
+  }
   // Every detour needs the same last point. If the floor breaks there
   // too, expanding the grid cannot yield a supported walk.
   if (kind==="floor" && !support(end.x,end.y)) return result([]);

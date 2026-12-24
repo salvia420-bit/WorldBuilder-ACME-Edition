@@ -1,6 +1,8 @@
 // Only the protocol's property, category and equip-slot enums belong here.
 // Template numbers, names, prices and level bands are observations.
 import { meets, wieldRequirements } from "./armor.js";
+import { expensive, exposure, portableKinds, portableFind, portableReserve } from "./player_reserve.js";
+export { portableReserve };
 import { priceRanks } from "./player_growth.js";
 import { addsCoverage, meanDamage, lightEnough } from "./player_weapons.js";
 import { vendorPurchasePrice, vendorSaleCredit } from "../../plugins/commerce_logic.js";
@@ -336,70 +338,12 @@ export function needSupply(stock,row) {
     stock.staminaDoses<supplyTarget;
   return row.role==="health" && stock.healthDoses<4;
 }
-// Keep a small assortment of light valuables above the value of
-// equipment this character stands to lose. No death formula or promise
-// of protection. Use inventory value for comparisons, not a vendor bid.
-const portableKinds=[1,2,4,8,128,0x100,0x800,0x80000];
-function exposure(items) {
-  let highest=0, pieces=0;
-  for (const i of items) if (i.equipMask && !i.bonded && !i.attuned &&
-      Number.isSafeInteger(i.value) && i.value>0) {
-    highest=Math.max(highest,i.value);
-    pieces++;
-  }
-  return highest ? {highest,limit:Math.min(5,1+Math.ceil(Math.sqrt(pieces)))} : undefined;
-}
-const expensive=(value,plan)=>Number.isSafeInteger(value) && value<=0x7fffffff &&
-  !!plan && value>plan.highest*1.2;
-function portable(i,r,plan) {
-  return !!(r && r.guid===i.guid && r.wcid===i.wcid && i.guid && i.wcid && i.itemType===r.itemType &&
-    portableKinds.includes(i.itemType) && !i.equipMask && !i.bonded && !i.attuned &&
-    !i.requiresBackpackSlot && !i.itemsCapacity && !i.containersCapacity &&
-    i.stackSize===1 && !(i.maxStackSize>1) && r.flags!=null && !r.restricted && !r.special &&
-    (r.value==null || r.value===i.value) && (r.stackSize==null || r.stackSize===1) && !(r.maxStackSize>1) &&
-    !r.lesson && !r.role && !r.charges && !r.boost && Number.isSafeInteger(r.weight) &&
-    r.weight>=0 && expensive(i.value,plan));
-}
-export function portableReserve(items,known) {
-  const plan=exposure(items), keep=new Set(), types=new Set(), copies=new Set();
-  if (plan) {
-    const rows=items.filter(i=>portable(i,known.get(i.guid),plan));
-    rows.sort((a,b)=>b.value/(1+known.get(b.guid).weight)-a.value/(1+known.get(a.guid).weight) ||
-      b.value-a.value || a.guid-b.guid);
-    // Keep different kinds first. Retain no more than one equivalent
-    // copy when other ordinary goods could pay for supplies.
-    for (const unique of [true,false]) for (const i of rows) {
-      if (keep.size>=plan.limit) break;
-      if (unique && types.has(i.itemType) || copies.has(i.wcid)) continue;
-      keep.add(i.guid);
-      copies.add(i.wcid);
-      types.add(i.itemType);
-    }
-  }
-  return keep;
-}
-function portableFind(h,row,items,known,plan) {
-  if (!portable(row,row,plan) || !lightEnough(h,row.weight) ||
-      !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
-  let held=0, same=0;
-  for (const i of items) {
-    // A previous purchase or pickup may still await appraisal. Reserve
-    // space for it now. Do not turn a delayed response into extra loot.
-    if (i.equipMask || !portableKinds.includes(i.itemType) || !expensive(i.value,plan) ||
-        i.bonded || i.attuned || i.stackSize!==1) continue;
-    const r=known.get(i.guid);
-    if (r && r.wcid===i.wcid && !portable(i,r,plan)) continue;
-    if (i.wcid===row.wcid || ++held>=plan.limit) return false;
-    if (i.itemType===row.itemType && ++same>1) return false;
-  }
-  return true;
-}
-export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSupply) {
+export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSupply,preference) {
   const type=h.TryGetObjectIntProperty(guid,1);
   const wcid=h.TryGetObjectWcid(guid);
   if (!roomForDrops(free) || !wcid || !(type>0)) return "skip";
   const flagged=h.TryGetObjectDescFlags(guid)&supplyFlags || kitTypes?.includes(wcid);
-  const plan=!flagged && free>16 && portableKinds.includes(type) && exposure(items);
+  const plan=!flagged && free>16 && portableKinds.includes(type) && exposure(items,preference);
   const value=plan && h.TryGetObjectIntProperty(guid,19);
   const valuable=expensive(value,plan);
   if (!flagged && !valuable && ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
@@ -457,8 +401,8 @@ export function balance(h, items, currency) {
 // One verified receipt and a fresh appraisal are necessary to offer a
 // spare. A remembered class, label, price or inventory position alone
 // is never sale authority. Keep the last copy and all usable supplies.
-export function spareItems(items,known,loot) {
-  const reserve=portableReserve(items,known);
+export function spareItems(items,known,loot,preference) {
+  const reserve=portableReserve(items,known,preference);
   const keep=other=>other && !other.protectedItem && !other.special && !other.role && !other.lesson &&
     !other.attuned && !other.bonded && !other.requiresBackpackSlot && !other.itemsCapacity &&
     !other.containersCapacity && !(other.maxStackSize>1);
@@ -548,7 +492,7 @@ function actualPack(i,n) {
 
 // Limit exposure to a single unit, keep a reserve and stop trading on a
 // discrepant receipt. The next session must open the vendor again.
-export function trade(vendor, profile, items, known, loot, money, offers, free, reserve=0, main,firstKit=false) {
+export function trade(vendor, profile, items, known, loot, money, offers, free, reserve=0, main,firstKit=false,preference) {
   if (!Number.isSafeInteger(money) || money<0 || !vendor || vendor.alternateCurrencyWcid == null) return;
   const currency = vendor.alternateCurrencyWcid;
   const stock=supplyStock(known);
@@ -590,7 +534,7 @@ export function trade(vendor, profile, items, known, loot, money, offers, free, 
   if (purchase && (best>=5 || roomForDrops(free))) return purchase;
   if (currency || !(vendor.buyMultiplier>0) || !profile || profile.vendorGuid!==vendor.vendorGuid) return purchase;
   let sale;
-  for (const item of spareItems(items,known,loot)) {
+  for (const item of spareItems(items,known,loot,preference)) {
     if (main!=null && main<=1 && item.containerId) continue;
     if (!(item.itemType & profile.buyAcceptCategories) ||
         !(profile.hasNoMin===true || item.value>=profile.minValue) ||
