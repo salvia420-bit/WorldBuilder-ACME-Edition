@@ -416,7 +416,7 @@ export function drivePlayer(c) {
   c.died=()=>{
     losses.died(items,known,!!shop);
     closeGroup=undefined;
-    releasedRecall=lastRescue=undefined;
+    releasedRecall=lastRescue=walkRecall=undefined;
     rates.died();
     fieldPlan.loss(true);
     provision.finish("death");
@@ -494,7 +494,8 @@ export function drivePlayer(c) {
       if (m.pending?.travel) m.pending.interrupted=true;
       practice.abort("arrival");
     }
-    const crossed=visits.arrived(c.goal,cell);
+    const crossed=visits.arrived(c.goal,cell,walkRecall);
+    walkRecall=undefined;
     if (m.pending?.kind==="portal") {
       m.pending.arrived=crossed;
       if (!crossed) m.pending.interrupted=true;
@@ -2155,6 +2156,7 @@ export function drivePlayer(c) {
   function settle(ok) {
     spentKit=undefined;
     const p=m.pending;
+    if (walkRecall?.order===p) walkRecall=undefined;
     if (p.kind==="recall" && p.provision) provision.landed(p,ok);
 
     if (p.kind==="heal") care.finish(p,ok,items,known,study.hitAfter(p.sent,12000));
@@ -2285,7 +2287,7 @@ export function drivePlayer(c) {
   }
   // Releasing the receipt permits urgent care. A later exact return
   // can still be observed without settling anything a second time.
-  let releasedRecall,lastRescue;
+  let releasedRecall,lastRescue,walkRecall;
   function rememberRescue(p,cell) {
     if (!cell || !Number.isFinite(p.bound) || p.bound<0 || p.refused || p.interrupted || p.errorCode || m.lossAt!=null ||
         m.recoveringSince!=null || !(m.sanctuary?.wcid && m.sanctuary.at===p.bound) ||
@@ -4679,7 +4681,7 @@ export function drivePlayer(c) {
     }
     return false;
   }
-  function recoverRoute(reason) {
+  function recoverRoute(reason,walking=false) {
     // The spell is an alternative only after ordinary travel is already
     // stranded. A failed trial leaves the regular recovery available.
     if (!blocked("spellRecall") && h.GetCurrentCombatMode()===1 && practiceSafe() &&
@@ -4690,8 +4692,17 @@ export function drivePlayer(c) {
       return;
     }
     if (typeof h.RecallToLifestone!=="function") return;
+    // Only an ordinary outdoor walk can establish this receipt. Keep
+    // the exact order in this session, never infer it from a cooldown.
+    const home=m.sanctuary, here=h.snap.pose;
+    const departed=walking && !m.pending && !blocked("recall") && !combat.underAttack() &&
+      home?.wcid>0 && Number.isSafeInteger(home.at) && home.at>=0 && home.at<c.now &&
+      isOutdoorCell(home.objCellId) && here?.cellResolved===true && isOutdoorCell(here.objCellId) &&
+      distance(home,here)>144 && m.lossAt==null && m.recoveringSince==null;
     m.cooldown.recall=c.now+recallBackoff;
-    return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
+    issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
+    if (departed && m.pending?.kind==="recall" && m.pending.sent===c.now)
+      walkRecall={order:m.pending,home,bound:home.at,until:m.cooldown.recall};
   }
   // Keep the selected merchant, the final approach and the live
   // transaction checks. Only the intervening walk can be corrected.
@@ -5058,7 +5069,7 @@ export function drivePlayer(c) {
     if (!c.goal && !escape && !loading && !returns.length && !blocked("recall") && !combat.locked && !combat.underAttack() &&
         !social.interested(committed) && clearSpot(pose) && model.stranded(tile(pose)) &&
         typeof h.RecallToLifestone==="function") {
-      return recoverRoute("blocked approaches");
+      return recoverRoute("blocked approaches",true);
     }
     if (!c.goal) choose(pose);
     const g=c.goal;
@@ -5069,7 +5080,7 @@ export function drivePlayer(c) {
       // dry spell on another map is not evidence that this room is sealed.
       noRouteSince ??= c.now;
       if (!loading && c.now-noRouteSince>30000 && c.now-m.progress>180000 && !blocked("recall") && !combat.underAttack()) {
-        recoverRoute("no route");
+        recoverRoute("no route",true);
       }
       return;
     }
@@ -5814,7 +5825,7 @@ export function drivePlayer(c) {
         sinceReturn:c.now-lastRescue.at,remaining:m.cooldown.recall-c.now});
       obstruction=lastRescue=undefined;
       if (c.goal) c.finish("blocked","no displacement");
-      return recoverRoute("no displacement");
+      return recoverRoute("no displacement",true);
     }
     if (mode===1 && (hp()<=.9 || stam()<=.6) && safeToReplenish() && practice.replenish(items,known)) {
       stop();

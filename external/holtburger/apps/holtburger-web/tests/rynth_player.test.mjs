@@ -37618,3 +37618,155 @@ test("current level receipts can reprice a familiar type without borrowing earli
     }
   }
 });
+
+test("a successful outdoor recall can release its wait for one priced return after new earnings",()=>{
+  for (const mode of ["paid","single","burst","earlier","near","unresolved","hazard","home warning","busy",
+      "hurt","attack","starved","recovery","new hold","rebound","changed","late","refusal","interruption",
+      "different cell","different order","another arrival","missing capability","unpaid","cheap","no trail",
+      "risk","denied","insufficient","active wait","committed","continue","future","stale","prior danger"]) {
+    const f=revisitableField(),{c,h,memory:m,pose,now,visit,prior,key,events}=f;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    function place(dx) {
+      const p=worldToOutdoorCell(x+dx,y,pose.z);
+      return {objCellId:p.lb,x:p.x,y:p.y,z:pose.z,cellResolved:true};
+    }
+    pose.cellResolved=true;
+    const start={...pose},home=m.sanctuary={...place(mode==="near"?300:550),wcid:33,at:now-800000};
+    Object.assign(visit,{paid:5,xp:28000,inside:147000,travel:120000,duration:267000,lowHp:96,
+      level:m.level,rate:6292,baseline:800});
+    prior.at=visit.at-visit.inside;
+    prior.life=m.metrics.deaths;
+    m.portalFacts[key].at=visit.at;
+    m.places[key]={at:prior.at,outcome:"success",success:1,failures:0,streak:0};
+    c.lastPenalty=m.vitae=0;
+    const model=c.interactions.model, old=model.stranded;
+    model.stranded=()=>true;
+    f.step(now);
+    model.stranded=old;
+    assert.equal(m.pending?.kind,"recall",mode);
+    assert.equal(m.pending.reason,"blocked approaches",mode);
+    const wait=m.cooldown.recall;
+    c.now=m.elapsed=now+(mode==="late"?30200:12000);
+    if (mode==="different order") m.pending={...m.pending};
+    if (mode==="refusal") m.pending.refused=true;
+    if (mode==="interruption") m.pending.interrupted=true;
+    m.pending.destination=mode==="different cell"?home.objCellId+1:home.objCellId;
+    Object.assign(pose,home);
+    c.arrived(m.pending.destination);
+    f.step(c.now+500);
+    if (c.goal) c.finish("interrupted");
+    const t=now+(mode==="earlier"?275000:480000);
+    function watch(ms,p) {
+      c.now=m.elapsed=ms;
+      Object.assign(pose,p);
+      c.voyages.observe(pose,1,1,true);
+    }
+    watch(c.now+5000,home);
+    if (mode==="another arrival") c.voyages.arrived(undefined,home.objCellId);
+    watch(t-(mode==="stale"?340000:75000),place(233));
+    c.voyages.paid({pose,wcid:711,gain:1100});
+    watch(t-(mode==="burst"?71000:26000),place(41));
+    if (mode!=="single") c.voyages.paid({pose,wcid:721,gain:1100});
+    watch(t,start);
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="hazard") m.danger[tile(pose)]=t+1000;
+    if (mode==="home warning") m.danger[tile(home)]=t+1000;
+    if (mode==="busy") m.pending={kind:"heal"};
+    if (mode==="attack") c.bot.combat.underAttack=()=>true;
+    if (mode==="hurt") c.clearForReturnTurn=()=>false;
+    if (mode==="starved") c.pack=()=>({kitUses:11});
+    if (mode==="recovery") m.recoveringSince=t-1;
+    if (mode==="new hold") m.cooldown.recall++;
+    if (mode==="rebound") m.sanctuary={...home};
+    if (mode==="changed") home.at++;
+    if (mode==="missing capability") h.has=k=>k!=="RecallToLifestone";
+    if (mode==="unpaid") delete m.portals[key];
+    if (mode==="cheap") visit.xp=visit.rate=1;
+    if (mode==="risk") visit.risk=true;
+    if (mode==="denied") m.cooldown[key]=t+1;
+    if (mode==="insufficient") visit.paid=2;
+    if (mode==="active wait") m.cooldown.portal=t+1000;
+    if (mode==="prior danger") m.danger[prior.cell]=t+1000;
+    if (mode==="future") c.now=m.elapsed=t-30000;
+    const track=mode==="no trail"?[]:Array.from({length:10},(_,i)=>({xy:[x+i*18,y],at:t-27000+i*3000}));
+    const held=m.cooldown.recall,offer=c.voyages.direction(pose,track,()=>true,mode==="continue",mode==="committed");
+    const search=events.findLast(e=>e.type==="entrance-search");
+    if (mode==="paid") {
+      assert.equal(offer?.key,key);
+      assert.ok(offer.repeat && offer.value>0);
+      assert.equal(search.recoveredWalk,wait-t);
+      assert.equal(m.cooldown.recall,undefined);
+      assert.equal(c.voyages.direction(pose,track,()=>false)?.key,key);
+    } else {
+      assert.equal(offer,undefined,mode);
+      assert.equal(search,undefined,mode);
+      assert.equal(m.cooldown.recall,held,mode);
+    }
+    c.detach();
+  }
+});
+
+test("a paid defence can earn back measured scouting time after regaining the approach",()=>{
+  for (const mode of ["regained","advance","still","far","low","tired","unresolved","late","no attack",
+      "no payment","no progress","short","retraced","gap","wrong heading","replacement","interrupted","pending",
+      "unverified","weak","early","fresh danger","second stop","changed level","blocked","stale","other appraisal",
+      "inactive","risk","budget"]) {
+    const {c,pose,step,now,key,record,memory:m,events}=searchField(0,900);
+    pose.cellResolved=true;
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key,mode);
+    const v=c.voyages,base={...pose},eligible=c.interactions.model.eligibleOpening;
+    function watch(i,offset,attack=false,returning=false) {
+      c.now=m.elapsed=now+i*1000;
+      const here={...testOpeningOffset(base,offset),cellResolved:!returning || mode!=="unresolved"};
+      Object.assign(pose,here);
+      if (returning && mode==="risk") m.danger[tile(here)]=c.now+100;
+      const actor=attack && mode!=="no attack" ? {kind:"creature",at:c.now,distance:4}:undefined;
+      if (returning && mode==="pending") m.pending={kind:"cast"};
+      v.observe(pose,returning && mode==="low"?.8:1,returning && mode==="tired"?.6:1,
+        !attack && (!returning || mode!=="interrupted"),false,actor);
+      if (returning && mode==="pending") m.pending=null;
+    }
+    const top=mode==="no progress"?0:mode==="short"?120:240;
+    const hold=mode==="stale"?49:mode==="budget"?560:90;
+    for (let i=1;i<=hold;i++) watch(i,Math.min(i/(mode==="budget"?500:30),1)*top);
+    const retreat=mode==="far"?145:mode==="retraced"?42:84;
+    for (let i=1;i<=13;i++) watch(hold+i,top-retreat*i/13,true);
+    const last=mode==="late"?136:hold+14;
+    watch(last,top-retreat);
+    if (mode!=="no payment") v.paid({wcid:489,gain:mode==="weak"?0:400,
+      pose:{...pose,cellResolved:mode!=="unverified"}});
+    if (mode==="wrong heading") c.goal.frontier.entrance="unrelated";
+    if (mode==="inactive") record.inactiveAt=c.now;
+    if (mode==="replacement") m.discovery.openings[key]={...record};
+    if (mode==="other appraisal") m.portalFacts[key].at++;
+    if (mode==="changed level") m.level++;
+    if (mode==="blocked") m.cooldown[key]=c.now+99000;
+    if (mode==="fresh danger") v.caution();
+    const restart=mode==="stale"?110:last,finish=restart+16;
+    for (let i=restart+1;i<=finish;i++) {
+      if (mode==="gap" && i%4) continue;
+      const back=mode==="still"?0:mode==="early"?(i===finish?80:0):Math.min(retreat-4,80,(i-restart)*5);
+      watch(i,top-retreat+back,false,true);
+    }
+    c.now=m.elapsed=now+Math.max(finish+1,mode==="budget"?601:137)*1000;
+    const r=v.direction(pose,[],eligible),ok=["regained","advance","second stop"].includes(mode);
+    assert.equal(!!r,ok,mode);
+    assert.equal(events.some(e=>e.type==="entrance-recovered"),ok || mode==="budget",mode);
+    if (ok) {
+      assert.equal(r.key,key);
+      const event=events.find(e=>e.type==="entrance-recovered");
+      assert.ok(event.ms>=6000 && event.ms<=18000);
+      if (mode!=="regained") watch(138,top+36);
+      if (mode==="second stop") {
+        for (let i=190;i<=202;i++) watch(i,top-48,true);
+        v.paid({wcid:489,gain:400,pose});
+        for (let i=203;i<=218;i++) watch(i,top-48+(i-202)*5,false,true);
+      }
+      c.now=m.elapsed=now+(mode==="second stop"?241:151)*1000;
+      assert.equal(!!v.direction(pose,[],eligible),mode==="advance",mode);
+      assert.equal(events.filter(e=>e.type==="entrance-recovered").length,1);
+    }
+    c.detach();
+  }
+});
