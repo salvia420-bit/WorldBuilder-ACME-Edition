@@ -36265,3 +36265,239 @@ test("a live entrance behind a narrow gap still requires a fresh room crossing",
     c.detach();
   }
 });
+test("a slow recovery near an untried entrance can spend one measured surplus drink",()=>{
+  for (const mode of ["quiet","decline","failed","stack","scale","quick","weak","scarce","reserve",
+      "unmeasured","other type","stale","choice","blocked","changed","denied","lost","company","gap",
+      "under fire","unsafe","worse","hurt","full","near","far","short","unresolved","sighted","expired",
+      "no recall","cooldown","quest","future","view","old","idle","kit","changed dose","no motion",
+      "last strong","rest","flat gain","rest pressure","late","interrupted","after contact"]) {
+    const f=searchField(0,mode==="short"?180:700);
+    const {c,h,memory:m,pose,now,view,key,record,rows,calls,inventory,step,events}=f;
+    const max=mode==="scale"?300:100;
+    const drink=(id,boost,stackSize)=>({guid:id,wcid:1200+id,itemType:32,equipMask:0,stackSize,boost});
+    const wait=["rest","flat gain","rest pressure","late","interrupted","after contact"].includes(mode);
+    const strong=drink(41,max*(mode==="weak" ? .12 : .3),mode==="stack"?8:
+      wait || mode==="last strong" || mode==="reserve"?1:2);
+    const spare=drink(42,mode==="reserve"?1:.12*max,mode==="scarce"?1:8);
+    const s=c.stats.vitals[3];
+    s.current=s.max=max;
+    pose.cellResolved=true;
+    let target=key;
+    if(mode==="view") {
+      record.viewpoint={...record};
+      record.objCellId=(record.objCellId&0xffff0000)+0x155;
+      record.z-=4;
+      record.roomSeen=record.at;
+      target="portal:371:"+tile(record);
+      m.discovery.openings={[target]:record};
+      m.portalFacts={[target]:m.portalFacts[key]};
+    }
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,target,mode);
+    c.finish("success");
+    Object.assign(pose,testOpeningOffset(pose,(mode==="short"?180:700)-(mode==="near"?25:mode==="far"?185:110)));
+    inventory.push(strong);
+    if(mode!=="stack")inventory.push(spare);
+    if(mode==="choice")inventory.push(drink(43,.6*max,2));
+    h.TryGetObjectAppraisal=id=>({guid:id,identifySuccess:true,properties:{ints:{
+      BoosterEnum:4,BoostValue:inventory.find(i=>i.guid===id)?.boost}}});
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:true});
+    const at=now+(mode==="expired"?605000:mode==="late"?579000:60000);
+    const profile=(row,n)=>({role:"stamina",wcid:row.wcid,boost:row.boost,at,
+      urgent:{at,n,ok:n,time:1000*n,full:n,gain:n*row.boost}});
+    m.treatment={units:{},profiles:{}};
+    if(mode!=="unmeasured")m.treatment.profiles[(mode==="other type"?1208:1241)+"/stamina/0/"+strong.boost]=profile(strong,6);
+    if(mode==="choice")m.treatment.profiles["1243/stamina/0/"+.6*max]=profile(inventory.at(-1),6);
+    if(mode==="stale")m.treatment.profiles["1241/stamina/0/"+strong.boost].urgent.ok=0;
+    if(mode==="future")m.treatment.profiles["1241/stamina/0/"+strong.boost].urgent.at=at+32000;
+    if(mode==="old")m.treatment.profiles["1241/stamina/0/"+strong.boost].urgent.at=at-3000000;
+    if(mode==="changed dose")strong.boost=35;
+    if(mode==="after contact") {
+      // The earlier contact is over. Its elapsed cost remains on the
+      // clock and cannot stop all later recovery on the same search.
+      for (let i=0;i<8;i++) {
+        c.now=at-24000+i*1000;
+        c.voyages.observe(pose,1,.56,false,false,{kind:"creature",at:c.now,distance:4});
+      }
+    }
+    for (let i=0;i<13;i++) {
+      if(mode==="gap" && i>=9 && i<12) continue;
+      s.current=Math.round(max*(.56+.01*(mode==="no motion"?0:Math.floor(i/2))));
+      view(at+i*1000);
+    }
+    if(mode==="kit")c.pack=()=>({free:16,kitUses:5});
+    if(mode==="no recall")delete h.RecallToLifestone;
+    if(mode==="cooldown")m.cooldown.portal=at+30000;
+    if(mode==="quest")m.portalFacts[key].requiresQuest=true;
+    if(mode==="idle")m.cooldown.untriedPortal=at+30000;
+    if(mode==="changed")m.portalFacts[key].at++;
+    if(mode==="denied")m.portalDenials={[key]:{at}};
+    if(mode==="lost")delete m.discovery.openings[key];
+    if(mode==="company")rows[90]={wcid:391,distance:36,level:7,flags:20,name:"Invented"};
+    if(mode==="under fire")f.combat.attacker=99;
+    if(mode==="sighted")f.visible(38);
+    if(mode==="unsafe")m.danger[tile(pose)]=at+30000;
+    if(mode==="unresolved")pose.cellResolved=false;
+    if(mode==="blocked")m.cooldown["heal:41"]=at+30000;
+    if(mode==="hurt")c.stats.vitals[1].current=91;
+    if(mode==="quick")s.current=.79*max;
+    if(wait)assert.ok(s.current===62);
+    if(mode==="full")s.current=.8*max;
+    if(mode==="worse")s.current-=1;
+    if(mode==="failed")h.UseObject=id=>{calls.push(["use",id]);return false;};
+    step(at+13000);
+    const yes=["quiet","decline","failed","scale","choice","stack","view","old"].includes(mode);
+    assert.deepEqual(calls,yes?[["use",41]]:[],mode);
+    if(wait) {
+      const hold=events.find(e=>e.type==="approach-rest");
+      assert.equal(!!hold,mode!=="late",mode);
+      if(hold){
+        assert.equal(c.goal,undefined,mode);
+        assert.ok(hold.ms>30000 && hold.ms<=45000);
+        for(let i=14;i<=53;i++){
+          if(mode==="interrupted" && i>=16 && i<21)continue;
+          if(i===17 && mode==="rest pressure")rows[90]={wcid:333,distance:39,level:9,flags:20,name:"Test"};
+          if(mode!=="flat gain")s.current=Math.min(80,62+Math.floor((i-13)/2));
+          step(at+i*1000);
+          if(c.goal || m.pending)break;
+        }
+        assert.ok(c.goal || m.pending,mode);
+        if(mode==="rest" || mode==="after contact") {
+          assert.equal(s.current,80);
+          assert.equal(c.goal?.frontier?.entrance,target);
+        } else assert.ok(c.now<at+30000);
+        assert.equal(events.filter(e=>e.type==="approach-rest").length,1);
+        assert.deepEqual(calls,[]);
+      }
+    }
+    if (yes) {
+      const order=events.find(e=>e.type==="issue" && e.approachCare);
+      assert.ok(order?.vital===3 && order.restMs>=20000 && order.item===41,mode);
+      assert.equal(c.voyages.searchKey(),target);
+      if(mode==="decline")m.pending.refused=true;
+      if(mode==="quiet") {s.current+=strong.boost;inventory.shift();}
+      step(at+14000);
+      assert.equal(calls.length,1,mode);
+      if(mode==="quiet") {
+        assert.ok(events.some(e=>e.type==="confirmed" && e.approachCare && e.vital===3));
+        assert.equal(s.current,92);
+      }
+      if(mode==="failed" || mode==="decline"){
+        s.current++;
+        step(at+15000);
+        assert.equal(calls.length,1);
+      }
+    }
+    assert.ok(!events.some(e=>e.type==="arrival" || e.type==="error"),mode);
+    c.detach();
+  }
+});
+test("only a continuous ramp can join two faces of the same street opening",async()=>{
+  const {buildStitchedGraphFromWasm}=await import("../rynth/indoor_router.js");
+  const {route}=await import("../rynth/cybernetic/planner.js");
+  const block=0xa1360000, room=block+0x116, ramp=room+1, roof=room+2, street=block+0xffff;
+  const [x,y]=worldXY(block,30,40);
+  for(const mode of ["split","whole","step","top gap","wrong side","no return","blocked","too low",
+      "missing","edge","crack","sliver","wall","flat","steep","window","off centre","wrong landing","unread","excluded",
+      "remote","unmatched","bad normal","different street","no low end","door leaf","unlinked","short lip","duplicate"]) {
+    const high=mode==="steep"?17:6;
+    const w=mode==="sliver" ? .37 : 1.2;
+    const top=mode==="step"?high+.9:high;
+    const height=mode==="whole"?2.4:mode==="short lip" ? .3 : 1.7, split=top+height;
+    const low=[room,x+5,y,4.7,1,0,0,3.4,3];
+    const streetFace=[street,x-5,y+(mode==="off centre"?2:0),top+height/2,-1,0,0,height,top];
+    const upper=[street,x-5,y,split+1,mode==="wrong side"?1:-1,0,0,mode==="too low" ? .05 : 2,
+      split+(mode==="top gap" ? .35 : 0)];
+    const link=[roof,x,y,split-1,.3,0,.954,2,split-2];
+    const reverse=[ramp,x,y,split-1,-.3,0,-.954,2,split-2];
+    if(mode==="remote")link[2]=reverse[2]=y+16;
+    if(mode==="unmatched")reverse[8]-=2;
+    if(mode==="different street")upper[0]=block+1;
+    const a=[5,-w,0],b=[5,w,0],c=[-5,w,high-3],d=[-5,-w,high-3];
+    if(mode==="edge")c[0]=-4;
+    if(mode==="flat")c[2]=d[2]=0;
+    const positions=[...a,...b,...c,...a,...c,...d];
+    if(mode==="crack")positions[9]-=.5;
+    const normals=Array.from({length:6},()=>[.3,0,mode==="wall"?0:1]).flat();
+    if(mode==="bad normal")normals[2]=NaN;
+    if(mode==="duplicate"){
+      positions.push(...positions.slice(0,9));
+      normals.push(...normals.slice(0,9));
+    }
+    const env=(id,at,z,doors)=>({cellId:id,cellOriginX:x+at,cellOriginY:y,cellOriginZ:z,
+      cellOrientationQw:1,cellOrientationQx:0,cellOrientationQy:0,cellOrientationQz:0,
+      takePortalCellIds:()=>doors.map(d=>d[0]),takePortalDoorways:()=>doors.flat(),
+      takeMesh:()=>id===ramp && mode!=="missing"?{positions,normals,bbox:[-5,-w,0,5,w,high-3]}:null});
+    const graph=await buildStitchedGraphFromWasm(room,{fetchEnvCells:async()=>[
+      env(room,8,3,[[ramp,x+5,y,4.7,-1,0,0,3.4,3]]),
+      env(ramp,0,3,mode==="window"?[low,streetFace]:[low,streetFace,link]),
+      env(roof,0,split-2,mode==="no return"?[upper]:[reverse,upper])
+    ]});
+    const face=graph.get(ramp).doors.find(d=>d.other===street);
+    if(mode==="no low end")graph.get(room).doors.length=0;
+    if(mode==="door leaf")graph.get(roof).doors.at(-1).passage={mode:"closed",cost:10};
+    if(mode==="unlinked")graph.get(roof).neighbors=[];
+    if(mode==="blocked")face.passage={mode:"blocked",cost:Infinity};
+    const from={objCellId:block+2,x:10,y:40,z:high,cellResolved:true};
+    const goal={kind:"portal",enter:true,objCellId:room,x:38,y:40,z:3};
+    const terrain=mode==="unread"?undefined:()=>mode==="wrong landing"?high-3:high;
+    const exclude=mode==="excluded"?new Set([room+":"+ramp]):undefined;
+    const path=route(graph,from,goal,exclude,terrain);
+    const ok=mode==="split" || mode==="whole";
+    assert.equal(!!path?.length,ok,mode);
+    assert.equal(face.height,height);
+    assert.equal(graph.get(ramp).floorZMin,mode==="wall" || mode==="missing"?undefined:3);
+    if (!ok)continue;
+    assert.equal(path[0].z,high);
+    assert.equal(path[1].lb,ramp);
+    assert.ok(path[1].doorway && path.some(p=>p.lb===room && p.doorway && p.z===3));
+    assert.equal(path.at(-1).lb,room);
+    const back=route(graph,goal,{kind:"leave"},undefined,terrain);
+    assert.ok(back?.length && back.at(-1).z===high);
+    assert.ok(back.at(-1).lb%65536<256);
+  }
+});
+test("a returning outdoor sighting can finish its search within current sensor range",()=>{
+  for (const mode of ["fresh","edge","ordinary","no search","wrong","shifted","far","idle","inactive",
+      "no state","refused","blocked","danger","loss","tired","late","changed","busy","unresolved","cheap"]) {
+    const f=searchField(0,mode==="cheap"?92:450);
+    const {c,h,now,key,record,memory:m,step,pose,calls,events}=f;
+    pose.cellResolved=true;
+    const r=mode==="edge"?60:mode==="far"?61:mode==="ordinary"?47:55;
+    if(mode!=="no search"){
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,mode);
+      c.finish("success");
+    }
+    Object.assign(pose,testOpeningOffset(record,-r));
+    const p={...record,x:record.x+(mode==="shifted"?2:0),cellResolved:true};
+    h.TryGetObjectPosition=id=>id===81?{...p}:id===90?testOpeningOffset(pose,19):undefined;
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:true});
+    h.CanUseObject=()=>false;
+    if(mode!=="no state")h.TryGetObjectState=()=>mode==="idle"?20:mode==="inactive"?0x4000:12;
+    const time=now+(mode==="late"?180000:50000);
+    f.visible(r);
+    if(mode==="wrong")f.rows[81].wcid=872;
+    if(mode==="danger")m.danger[tile(record)]=time+60000;
+    if(mode==="loss")m.lossAt=time-1000;
+    if(mode==="tired")c.stats.vitals[3].current=65;
+    if(mode==="unresolved")pose.cellResolved=false;
+    if(mode==="blocked")m.cooldown[key]=time+60000;
+    if(mode==="refused")m.portalDenials={[key]:{at:now}};
+    if(mode==="busy")f.rows[90]={flags:20,wcid:80,distance:19,level:12};
+    step(time);
+    const positive=["fresh","edge","ordinary","changed"].includes(mode);
+    assert.equal(!!c.goal?.untried,positive,mode);
+    if(positive) {
+      assert.equal(c.goal.key,key);
+      assert.equal(c.goal.guid,81);
+      if(mode==="changed")f.rows[81].wcid=901;
+      step(time+600);
+      assert.equal(c.goal?.guid===81,mode!=="changed",mode);
+    }
+    assert.deepEqual(calls,[]);
+    assert.equal(Object.keys(m.portals).length,0);
+    assert.ok(!events.some(e=>e.type==="arrival" || e.type==="error"));
+    c.detach();
+  }
+});

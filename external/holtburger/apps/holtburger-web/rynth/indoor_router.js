@@ -1109,6 +1109,42 @@ function normalizedOrientation(p) {
   return [qw, qx, qy, qz];
 }
 
+// Two walkable triangles can describe a single sloping floor with a
+// sill at each end. Retain its two edge centres only when they share a
+// diagonal, have room for the body and agree with the slope test.
+function floorRamp(positions, first, second, origin, q) {
+  const points = [];
+  const faces = [first,second].map(offset => {
+    const ids = [];
+    for (let i=offset; i<offset+9; i+=3) {
+      const [x,y,z] = rotateByQuat(positions[i],positions[i+1],positions[i+2],...q);
+      let p = points.find(a => Math.hypot(x-a.x,y-a.y,z-a.z)<.005);
+      if (!p) { p={x,y,z}; points.push(p); }
+      ids.push(p);
+    }
+    return ids;
+  });
+  if (points.length!==4 || faces.some(f=>new Set(f).size!==3)) return;
+  const shared=faces[0].filter(p=>faces[1].includes(p));
+  if (shared.length!==2 || Math.abs(shared[0].z-shared[1].z)<.5) return;
+  const [a,b,c,d]=points.sort((p,r)=>p.z-r.z);
+  if (!(b.z-a.z<.025 && d.z-c.z<.025)) return;
+  const ux=(c.x+d.x-a.x-b.x)/2, uy=(c.y+d.y-a.y-b.y)/2;
+  const run=Math.hypot(ux,uy);
+  if (!(run>=1 && run/Math.hypot(run,d.z-a.z)>=FLOOR_Z)) return;
+  const edge=(p,r)=>{
+    const width=Math.hypot(p.x-r.x,p.y-r.y);
+    if (!(width>=1.5 && Math.abs((p.x-r.x)*ux+(p.y-r.y)*uy)<.04*width*run)) return;
+    return {x:origin.cellOriginX+(p.x+r.x)/2, y:origin.cellOriginY+(p.y+r.y)/2,
+      z:origin.cellOriginZ+(p.z+r.z)/2};
+  };
+  const low=edge(a,b), high=edge(c,d);
+  if (!low || !high) return;
+  const side=p=>ux*(p.y-(a.y+b.y)/2)-uy*(p.x-(a.x+b.x)/2);
+  if (side(shared[0])*side(shared[1])>=0) return;
+  return {low,high,dx:ux/run,dy:uy/run};
+}
+
 // Scan a cell's own Environment mesh (already fetched for the bbox anchor —
 // this is additive, no extra wasm call) for walkable-slope triangles and
 // return the WORLD-frame Z range they cover, or null if none (a pure-wall
@@ -1117,7 +1153,9 @@ function normalizedOrientation(p) {
 // SAME per-vertex ordering (apps/holtburger-web/src/lib.rs pack_model_mesh)
 // and in CELL-LOCAL coordinates — normals need the same world rotation as
 // positions before the retail FLOOR_Z up-dot test means anything.
-function scanWalkableFloorSpan(mesh, originZ, qw, qx, qy, qz) {
+function scanWalkableFloorSpan(mesh, origin, qw, qx, qy, qz) {
+  const originZ = origin.cellOriginZ;
+  let first=-1, second=-1, count=0;
   const positions = mesh.positions, normals = mesh.normals;
   if (!positions || !normals || positions.length !== normals.length || positions.length < 9) return null;
   const triCount = (positions.length / 9) | 0;
@@ -1132,7 +1170,9 @@ function scanWalkableFloorSpan(mesh, originZ, qw, qx, qy, qz) {
     }
     const len = Math.hypot(nx, ny, nz) || 1;
     const [, , wnz] = rotateByQuat(nx / len, ny / len, nz / len, qw, qx, qy, qz);
-    if (wnz < FLOOR_Z) continue; // wall/ceiling/steep-slope triangle
+    if (!(wnz >= FLOOR_Z)) continue; // wall, ceiling or missing slope
+    if (++count===1) first=o;
+    else if (count===2) second=o;
     for (let v = 0; v < 3; v++) {
       const [, , wz] = rotateByQuat(
         positions[o + v * 3], positions[o + v * 3 + 1], positions[o + v * 3 + 2],
@@ -1143,7 +1183,10 @@ function scanWalkableFloorSpan(mesh, originZ, qw, qx, qy, qz) {
       if (worldZ > zMax) zMax = worldZ;
     }
   }
-  return zMin <= zMax ? { zMin, zMax } : null;
+  if (!(zMin<=zMax)) return null;
+  const ramp=count===2 && zMax-zMin>=.5 ?
+    floorRamp(positions,first,second,origin,[qw,qx,qy,qz]) : undefined;
+  return {zMin,zMax,ramp};
 }
 
 // Fetch one landblock's EnvCellPlacements and merge them into `graph`
@@ -1165,7 +1208,7 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
       let pos = { x: p.cellOriginX, y: p.cellOriginY, z: p.cellOriginZ };
       if (typeof pos.x !== "number" || typeof pos.y !== "number" || typeof pos.z !== "number")
         continue;
-      let floorZMin, floorZMax;
+      let floorZMin, floorZMax, ramp;
       // Per-cell anchor (soak-13): BUILDING interiors put every EnvCell on
       // the shared building frame — identical origins for all cells — which
       // collapsed path legs to a single point and wedged exit walks into
@@ -1190,10 +1233,11 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
             // WORLD-frame Z span of this cell's own walkable-slope floor, so
             // a stair/ramp shaft whose bbox-anchor centers still land near-
             // stacked (SHAFT_HORIZ_M) isn't pruned as an un-jumpable drop.
-            const span = scanWalkableFloorSpan(mesh, p.cellOriginZ, qw, qx, qy, qz);
+            const span = scanWalkableFloorSpan(mesh, p, qw, qx, qy, qz);
             if (span) {
               floorZMin = span.zMin;
               floorZMax = span.zMax;
+              ramp = span.ramp;
             }
           } finally {
             try { mesh.free?.(); } catch (_) { /* moved */ }
@@ -1228,6 +1272,7 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
       if (typeof floorZMin === "number") {
         node.floorZMin = floorZMin;
         node.floorZMax = floorZMax;
+        if (ramp && exits.length) node.ramp = ramp;
         rememberFloorPlane(id, floorZMin); // feed nav_guard's floor-plane provider
       }
       graph.set(id, node);

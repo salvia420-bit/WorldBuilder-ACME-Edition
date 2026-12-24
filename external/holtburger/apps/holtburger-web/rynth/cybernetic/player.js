@@ -3254,6 +3254,22 @@ export function drivePlayer(c) {
   // A moderate wound can leave a traveller below the ordinary
   // exploration threshold for minutes. At a quiet break compare one
   // known charge against the time already lost and the urgent reserve.
+  function approachCare(mode) {
+    const pose=h.snap.pose;
+    if (mode!==1 || !(hp()>=.95 && stam()>=.55 && stam()<.8 && c.lastPenalty===0 && m.vitae===0 &&
+        c.pack().kitUses>=6 && pose?.cellResolved===true && isOutdoorCell(pose.objCellId) &&
+        c.now-quietSince>=10000) || rest || m.pending || m.lossAt!=null || m.recoveringSince!=null ||
+        m.recentDeaths?.some(t=>c.now-t<120000) || blocked("travelCare") || !h.UseObject ||
+        c.goal?.retreat || c.goal?.streetStep || !safeToReplenish() || !grounded(pose) ||
+        live.some(p=>p.kind==="portal") ||
+        h.GetBusyState() || h.snap.castBusy || readPenalty()!==0) return;
+    const idle=router.state==="IDLE" || router.state==="DONE";
+    const r=visits.approachRecovery(pose,track,model.eligibleOpening,c.stats.vitals[3],idle);
+    if (!r) return;
+    const choice=!r.waiting && care.travelDose(known,r.need,r.ms,supplyTarget/2,item=>!blocked("heal:"+item.guid));
+    if (choice) return {...choice,approach:r.spent,restMs:r.ms};
+    if (r.wait()) return {wait:true};
+  }
   function travelCare(mode) {
     const delay=rest ? 20000 : 45000;
     if (mode!==1 || !(hp()>=.8 && hp()<.9 && stam()>=.8) || c.goal ||
@@ -3298,7 +3314,7 @@ export function drivePlayer(c) {
         q.power>=.8*c.stats.vitals[1].max-c.stats.vitals[1].current) return {...best,pursuit:true};
   }
   function supply(extra,early=false) {
-    const vital=(extra || hp()<.8)?1:stam()<.45?3:null;
+    const vital=extra?.approach ? 3 : (extra || hp()<.8)?1:stam()<.45?3:null;
     if (!vital) return false;
     const urgent=!!(escape || combat.underAttack() || study.hitAfter(c.now-4000,4000) ||
       (vital===1?hp()<.5:stam()<.2));
@@ -3314,7 +3330,8 @@ export function drivePlayer(c) {
       issue({kind:"heal",key,item:row.guid,kit,vital:slot,before:c.stats.vitals[slot].current,
         ...(change && {afterSpend:{type:change.type,wait:change.wait,early}}),
         ...(forKit && {forKit:true}),
-        ...(extra?.pursuit ? {pursuitCare:true} : extra && {travelCare:true,stableMs:c.now-stableSince}),
+        ...(extra?.approach ? {approachCare:true} : extra?.pursuit ? {pursuitCare:true} :
+          extra && {travelCare:true,stableMs:c.now-stableSince}),
         ...(extra?.restMs && {restMs:extra.restMs}),
         treatment:care.begin(row,urgent,count),
         ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
@@ -3322,6 +3339,10 @@ export function drivePlayer(c) {
       return true;
     }
     if (extra) {
+      if (extra.approach) {
+        extra.approach();
+        if (c.goal) c.goal.moving=false;
+      }
       if (extra.pursuit) escape.treatedEarly=true;
       else m.cooldown.travelCare=c.now+300000;
       return use(extra.row,false,extra.count);
@@ -5553,7 +5574,8 @@ export function drivePlayer(c) {
       if (c.goal) c.goal.moving=false;
       return;
     }
-    if (supply(travelCare(mode))) return;
+    const extraCare=travelCare(mode) || approachCare(mode);
+    if (extraCare?.wait || supply(extraCare)) return;
     if (m.armorTrial && armor.step(items,known,!rest && !shop && !combat.locked && !combat.underAttack() &&
         !busyLoot() && h.GetCurrentCombatMode()===1 && router.state!=="WALK" && hp()>=.9 && stam()>=.7 &&
         !live.some(p=>p.kind==="creature" && p.distance<24))) return;

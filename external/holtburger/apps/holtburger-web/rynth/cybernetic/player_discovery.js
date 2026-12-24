@@ -932,9 +932,10 @@ export function discovery(c) {
   function canTryPortal(p,key,continuing=false) {
     const t=db.outing, run=db.smaller;
     const survey=c.voyages?.surveyReady(key);
+    const seen=!t && survey && c.voyages?.sighting?.(p,key);
     if (!continuing && m.cooldown.untriedPortal>c.now || m.lossAt!=null || c.lastPenalty && !survey ||
         m.recentDeaths?.some(at=>c.now-at<600000) ||
-        !(p.distance<=(isEnvCellId(p.objCellId) && c.lastPenalty<=5 ? 96 : 48))) return false;
+        !(seen || p.distance<=(isEnvCellId(p.objCellId) && c.lastPenalty<=5 ? 96 : 48))) return false;
     // A chance sighting can be useful between longer trips, under the
     // same travel safeguards. Never divert a directed walk or return.
     const ready=t ? t.lowCost && !t.back && !t.unsafe && !t.dry && c.now-t.start<t.outbound &&
@@ -942,7 +943,8 @@ export function discovery(c) {
       m.portals[key] ? c.voyages?.repeatable(key,p) :
       survey || roomToExplore(m.encounters,c.now,m.level) &&
         (run?.lower>=10 && run.at<=c.now && c.now-run.at<60000 || weakNeighbourhood());
-    return !!ready && opening(p,key);
+    return !!ready && opening(p,key) && (!seen ||
+      portalBook.contactEvidence(p,key,m.portalFacts?.[key])===true);
   }
   // One occasional return toward an area with substantially more
   // evidence than home. Count only this character's recent paid sites,

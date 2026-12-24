@@ -125,6 +125,33 @@ export function treatments(c) {
     }
     if (best) return {row:best.row,count,q:best.q};
   }
+  // One appraised drink must fill the gap on its own. Among those with
+  // a successful personal observation, save the larger one if a smaller
+  // one is reliable and fast. Count usable doses and strength separately.
+  function travelDose(known,need,ms,reserve,allowed) {
+    const pool=c.stats.vitals[3];
+    let best, count=0, doses=0, power=0, adequate=0;
+    for (const [id,row] of known) {
+      if (!id || row?.guid!==id || row.role!=="stamina" || row.targetedKit || !valid(row) ||
+          !allowed(row)) continue;
+      const q=estimate(row,false,pool.max-pool.current);
+      if (!(q?.power>0 && q.reliability>=.8)) continue;
+      const amount=Math.min(row.boost,q.power)*q.reliability;
+      const n=row.stackSize ?? 1;
+      power+=amount*n;
+      doses+=n;
+      if (amount>=need) adequate+=n;
+      if (!(amount>=need && q.ms>0 && ms>10*q.ms && q.n>0)) continue;
+      const p=m.treatment?.profiles?.[key(row)];
+      if (![p?.calm,p?.urgent].some(v=>v?.at>=0 && v.at<=c.now && v.ok>=1 && v.ok<=v.n &&
+          v.full>0 && v.gain>=v.full*need)) continue;
+      count++;
+      if (!best || q.power<best.q.power || q.power===best.q.power && q.ms<best.q.ms)
+        best={row,q,amount};
+    }
+    if (best && adequate>=2 && doses>reserve && power-best.amount>=.25*pool.max)
+      return {row:best.row,q:best.q,count};
+  }
   // A charge can disappear with no clear net recovery under attack.
   // Repeating that treatment risks losing the same time again. Price
   // one retry including that wait without calling it a skill failure.
@@ -300,6 +327,6 @@ export function treatments(c) {
     }
     return Math.round(best);
   }
-  return {remember,estimate,reserve,choose,spent,replacement,begin,finish,pack,quotes,preference,
+  return {remember,estimate,reserve,travelDose,choose,spent,replacement,begin,finish,pack,quotes,preference,
     reset:()=>{pending=undefined;}};
 }

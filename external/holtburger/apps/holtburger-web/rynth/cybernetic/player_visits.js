@@ -884,6 +884,14 @@ export function portalVisits(c) {
     if (!quiet || !(hp>=.9 && stamina>=.55 && (hp<.95 || stamina<.8))) return;
     reading.restoring=continuous && previous.restoring && hp>=previous.hp && stamina>=previous.stamina ?
       previous.restoring : {since:c.now,stamina,hp};
+    if (range<=144 && pose.cellResolved===true && stamina<.8) {
+      const old=previous?.still;
+      if (old && previous.restoring===reading.restoring && old.objCellId===pose.objCellId &&
+          distance(pose,old)<1) {
+        reading.still=old;
+        if (stamina>previous.stamina) old.gain=c.now;
+      } else reading.still={objCellId:pose.objCellId,x:pose.x,y:pose.y,z:pose.z,stamina,since:c.now};
+    }
   }
   // Near an old outdoor sighting, a free scout can keep returning from
   // different sides even when the object never reappears. Stop this
@@ -934,11 +942,66 @@ export function portalVisits(c) {
     return !!(start && r.at===c.now && c.now-start.since>=6000 &&
       (r.stamina>start.stamina || r.stamina>=.8 && r.hp>start.hp));
   }
+  // Estimate the time until the last part of an existing walk can
+  // compete again. Price a dose only after sustained, measured gains.
+  // Neither waiting nor using it earns travel credit or extends a timer.
+  function approachRecovery(pose,track,eligible,pool,canWait) {
+    if (!lead || lead.drank || lead.checks || lead.sighted || lead.inspect ||
+        lead.fieldSurvey || staleLead() || !recoveringDirection() ||
+        !travelWindow() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now ||
+        !(lead.initial-lead.closest>=144 && lead.closest>48 && lead.closest<=144 &&
+          c.now-lead.start+8000<lead.budget && c.now-lead.at-lead.defending<82000)) return;
+    const r=lead.reading, start=r.restoring, elapsed=c.now-start.since;
+    if (!(r.quiet && r.hp>=.95 && r.stamina>=.55 && r.stamina<.8 && elapsed>=10000 &&
+          pool?.max>0 && pool.current>0 && r.stamina===pool.current/pool.max)) return;
+    const rise=Math.round((r.stamina-start.stamina)*pool.max);
+    const need=Math.ceil(.8*pool.max)-pool.current;
+    // Allow the next point for free and overestimate regeneration.
+    const ms=Math.round(elapsed*(need-1)/(rise+1));
+    if (!(rise>0 && need>=1 && Number.isFinite(ms))) return;
+    if (!lead.pause && ms<20000) return;
+    const key=lead.key;
+    if (m.portalDenials?.[key] || lead.opening && (lead.opening!==m.discovery.openings?.[key] ||
+        lead.appraised!==m.portalFacts?.[key]?.at)) return;
+    const line=bearing(key,pose,track,eligible);
+    if (!(line?.d>48 && line.d<=144)) return;
+    const walk=lead;
+    // If there is no surplus, finish a short recovery at an already
+    // stationary spot. Stop waiting on lost continuity, a pause in gains,
+    // or the original deadline. Never turn a failure into a second wait.
+    const still=r.still;
+    const wait=()=>{
+      if (!canWait || !still || !(c.now-still.gain<=8000 && c.now-still.since>=10000)) return;
+      if (!walk.pause) {
+        const points=Math.round((r.stamina-still.stamina)*pool.max);
+        const duration=Math.ceil((c.now-still.since)*need/points)+3000;
+        const end=Math.min(walk.at+walk.defending+90000,walk.start+walk.budget);
+        if (!(points>0 && duration<=45000 && c.now+duration+8000<end)) return;
+        walk.pause={still,until:c.now+duration};
+        c.emit("approach-rest",{ms:duration,need});
+      }
+      return walk.pause.still===still && c.now<walk.pause.until;
+    };
+    return {need,ms,waiting:!!lead.pause,wait,spent:()=>{walk.drank=true;}};
+  }
   // Only continuous time under a witnessed attack can pause the short
   // stall timer. All elapsed time is charged to the trip and its budget.
   function staleLead() {
     return c.now<lead.start || c.now-lead.start>=lead.budget ||
       c.now-lead.at-lead.defending>=90000;
+  }
+  // The object survey can reach a little farther than the ordinary
+  // contact check. The same outdoor object must have come back into
+  // view after progress on this exact search. No remembered use.
+  function sighting(p,key) {
+    const pose=c.bot.host.snap?.pose, old=lead?.opening;
+    return !!(old && lead.key===key && !staleLead() && !lead.repeat && !lead.inspect &&
+      !lead.fieldSurvey && lead.initial-lead.closest>=144 && !m.portals[key] &&
+      !m.portalDenials?.[key] && !c.lastPenalty && !m.vitae &&
+      outdoors(old) && outdoors(p) && outdoors(pose) && pose.cellResolved===true &&
+      p.at===c.now && !p.uncertainPosition && p.guid>0 && p.wcid>0 && p.distance>48 &&
+      p.distance<=60 && distance(pose,p)<=60 && distance(old,p)<1 &&
+      !(m.danger[tile(pose)]>c.now));
   }
   // Measure only decisions about the live object we set out to find.
   // A room's outdoor viewpoint can be much nearer than its portal.
@@ -946,7 +1009,7 @@ export function portalVisits(c) {
   function checkOpening(p,key,reason="clear",traffic) {
     if (!lead || lead.key!==key || lead.checkedAt===c.now || staleLead() ||
         p?.at!==c.now || p.kind!=="portal" || !p.guid || !p.objCellId ||
-        !(p.distance>=0 && p.distance<=(isEnvCellId(p.objCellId)?96:48)) ||
+        !(p.distance>=0 && p.distance<=(isEnvCellId(p.objCellId)?96:48) || sighting(p,key)) ||
         !["clear","identity","readiness","busy","supplies","eligibility","evidence","company","crossing"].includes(reason))
       return;
     lead.checkedAt=c.now;
@@ -1789,7 +1852,7 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
-    deferStreet,blockedDetour,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
+    deferStreet,blockedDetour,approachRecovery,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),

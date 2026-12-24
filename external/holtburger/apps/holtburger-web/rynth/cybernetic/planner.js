@@ -117,6 +117,48 @@ function rejectedExit(graph,cell,excludeEdges) {
   return "sill";
 }
 
+// A sloping room can meet the street at its high edge. Verify both
+// ends of the actual floor and the ground outside before treating the
+// high opening as a street door. Never move the room's floor plane.
+function rampDoor(graph,id,node,door,heightAt) {
+  const ramp=node.ramp;
+  if (!ramp || !heightAt || !isUprightDoor(door) || door.passage?.mode==="blocked") return;
+  const {low,high,dx,dy}=ramp;
+  const matches=(d,p,sign)=>Math.hypot(p.x-d.at.x,p.y-d.at.y,p.z-d.bottom)<.18 &&
+    (d.normal.x*dx+d.normal.y*dy)*sign>.96;
+  if (!matches(door,high,1)) return;
+  const landing=heightAt(high.x+2.5*dx,high.y+2.5*dy);
+  if (!Number.isFinite(landing) || Math.abs(landing-high.z)>.45) return;
+  const near=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z)<.2;
+  const inside=node.doors.some(d=>walkableExitDoor(d) && matches(d,low,-1) &&
+    graph.get(d.other)?.doors?.some(r=>r.other===id && walkableExitDoor(r) &&
+      matches(r,low,1) && near(d.at,r.at)));
+  if (!inside) return;
+  if (walkableExitDoor(door) && Number.isFinite(door.height)) return door;
+  // A low face may be only the bottom of the opening. The cell above
+  // must share a reciprocal ceiling portal and a contiguous upper face
+  // onto the same street. An isolated window remains too low.
+  if (!(door.height>=1.5) || door.passage) return;
+  const seam=door.bottom+door.height;
+  for (const d of node.doors) {
+    const centreX=(low.x+high.x)/2,centreY=(low.y+high.y)/2;
+    if (!(d.normal.z>.8 && Math.abs(d.bottom+d.height-seam)<.05 &&
+        Math.hypot(d.at.x-centreX,d.at.y-centreY)<.35 && d.height>0 &&
+        node.neighbors?.includes(d.other)) || d.passage) continue;
+    const above=graph.get(d.other);
+    if (!above?.neighbors?.includes(id) || !above.exits?.includes(door.other) ||
+        !above.doors?.some(r=>r.other===id && near(r.at,d.at) && r.normal.z<-.8 && !r.passage &&
+          Math.abs(r.height-d.height)<.05 && Math.abs(r.bottom-d.bottom)<.05)) continue;
+    for (const top of above.doors) {
+      if (top.other!==door.other || top.passage || !isUprightDoor(top) ||
+          !(Math.abs(top.bottom-seam)<.05 && Math.hypot(top.at.x-door.at.x,top.at.y-door.at.y)<.25 &&
+            top.normal.x*dx+top.normal.y*dy>.96 && top.height>0 && Number.isFinite(top.height))) continue;
+      const opening={...door,height:top.bottom+top.height-door.bottom};
+      if (walkableExitDoor(opening)) return opening;
+    }
+  }
+}
+
 // An indoor vendor can be visible from the street through a wall or a
 // low window. Only cross the boundary via a measured, walkable opening.
 function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt, onMiss) {
@@ -130,8 +172,15 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt, onMiss
   for (const [id, node] of graph) {
     if (!node.exits?.length) continue;
     const floor = node.floorZMin ?? node.pos.z;
-    const doors = (node.doors || []).filter(d => !node.exits.includes(d.other) ||
-      (walkableExitDoor(d) && Number.isFinite(d.height) && Math.abs(d.bottom - floor) <= .45));
+    const doors = [];
+    for (const d of node.doors || []) {
+      if (!node.exits.includes(d.other) || walkableExitDoor(d) && Number.isFinite(d.height) &&
+          Math.abs(d.bottom-floor)<=.45) doors.push(d);
+      else {
+        const entry=rampDoor(graph,id,node,d,heightAt);
+        if (entry) doors.push(entry);
+      }
+    }
     const exits = node.exits.filter(other => doors.some(d => d.other === other));
     grounded.set(id, { ...node, doors, exits });
   }
