@@ -37910,3 +37910,106 @@ test("two quiet circuits can retire an unproductive bearing without inventing a 
     }
   }
 });
+
+test("a fresh empty survey can keep a measured side turn on an untried approach",()=>{
+  for(const mode of ["wide","between","farther","ridge","progress","uncleared","pending","old","return","transfer",
+    "partial","pressure","declined","recent","standing","relief","interrupted","supplier","passed","incomplete",
+    "paid","penalty","foreign","shift","pendingWide","pendingSide"]) {
+    const {c,memory:m,pose,now,key,events,aim,observe,track,calls}=stableApproach(mode==="penalty"?5:0);
+    const lead=aim();
+    const survey={cleared:true,passed:0};
+    if(mode==="uncleared") survey.cleared=false;
+    if(mode==="pending") survey.toward="elsewhere";
+    if(mode==="old") survey.rechecked=true;
+    if(mode==="passed") survey.passed=1;
+    if(mode==="incomplete") delete survey.passed;
+    const from={...pose,kind:"scout",x:pose.x+48,bearing:0,emptySearch:survey,freshHeading:mode!=="standing"};
+    const wide={...from,x:pose.x+15,y:pose.y+40};
+    if(mode==="pendingWide") from.emptySearch={...survey,toward:"elsewhere"};
+    if(mode==="pendingSide") wide.emptySearch={...survey,toward:"elsewhere"};
+    const side={...pose,kind:"scout",x:pose.x+10,y:pose.y-32};
+    if(mode==="farther") {
+      for(const t of track) t.xy[0]+=48;
+      pose.x+=48;
+      from.x=pose.x-48;
+      wide.x=pose.x+15;
+      side.x=pose.x+10;
+      lead.d+=48;
+      for(let i=0;i<track.length;i++) track[i].xy[0]-=16*Math.min(i>19?i-19:0,31-i);
+    }
+    if(mode==="relief") from.relief=true;
+    if(mode==="return") lead.repeat=true;
+    if(mode==="transfer") lead.transfer=true;
+    if(mode==="supplier") lead.supplier=true;
+    if(mode==="interrupted") delete lead.circuitSince;
+    if(mode==="recent") m.visits[tile(side)]=c.now;
+    if(mode==="paid") m.metrics.lastXpMs=c.now-2000;
+    if(mode==="foreign") side.emptySearch={toward:"elsewhere"};
+    if(mode==="shift") side.departure=true;
+    const options=["wide","pendingWide","pendingSide"].includes(mode)?[from,wide]:
+      mode==="progress"?[{...from,x:pose.x-48}]:mode==="farther"?[from]:[];
+    const ctx={track:mode==="partial"?track.slice(-5):track,offsetSteps:()=>mode==="pendingSide"?[]:[side]};
+    if(mode==="ridge") ctx.contour=()=>side;
+    const result=frontierChoice(from,options,m,pose,c.now,p=>mode!=="declined"||p!==side,
+      lead,undefined,mode==="pressure"?[{...side,y:side.y-12}]:[],ctx);
+    const yes=["wide","between","farther","ridge"].includes(mode);
+    assert.equal(!!result.frontier?.circuit,yes,mode);
+    if(yes) {
+      assert.equal(result,mode==="wide"?wide:side,mode);
+      assert.equal(result.frontier.entrance,key);
+      assert.equal(result.frontier.retrace,true);
+      assert.equal(result.frontier.dryTurn,true);
+      assert.equal(!!result.frontier.offset,mode==="between"||mode==="farther");
+      assert.equal(!!result.frontier.ridge,mode==="ridge");
+      c.goal=result;
+      observe(33,160);
+      assert.equal(aim()?.circuitSince,undefined);
+      c.now=now+112000;
+      assert.equal(aim(),undefined);
+      assert.ok(events.some(e=>e.type==="entrance-search-end" && e.reason==="stalled"));
+    }
+    assert.ok(!calls.length && !m.portals[key]);
+    c.detach();
+  }
+});
+
+test("a confined doorway can lead a bounded search across an open street",async()=>{
+  const {courtWalk}=await import("../rynth/cybernetic/streets.js");
+  const {crossesWall}=await import("../rynth/cybernetic/terrain.js");
+  const {worldToOutdoorCell:outdoor}=await import("../rynth/nav_frame.js");
+  for (const mode of ["open","closed","thin","step","unknown","nearWall","long","mirror"]) {
+    const block=0x45360000;
+    const [x,y]=worldXY(block,0,0);
+    const mirror=mode==="mirror",east=a=>mirror?180-a:a;
+    const point=(a,b)=>[x+east(a),y+b];
+    const at=(a,b)=>outdoor(...point(a,b),4);
+    const start=mode==="long"?at(138,130):mode==="nearWall"?at(63,78.4):at(117,111);
+    const pose={...start,objCellId:start.lb,cellResolved:true};
+    const target=at(60,60);
+    const inside={lb:block+0x105,x:east(60),y:62,z:4,doorway:true};
+    const line=(a,b,c,d)=>[point(a,b),point(c,d)];
+    const half=mode==="thin"?.5:1;
+    const walls=[line(51,49,51,78),line(51,78,84,78),line(84,78,84,49),
+      line(51,49,55-half,49),line(55+half,49,84,49)];
+    if (mode==="closed") walls.push(line(54,49,56,49));
+    const floor=(u,v)=>Math.abs(v-y-49)<.7 && Math.abs(u-x-east(55))<1.5?
+      mode==="step"?12:mode==="unknown"?undefined:4:4;
+    const turns=courtWalk(walls,pose,target,inside,floor,{});
+    const ok=mode==="open" || mode==="mirror";
+    assert.equal(!!turns?.length,ok,mode);
+    if (!ok) continue;
+    assert.ok(turns.length<=12 && turns.every(t=>t.localStep && t.streetCorner && t.arriveM<=.25));
+    let a=pose.x,b=pose.y,walk=0,entered=0;
+    for (const p of [...turns,target]) {
+      assert.equal(crossesWall(x+a,y+b,p.x-a,p.y-b,walls),false);
+      if (b<49 && p.y>=49) {
+        entered++;
+        assert.ok(Math.abs(a+(p.x-a)*(49-b)/(p.y-b)-east(55))<=.25);
+      }
+      walk+=Math.hypot(p.x-a,p.y-b);
+      a=p.x;b=p.y;
+    }
+    assert.equal(entered,1);
+    assert.ok(walk<=120);
+  }
+});

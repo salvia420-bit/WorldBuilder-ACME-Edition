@@ -224,10 +224,16 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   if (start === end) return null;
   // A* over four-way movement with a Manhattan lower bound. String
   // pulling below recovers diagonal walks without cutting corners.
-  const queue = new MinHeap(), prev = new Map([[start, null]]);
-  const costs = new Map([[start,0]]), closed = new Set();
+  // From a broad street, search out of the confined doorway first.
+  // Keep the same grid, budget and forward checks on every walked leg.
+  const backward=narrow && !intermediate && !grade && !gates.size &&
+    (right-left)*(top-bottom)>12288;
+  const origin=backward?end:start, finish=backward?start:end;
+  const gx=grid(backward ? x : tx), gy=grid(backward ? y : ty);
+  const queue = new MinHeap(), prev = new Map([[origin, null]]);
+  const costs = new Map([[origin,0]]), closed = new Set();
   let alternative, best = Infinity;
-  queue.push(start,0);
+  queue.push(origin,0);
   if (pinned) {
     // Seed only the first edge. All subsequent legs use the normal
     // clearance, sea, slope and gate rules. Don't bypass a door.
@@ -250,7 +256,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   }
   while (queue.size) {
     const p = queue.pop();
-    if (p === end) break;
+    if (p === finish) break;
     if (closed.has(p)) continue;
     if (narrow && closed.size>=12288) return null;
     if (grade && closed.size>=512) {
@@ -279,14 +285,15 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       if (grade && (cost>160 || !grade(...xy(p),...xy(q)))) continue;
       prev.set(q, p);
       costs.set(q,cost);
-      queue.push(q, cost + step * (Math.abs(j - grid(tx)) + Math.abs(k - grid(ty))));
+      queue.push(q, cost + step * (Math.abs(j - gx) + Math.abs(k - gy)));
     }
   }
-  const stop = prev.has(end) ? end : alternative;
+  const stop = prev.has(finish) ? finish : alternative;
   if (stop == null) return null;
-  const path = [stop === end ? [tx, ty] : xy(stop)];
-  for (let p = prev.get(stop); p !== start; p = prev.get(p)) path.push(xy(p));
-  path.push([x, y]);
+  const path = [backward ? [x,y] : stop === end ? [tx,ty] : xy(stop)];
+  for (let p = prev.get(stop); p !== origin; p = prev.get(p)) path.push(xy(p));
+  path.push(backward ? [tx,ty] : [x,y]);
+  if (backward) path.reverse();
   const legs = [];
   for (let i = path.length - 1; i > 0;) {
     let j = Math.max(0, i - 64);

@@ -1263,6 +1263,16 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     lead.bestGap>144 && lead.bestGap<=before+18 && before<=lead.bestGap+72 &&
     since>=0 && now-since<=70000 &&
     walkedCircuit(track,now,Math.max(since,m.metrics?.lastXpMs || 0),x,y,twice?2:1);
+  // A quiet survey can mark every ordinary heading after finding no
+  // further activity. A cleared patch with no declined return carries
+  // no destination of its own. Keep the original one-turn limit.
+  const dryTurn=circuit && approachTurn && !lead.inspect && !m.vitae && !threats.length &&
+    first.kind==="scout" && first.freshHeading===true && !first.relief &&
+    !first.streetStep && !first.departure && first.emptySearch?.cleared===true &&
+    first.emptySearch.passed===0 && !first.emptySearch.rechecked;
+  const available=g=>!g.emptySearch || dryTurn && g.freshHeading===true &&
+    g.emptySearch.cleared===true && g.emptySearch.passed===0 &&
+    !g.emptySearch.rechecked && !g.emptySearch.toward;
   const glance=!lead && context.glance?.at===now && !threats.length && context.glance;
   const retry=!lead && !glance && intent?.mode==="explore" && !intent.returning && context.retry;
   let ordinary, top=-Infinity, price;
@@ -1314,7 +1324,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     // The usual ten-metre progress allowance can leave the only
     // acceptable step pointing back at the same patch. Keep a clear
     // side step for that case, even if it briefly gives up progress.
-    if ((!lead || (approachTurn || circuit) && gain>=-36 && !g.relief && !g.emptySearch) &&
+    if ((!lead || (approachTurn || circuit) && gain>=-36 && !g.relief && available(g)) &&
         !crossing && track?.length>=5 && !recent && !g.narrow && !g.streetStep && !g.departure &&
         score>sideScore && Math.hypot(x-u,y-v)<=54.01 && !onTrail(u,v)) {
       alternate=g; sideScore=score;
@@ -1373,8 +1383,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
   const contour=circuit && !lead.inspect && !twice && first.kind==="scout" && !first.relief &&
-    !first.emptySearch && !first.departure && !first.streetStep && context.contour;
-  if (circuit && (alternate!==choice || !choice && (lead.advanceTurn || twice || contour)) && !detail?.crossing) {
+    available(first) && !first.departure && !first.streetStep && context.contour;
+  if (circuit && (alternate!==choice || !choice && (lead.advanceTurn || twice || contour || dryTurn)) &&
+      !detail?.crossing) {
     const [u,v]=choice ? position(choice) : [x,y];
     if (!choice || gap(u,v)>=lead.bestGap-18 &&
         track.some(p=>p.at>=since && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
@@ -1395,8 +1406,8 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
           ridge=true;
         }
       }
-      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn || twice) &&
-        from.kind==="scout" && !from.relief && !from.emptySearch && !from.departure && !from.streetStep &&
+      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn || twice || dryTurn) &&
+        from.kind==="scout" && !from.relief && available(from) && !from.departure && !from.streetStep &&
         offsetStep(from,false);
       if (refine) alternate=refine;
       if (alternate) {
@@ -1404,6 +1415,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
         detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
           changed:choice!==first,retrace:true,circuit:true,...(lead.resumed && {resumed:true}),
           ...(twice && {loopStart:true}),
+          ...(dryTurn && {dryTurn:true}),
           ...(ridge && {ridge:true}),
           ...(refine && {offset:true})};
       }
