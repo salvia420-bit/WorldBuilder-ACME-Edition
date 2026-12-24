@@ -1295,6 +1295,18 @@ export function portalVisits(c) {
           !m.pending && c.now-lead.start+20000<lead.budget) {
         const prior=previousStop(pose,lead,rec);
         if (prior) r.detour=prior;
+        // A failed start has no qualifying advance. Only two complete
+        // quiet circuits can substitute for one, and only for steering.
+        if (!prior && lead.best===lead.initial && lead.at===lead.start &&
+            !lead.sidestepped && !lead.combatMs && lead.walkMs>=24000 &&
+            c.now-since>=24000 && c.now-lead.start<=70000 && r.d<=lead.closest+54 &&
+            c.lastPenalty<=5 && sample.hp>=.98 && m.recoveringSince==null &&
+            !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && m.metrics.lastXpMs<=lead.start &&
+            (c.lastPenalty===0 ? m.vitae===0 && c.pack?.().kitUses>=12 && c.clearForReturnTurn?.() :
+              canTurn(true,sample))) {
+          r.loopStart=since;
+          r.bestGap=lead.closest;
+        }
       }
       if (!lead.repeat && !lead.fieldSurvey && db.openings?.[r.key]?.foot && r.d>72 && r.d<=384)
         r.trailMs=lead.budget-(c.now-lead.start);

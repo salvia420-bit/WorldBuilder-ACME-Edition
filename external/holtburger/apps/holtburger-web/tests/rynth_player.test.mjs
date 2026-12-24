@@ -33699,3 +33699,162 @@ test("a movement warning distinguishes an unreadable sighting, a recovery limit 
     c.detach();
   }
 });
+
+function recoveryPass(mode="peer",side=40) {
+  const penalty=mode==="greater"?6:3;
+  const f=searchField(penalty,400),{c,h,step,tick,pose,memory:m,rows,now,events,key}=f;
+  tick(now-15000);
+  step(now);
+  const g=c.goal;
+  assert.equal(g.kind,"scout",mode);
+  if(penalty<=5)assert.equal(g.frontier.entrance,key,mode);
+  const a=g.bearing, pos=(ahead,dx)=>({...pose,x:pose.x+ahead*Math.cos(a)-dx*Math.sin(a),
+    y:pose.y+ahead*Math.sin(a)+dx*Math.cos(a)});
+  const level=mode==="high"?Math.floor(1.2*m.level)+1:mode==="larger"?m.level+2:m.level;
+  const unknown=["request","missing","rejected","close request","cliff","far request"].includes(mode);
+  const estimate=mode==="estimate" || mode==="variable";
+  const enemy={flags:20,wcid:816,level:unknown || estimate?undefined:level};
+  rows[7]=enemy;
+  if(estimate)m.types[816]={at:now-50000,level,variable:mode==="variable"};
+  if(mode==="low")c.pack=()=>({kitUses:5});
+  if(mode==="spent")c.stats.vitals[3].current=75;
+  if(mode==="injured")c.stats.vitals[1].current=93;
+  if(mode==="attacked")m.recentDeaths=[now-300000];
+  if(mode==="missing read")h.TryGetVitae=()=>undefined;
+  if(mode==="different")h.TryGetVitae=()=>.96;
+  if(mode==="risk")m.cooldown["risk:816"]=now+1000;
+  if(mode==="two")rows[8]={flags:20,wcid:915,level:2};
+  if(mode==="rejected")h.RequestId=()=>false;
+  if(mode==="prior")m.encounters.profiles["816/2"]={...m.encounters.profiles["318/2"],enemy:level,
+    v:m.encounters.profiles["318/2"].v.map((n,i)=>i===2?1:n)};
+  if(mode==="route")g.frontier.continuing=true;
+  if(mode==="ordinary")delete g.frontier;
+  if(mode==="cheap" || mode==="other style"){
+    m.encounters.profiles["816/2"]={...m.encounters.profiles["318/2"],enemy:level};
+    if(mode==="other style")f.combat.mode=8;
+  }
+  const ahead=mode==="close request"?55:mode==="far request"?56:mode==="cliff"?40:unknown?58:34;
+  const point=pos(ahead,side);
+  if(mode==="cliff")point.z+=42;
+  if(mode==="unresolved")point.cellResolved=false;
+  h.TryGetObjectPosition=id=>id===7?point:pos(-30,5);
+  const warning=()=>events.find(e=>e.type==="outcome" && e.reason==="hazard");
+  step(now+700);
+  return {...f,g,point,warning,enemy};
+}
+
+test("a healthy recovery scout can finish a wide pass without taking a fight or approaching a group",()=>{
+  for(const [mode,d,expected] of [
+    ["peer",40,36],["ordinary",40,36],["larger",44,42],["larger",39],["estimate",44,42],["estimate",40],
+    ["cheap",32,30],["peer",33],["high",45],["two",40],["low",40],["spent",40],["attacked",40],
+    ["injured",40],["greater",40],["different",40],["missing read",40],["risk",40],["prior",40],
+    ["route",40],["peer",5],["peer",35],["rejected",0],["other style",32],
+    ["close request",0],["unresolved",40],["cliff",0],["variable",40]]){
+    const {c,warning,g,events,combat,calls}=recoveryPass(mode,d);
+    assert.equal(g.walkMargin?.margin,expected,mode+" "+d);
+    assert.equal(!!warning(),!expected,mode+" "+d);
+    assert.equal(!!combat.locked,false,mode);
+    assert.deepEqual(calls,[]);
+    if(expected){
+      assert.equal(c.goal,g);
+      assert.equal(g.guid,undefined);
+      c.finish("success");
+      const end=events.find(e=>e.type==="outcome" && e.walkMargin);
+      assert.equal(end.walkMargin.margin,expected,mode);
+      assert.ok(end.walkMargin.projected>=expected && end.walkMargin.projected<48);
+    }
+    c.detach();
+  }
+});
+test("a recovery walk rechecks a passing actor and gives a pending appraisal only one distant survey",()=>{
+  for(const mode of ["request","missing","recheck","changed","closer","moved","strong"]) {
+    const unknown=mode==="request" || mode==="missing" || mode==="strong";
+    const {c,g,events,step,now,rows,ids,point,pose,memory:m,warning,calls}=recoveryPass(unknown?"request":"peer",unknown?0:40);
+    assert.equal(warning(),undefined,mode);
+    assert.equal(c.goal,g);
+    if(unknown){
+      assert.equal(ids.filter(g=>g===7).length,1,mode);
+      assert.ok(g.waitedForLevel,mode);
+      if(mode!=="missing")rows[7].level=mode==="strong"?2*m.level:1;
+    } else if(mode==="changed")rows[7].level=2*m.level;
+    else if(mode==="closer")Object.assign(point,{x:pose.x+12*Math.cos(g.bearing),y:pose.y+12*Math.sin(g.bearing)});
+    else if(mode==="moved")rows[8]={flags:20,wcid:155,level:1};
+    else c.pack=()=>({kitUses:3});
+    step(now+1300);
+    assert.equal(!!warning(),mode!=="request",mode);
+    if(mode==="request")assert.equal(c.goal,g);
+    else {
+      assert.ok(warning().walkMargin || warning().waitedForLevel);
+      assert.ok(warning().warning.projected<48);
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+function repeatedStart(mode,span=8) {
+  const f=moderateReturn(),{c,h,pose,key,memory:m,track,now,record,prior}=f;
+  const v=c.voyages;
+  c.lastPenalty=m.vitae=mode==="high"?11:mode==="clear"?0:3;
+  h.TryGetVitae=()=>1-c.lastPenalty/100;
+  const aim=()=>v.direction(pose,track,c.interactions.model.eligibleOpening);
+  const first=aim();
+  assert.equal(first?.key,key,mode);
+  assert.equal(first.loopStart,undefined);
+  const start={...pose};
+  c.goal={kind:"scout",frontier:{entrance:key}};
+  const observe=i=>{
+    c.now=now+i*1000;
+    const t=(i+8)%12;
+    Object.assign(pose,testOpeningOffset(start,mode==="no gain"?0:16));
+    pose.y=start.y+span*Math.min(t,12-t);
+    track.push({xy:worldXY(pose.objCellId,pose.x,pose.y),at:c.now});
+    v.observe(pose,1,1,mode!=="interrupted" || i!==18);
+  };
+  for(let i=1;i<=40;i++) {
+    if(mode==="partial" && i===16)c.goal.frontier.entrance="other";
+    if(mode==="partial" && i===35)c.goal.frontier.entrance=key;
+    if(mode==="spent" && i===10)c.goal.frontier.retrace=true;
+    if(mode==="contact" && i===10)v.checkOpening({...record,at:c.now,kind:"portal",guid:23,distance:14},key,"busy");
+    observe(i);
+  }
+  if(mode==="receipt")prior.visit={...prior.visit,at:prior.visit.at-100};
+  if(mode==="gap")track.at(-9).at-=9000;
+  if(mode==="one")track.splice(0,track.length-20);
+  if(mode==="nearby")c.clearForReturnTurn=()=>false;
+  if(mode==="depleted")c.pack=()=>({kitUses:11});
+  if(mode==="unknown")h.TryGetVitae=()=>undefined;
+  if(mode==="bound")m.recentDeaths=[now-30000];
+  if(mode==="paid")m.metrics.lastXpMs=now+29000;
+  return {...f,aim,observe};
+}
+
+test("two complete circuits can earn one clear turn on a paid return before its first advance",()=>{
+  for(const mode of ["mild","clear","no gain","offset","single","partial","spent","unknown","contact","nearby","gap",
+      "one","interrupted","high","depleted","receipt","paid","blocked","threat","forward","bound"]){
+    const {c,pose,track,key,memory:m,events,calls,aim,observe,now}=repeatedStart(mode,mode==="single"?4:8);
+    const lead=aim();
+    const back={...pose,kind:"scout",y:pose.y+48,bearing:Math.PI/2};
+    const side={...pose,kind:"scout",y:pose.y-34,x:pose.x+10};
+    const ahead={...pose,kind:"scout",x:pose.x-48};
+    const options=mode==="offset"?[back]:mode==="forward"?[back,ahead,side]:[back,side];
+    const result=lead && frontierChoice(back,options,m,pose,c.now,q=>mode!=="blocked" || q!==side,lead,
+      undefined,mode==="threat"?[{...side,y:side.y-22}]:[],{track,offsetSteps:()=>[side]});
+    const yes=["mild","clear","no gain","offset"].includes(mode);
+    assert.equal(!!result?.frontier?.loopStart,yes,mode+" "+JSON.stringify(lead));
+    if (yes) {
+      assert.equal(result,side);
+      assert.equal(!!result.frontier.offset,mode==="offset");
+      assert.ok(result.frontier.circuit && result.frontier.retrace);
+      assert.equal(result.frontier.entrance,key);
+      c.goal=result;
+      observe(41);
+      assert.equal(aim()?.loopStart,undefined);
+      c.now=now+91000;
+      assert.equal(aim(),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});

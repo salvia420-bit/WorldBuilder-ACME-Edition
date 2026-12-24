@@ -20,7 +20,7 @@ import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
 import { encounters, levelEncounter } from "./player_encounters.js";
 import { challengeRange, challengeFor, canAssess, recoveryChallenge, recoveryInquiry, sameChallenge, stopChallenge, trialCeiling } from "./player_challenge.js";
-import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup } from "./player_field.js";
+import { closesOn, confirmHome, deferFrontier, detourRecall, drySearch, fieldPressure, frontierChoice, interruptedApproaches, newHome, occupyLandblock, onwardChoice, openHeading, outdoorSpan, peerGroup, projectedGap } from "./player_field.js";
 import { outdoorLanding, portalVisits } from "./player_visits.js";
 import { needsQuest, portalView, reportsContact } from "./player_portals.js";
 import { componentStudy, delayLesson, learned, lessonDrop, lessonFromPack, lessonInterest, lessonOffer, lessonReserve, lessonRoom, spellbook, studyWaits, waitingLesson } from "./player_book.js";
@@ -127,10 +127,13 @@ export function drivePlayer(c) {
     for (const p of threats) {
       if (p.kind!=="creature" || isEnvCellId(p.objCellId) || except && p.guid===except) continue;
       const [a,b]=xy(p), rx=a-x, ry=b-y;
-      if (!closesOn(dx,dy,rx,ry,clearance)) continue;
+      const gap=projectedGap(dx,dy,rx,ry);
+      if (!(gap<clearance)) continue;
       count++;
-      if (observation && (!observation.nearest || p.distance<observation.nearest.distance))
+      if (observation && (!observation.nearest || p.distance<observation.nearest.distance)) {
         observation.nearest=p;
+        observation.gap=gap;
+      }
     }
     return count;
   }
@@ -293,6 +296,8 @@ export function drivePlayer(c) {
       ...(streetFailure && {streetFailure}),
       ...(g.obstructions && {obstructions:g.obstructions}),
       ...(g.warning && {warning:g.warning}),
+      ...(g.walkMargin && {walkMargin:g.walkMargin}),
+      ...(g.waitedForLevel && {waitedForLevel:true}),
       ...(g.frontierDelay && {frontierDelay:g.frontierDelay}),
       ...(deferred && {deferred:true}),
       ...(deferred && g.streetPause),
@@ -781,6 +786,7 @@ export function drivePlayer(c) {
       if (kind==="shop") merchants.sight(pose,row);
       if (kind==="portal") noticePortal(pose,row);
       if (kind==="creature") {
+        if (!continuous || p.cellResolved===false) row.uncertainPosition=true;
         row.targetHp=targetHp;
         const level=h.TryGetCreatureLevel(guid,false);
         if (Number.isInteger(level) && level>0) {
@@ -2121,6 +2127,34 @@ export function drivePlayer(c) {
   let obstruction, trap;
   const fieldWalk=g=>g && plainWalk(g) && !g.guid && !g.outing && !g.streetStep && !g.departure &&
     !g.enter && !g.issued && isOutdoorCell(g.objCellId);
+  // A late sighting can clip the outside of the recovery buffer.
+  // Recheck the actual walking leg on each observation. This cannot
+  // select a new route, approach a target or raise the challenge limit.
+  function passingRoom(pose,g,{nearest:p,gap}) {
+    if (!(g.kind==="scout" && fieldWalk(g) && isFreeWalk(g) && !g.relief && !g.narrow &&
+        !g.closeGroup && !g.crowded && !g.frontier?.continuing && !g.frontier?.supplier &&
+        !g.frontier?.fieldReturn && !m.discovery.outing && !shop && !strongSight &&
+        c.lastPenalty>0 && c.lastPenalty<=5 && m.vitae===c.lastPenalty && m.lossAt==null &&
+        m.recoveringSince==null && !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) &&
+        pose.cellResolved!==false && p.guid && p.wcid && !p.avoid && !p.costly &&
+        !p.approaching && !p.uncertainPosition && p.pressureAt==null && p.at===c.now &&
+        !live.some(q=>q!==p && q.kind==="creature") &&
+        hp()>=.98 && stam()>=.8 && c.now-stableSince>=10000 && c.pack().kitUses>=6 &&
+        !study.hitAfter(c.now-10000,10000) && readPenalty()===c.lastPenalty)) return false;
+    if (!levelOf(p)) {
+      // Give an already submitted appraisal one observation to arrive
+      // while the actor is still outside the full margin plus a stride.
+      const [x,y]=xy(pose), [u,v]=xy(p);
+      if (g.waitedForLevel || seen.get(p.guid)?.askedAt!==c.now || !(Math.hypot(x-u,y-v)>=56)) return false;
+      g.waitedForLevel=true;
+      return true;
+    }
+    const margin=study.passingMargin(p);
+    if (!margin || !(gap>=margin)) return false;
+    g.walkMargin ??= {margin,level:levelOf(p),estimated:!p.level,
+      metres:Math.round(p.distance),projected:Math.floor(gap)};
+    return true;
+  }
   // A nearby unidentified creature need not be the one attacking.
   // During an ordinary walk, two distinct visible opponents beyond
   // even the highest trial level can make waiting for a hit costly.
@@ -3896,7 +3930,7 @@ export function drivePlayer(c) {
           !loading && !preparing && !provision.seeking() && !interested() && !returns.length &&
           c.lastPenalty<=5 && m.vitae===c.lastPenalty && interruptedWalks.retryCost(c.now,pose,m);
         const offsetSteps=freeChoice && entrance && !short &&
-          (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.advanceTurn) &&
+          (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.advanceTurn || entrance.loopStart>=0) &&
           !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
           first=>interruptedWalks.offsetSteps(c.now,pose,first,refine)?.filter(q=>
             fieldWalk(q) && !crossings(pose,q,live,48)) : undefined;
@@ -4486,11 +4520,12 @@ export function drivePlayer(c) {
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
       const observation={};
       const count=crossings(pose,step,hard,clearance,g.challenge && g.guid,observation);
-      if (count) {
+      if (count && !(count===1 && clearance===48 && passingRoom(pose,g,observation))) {
         // One bounded explanation for the stopped leg, even for a
         // sighting between samples or beyond the ordinary 48 m survey.
         const p=observation.nearest, level=levelOf(p);
         g.warning={count,wcid:p.wcid,metres:Math.round(p.distance),margin:clearance,
+          projected:Math.floor(observation.gap),
           source:p.level?"measured":p.estimate?"estimate":"unknown",level,vitae:c.lastPenalty,
           ...(level>1.2*m.level && {high:true}),
           ...(model.beyondRecovery(level) && {recovery:true}),

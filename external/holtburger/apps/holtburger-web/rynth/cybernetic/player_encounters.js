@@ -817,6 +817,24 @@ export function encounters(c,onAttack) {
       v[index.bouts]===v[index.paid] && !v[index.danger] && !v[index.health] &&
       !v[index.retreats] && !v[index.deaths] && !v[index.lost]);
   }
+  // A recovery ceiling governs voluntary fights. A scout already
+  // passing well outside combat range can use a separate margin.
+  function passingMargin(p) {
+    const enemy=p.level ?? p.estimate, level=c.stats?.level, known=m.types?.[p.wcid];
+    if (!(level>0 && Number.isSafeInteger(enemy) && enemy>0 && enemy<=1.2*level &&
+        known?.level===enemy && !known.variable)) return;
+    for (const mode of [2,4,8]) {
+      const row=db.profiles[keyOf(p.wcid,mode)];
+      if (!row || c.now-row.at>=6*STALE) continue;
+      const v=row.v;
+      if (!(row.at<=c.now && row.enemy===enemy && v?.length===fields.length) ||
+          v[index.retreats] || v[index.deaths] || v[index.lost] || v[index.danger] ||
+          v[index.health]>100*v[index.bouts]) return;
+    }
+    const mode=modeOf(h.GetCurrentCombatMode?.()) || modeOf(combat.mode);
+    if (p.level && mode && db.mode===mode && cheapWins(p.wcid,enemy,c.now-STALE)) return 30;
+    return p.level && enemy<=level ? 36 : 42;
+  }
   // A visible compass marker can give a free walk a direction. Price
   // only a familiar peer using the whole time spent fighting that type.
   // A level from another individual is never a combat appraisal.
@@ -1091,7 +1109,7 @@ export function encounters(c,onAttack) {
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
     checking,secondLook,measuredSize,sizeReport,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
-    finishReserve,inexpensiveDefence,cheapWins,paidPeer,repeatThreat,
+    finishReserve,inexpensiveDefence,cheapWins,passingMargin,paidPeer,repeatThreat,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

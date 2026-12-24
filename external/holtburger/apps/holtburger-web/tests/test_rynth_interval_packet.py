@@ -15,6 +15,25 @@ def totals(**extra):
 
 
 class ClosedEvidence(unittest.TestCase):
+    def test_clearance_counts_one_walk_and_keeps_details_local(self):
+        secret=dict(wcid=78674411,name='PRIVATE',level=77663333,metres=74115999,margin=48)
+        w=dict(secret,count=1,recovery=True)
+        stop=dict(kind='scout',outcome='unsafe',reason='hazard',warning=w)
+        rows=[stop,dict(stop,warning=dict(w,high=True)),dict(stop,warning=dict(w,count=2)),
+              dict(stop,warning=dict(w,recent=True),waitedForLevel=True),
+              dict(stop,warning=dict(w,costly=True),walkMargin=secret),
+              dict(stop,warning=dict(w,avoid=True)),dict(stop,warning=dict(w,depleted=True)),
+              dict(stop,reason='group',walkMargin=secret),dict(stop,kind='hunt'),
+              dict(kind='scout',outcome='success',waitedForLevel=True,walkMargin=secret),
+              dict(kind='scout',outcome='blocked',duration=2000,walkMargin=secret)]
+        stats=report.aggregate([('outcome',r) for r in rows],totals())
+        self.assertEqual((stats['walkWarnings'],stats['recoveryOnly']),(7,1))
+        self.assertEqual((stats['widePasses'],stats['passStops']),(4,1))
+        self.assertEqual((stats['waitedForLevel'],stats['waitStops']),(2,1))
+        output=json.dumps(report.packet([stats]))
+        for field in ('name','wcid','level','metres'):
+            self.assertNotIn(str(secret[field]),output)
+
     def test_lost_markers_and_detours_never_establish_a_binding(self):
         raw=dict(key='PRIVATE',guid=997777770,wcid=997777770,planned=997777770,range=997777770)
         trip=[('decision',dict(raw,kind='attune')),('outcome',dict(raw,kind='attune',outcome='lost',duration=2400))]

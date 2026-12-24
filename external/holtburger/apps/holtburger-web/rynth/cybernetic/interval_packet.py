@@ -52,6 +52,22 @@ def aggregate(events, totals):
         raise ValueError("incomplete observation time")
     counts = Counter()
     for kind, e in events:
+        if kind == 'outcome' and e.get('kind') in ('scout', 'revisit'):
+            # A late sighting and a terminal outcome can occur in
+            # different intervals. Count the closed walk once here.
+            w = e.get('warning')
+            stopped = e.get('outcome') == 'unsafe' and e.get('reason') == 'hazard'
+            if stopped and type(w) is dict:
+                counts['walkWarnings'] += 1
+                if (w.get('count') == 1 and w.get('recovery') is True and
+                        not any(w.get(k) for k in ('recent', 'high', 'avoid', 'costly', 'depleted'))):
+                    counts['recoveryOnly'] += 1
+            if type(e.get('walkMargin')) is dict:
+                counts['widePasses'] += 1
+                counts['passStops'] += int(stopped)
+            if e.get('waitedForLevel') is True:
+                counts['waitedForLevel'] += 1
+                counts['waitStops'] += int(stopped)
         if kind == 'sample':
             f = e.get('fieldContext') or {}
             counts['samples'] += 1
@@ -173,6 +189,7 @@ METRICS = frozenset('''
     samples occupied peers attacked critical locks ratedLocks nearLocks highLocks groupLocks
     allXp paid directXp bestXp escapes losses lostFleeing lostInGroup recentMagicAtLoss
     attuneLost attuneLostSec attuneBends attuneReacquired
+    walkWarnings recoveryOnly widePasses passStops waitedForLevel waitStops
     searchStarts searchEnds stalled stalledNoCheck inspections disabled restored contacts
     portalGoalArrivals indoorStarts portalSuccess portalUnsafe portalOtherEnd
     practiceInterrupted sessionStarts healSpentUnconfirmed
@@ -201,6 +218,9 @@ def packet(rows):
         'A charged unconfirmed heal spent a unit. Order and receipt counts are independent. '
         'AttuneLost counts walks ending on lost sight. AttuneLostSec overlaps active time. '
         'AttuneBends and attuneReacquired count sight changes. Only attuneConfirmed confirms a bind. '
+        'WalkWarnings are recorded safety stops. RecoveryOnly counts solitary stops solely from the recovery rule. '
+        'WidePasses and waitedForLevel count closed walks that used each allowance. PassStops and waitStops '
+        'are their overlapping subsets ending on a warning. No attack or successful passage is implied. '
         'Near/high locks use estimates at 80-120% or above 120% of player level. '
         'Paid counts direct rewards. BestXp is a single reward. Searches, issues and results can cross boundaries. '
         'Inspections, contacts, portal-goal arrival and indoor starts are distinct unpaired counts. '
@@ -225,6 +245,7 @@ QUESTIONS = {
         entry='Repeated searches close without an observed check or contact.',
         blocked='Repeated blocked objectives or a failed egress consume time.',
         sight='Repeated loss of a marker ends approaches before confirmation.',
+        clearance='Repeated walking interruptions with only a recovery warning recorded.',
         mix='Low return per reward and few near locks among rated locks.',
         action='A concentration of unconfirmed actions, beyond open boundary effects.',
         none='No clear regression, insufficient evidence or improved throughput.'),

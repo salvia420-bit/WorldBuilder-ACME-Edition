@@ -223,11 +223,14 @@ function outdoorWarnings(m,now) {
 
 // Relative coordinates keep the same test valid across cell boundaries.
 // A point behind us or exactly abeam can never prevent moving away.
-export function closesOn(dx,dy,rx,ry,clearance) {
+export function projectedGap(dx,dy,rx,ry) {
   const length2=dx*dx+dy*dy;
-  if (!(length2>0)) return false;
+  if (!(length2>0)) return Infinity;
   const t=Math.min(1,(dx*rx+dy*ry)/length2);
-  return t>0 && Math.hypot(rx-t*dx,ry-t*dy)<clearance;
+  return t>0 ? Math.hypot(rx-t*dx,ry-t*dy) : Infinity;
+}
+export function closesOn(dx,dy,rx,ry,clearance) {
+  return projectedGap(dx,dy,rx,ry)<clearance;
 }
 
 // A successful way in is evidence about which side of a pocket
@@ -1106,16 +1109,20 @@ function sightLine(m,x,y,now,lead,avoid,session,track) {
 // A barrier can also send the player round a triangle. Look only at
 // continuous movement after the last advance, payment or interruption.
 // A long straight leg and a small wobble at the destination do not count.
-function walkedCircuit(track,now,since,x,y) {
-  if (!(track?.length>=5 && since>=0 && now-since>=12000)) return false;
-  let px=x,py=y,time=now,length=0,far=0;
+function walkedCircuit(track,now,since,x,y,laps=1) {
+  if (!(track?.length>=5 && since>=0 && now-since>=12000*laps)) return false;
+  let px=x,py=y,time=now,end=now,length=0,far=0;
   for (let i=track.length-1;i>=0;i--) {
     const {at,xy:[a,b]}=track[i];
     const step=Math.hypot(a-px,b-py), gap=Math.hypot(x-a,y-b);
     if (!(at>=since && at<=time && time-at<=5000 && now-at<=60000 && step<=20)) break;
     length+=step;
     far=Math.max(far,gap);
-    if (now-at>=12000 && length>=72 && far>=32 && gap<=16) return true;
+    if (end-at>=12000 && length>=72 && far>=32 && gap<=16) {
+      if (--laps===0) return true;
+      end=at;
+      length=far=0;
+    }
     px=a;py=b;time=at;
   }
   return false;
@@ -1237,11 +1244,13 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   const before=gap(x,y);
   const elevation=!bend && !line && approachHeight(session,pose,x,y,lead,before);
   const bypass=!bend && !line && before>144 && pastStop(lead,x,y);
+  const twice=lead?.repeat && lead.loopStart>=0;
+  const since=twice ? lead.loopStart : lead?.circuitSince;
   const circuit=lead?.key && !bend && !line && !lead.transfer && !lead.continuing &&
     !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
     lead.bestGap>144 && lead.bestGap<=before+18 && before<=lead.bestGap+72 &&
-    lead.circuitSince>=0 && now-lead.circuitSince<=70000 &&
-    walkedCircuit(track,now,Math.max(lead.circuitSince,m.metrics?.lastXpMs || 0),x,y);
+    since>=0 && now-since<=70000 &&
+    walkedCircuit(track,now,Math.max(since,m.metrics?.lastXpMs || 0),x,y,twice?2:1);
   const glance=!lead && context.glance?.at===now && !threats.length && context.glance;
   const retry=!lead && !glance && intent?.mode==="explore" && !intent.returning && context.retry;
   let ordinary, top=-Infinity, price;
@@ -1351,16 +1360,16 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
-  if (circuit && (alternate!==choice || !choice && lead.advanceTurn) && !detail?.crossing) {
+  if (circuit && (alternate!==choice || !choice && (lead.advanceTurn || twice)) && !detail?.crossing) {
     const [u,v]=choice ? position(choice) : [x,y];
     if (!choice || gap(u,v)>=lead.bestGap-18 &&
-        track.some(p=>p.at>=lead.circuitSince && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
+        track.some(p=>p.at>=since && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
       // Two ordinary headings can point straight along the old path.
       // Check between them only if the ordinary side steps all failed.
       const from=choice || first;
       // Returning 50 metres along the same track can score as a large
       // gain even though the feet never passed the previous closest point.
-      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn) &&
+      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn || twice) &&
         from.kind==="scout" && !from.relief && !from.emptySearch && !from.departure && !from.streetStep &&
         offsetStep(from,false);
       if (refine) alternate=refine;
@@ -1368,6 +1377,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
         choice=alternate;
         detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
           changed:choice!==first,retrace:true,circuit:true,...(lead.resumed && {resumed:true}),
+          ...(twice && {loopStart:true}),
           ...(refine && {offset:true})};
       }
     }
