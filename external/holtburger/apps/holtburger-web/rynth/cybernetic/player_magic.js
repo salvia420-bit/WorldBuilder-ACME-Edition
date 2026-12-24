@@ -451,6 +451,7 @@ export function magicPractice(c,book,issue,request) {
   const db=m.magic ??= {spells:{},effects:{},tools:{},next:0};
   const travel=travelSpells(c,book,db);
   let inspectAfter=c.now+12000, modeAt=-Infinity, modeCount=0, desired, lastBlock;
+  let stowAt=-Infinity, stowSlots=0;
   const busy=()=>!!m.practice;
   const abort=reason=>{
     if (!m.practice) return;
@@ -545,7 +546,16 @@ export function magicPractice(c,book,issue,request) {
     const room=h.TryGetPackRoom?.();
     const slots=tool.equipMask?0:(old?1:0)+(companion?1:0)+(tool.containerId?1:0);
     if (slots>0 && (!(room?.freeItemSlots>=slots) || room.main?.free==null ||
-        room.main.free<slots && (!space(items,known,room) || !h.MoveItemToContainer))) return block("no-space");
+        room.main.free<slots && (!space(items,known,room) || !h.MoveItemToContainer))) {
+      // The ordinary pack manager can merge on this tick only. Do not
+      // reserve a spell or save an equipment change across the transfer.
+      if (rested && !care && !recalling && !choice.travel && room?.freeItemSlots>=slots &&
+          Number.isSafeInteger(room.main?.free) && room.main.free>=0 && room.main.free<slots) {
+        stowAt=c.now;
+        stowSlots=slots;
+      }
+      return block("no-space");
+    }
     if (!rested) {
       if (c.now<restAfter) return false;
       const stamina=c.stats?.vitals?.[3]?.current;
@@ -845,6 +855,7 @@ export function magicPractice(c,book,issue,request) {
     abort(ok?"confirmed":p.refused?"refused":"unconfirmed");
   }
   return {plan,replenish,step,busy,waiting,event,receipt,result,abort,travel,
+    needsMainSlot:main=>stowAt===c.now && Number.isSafeInteger(main) && main>=0 && main<stowSlots,
     first:(items,known)=>firstLesson(book,h,items,known,c.stats,db,c.now),
     needs:()=>practiceNeeds(db,book,c.stats,c.now)};
 }

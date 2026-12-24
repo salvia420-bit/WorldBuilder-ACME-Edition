@@ -350,12 +350,12 @@ export function discovery(c) {
   function targets(j) { return j.wanted.length || !j.lead ? j.wanted : [j.lead]; }
   // Unappraised sightings only survive in the current session and life.
   let glimpses={}, highApproach;
-  const missingRoutes=new Map();
+  const streetStops=new Map();
   const recentGlimpse=key=>glimpses[key] && c.now>=glimpses[key].at && c.now-glimpses[key].at<=1200000;
   function reset() {
     glimpses={};
     highApproach=undefined;
-    missingRoutes.clear();
+    streetStops.clear();
     portalBook.reset();
     picks.clear(); visits=new WeakMap(); recentKills.length=0; lastKill=lastDelivery=undefined;
     endSearch("interrupted");
@@ -708,15 +708,27 @@ export function discovery(c) {
   // about the shape of the building.
   const roomFacts=["wcid","flags","advertised","min","max","use","quest","requiresQuest","questTag","restrictionTag"];
   const sameRoomFacts=(a,b)=>b && roomFacts.every(f=>a[f]===b[f]);
-  function noteRoom(g) {
+  function noteRoom(g,walked=false) {
     const a=m.portalFacts?.[g.key];
-    if (!g.enter || !g.untried || g.issued || g.inRoom || g.moving || m.pending ||
+    if (!g.enter || !g.untried || g.issued || g.inRoom || !!g.moving!==walked || m.pending ||
         !g.wcid || !isEnvCellId(g.objCellId) || !portalView(g) || m.portals[g.key] ||
         a?.wcid!==g.wcid || a.advertised==null || a.flags==null ||
         g.key!=="portal:"+g.wcid+":"+tile(g)) return;
-    missingRoutes.delete(g.key);
-    if (missingRoutes.size>=8) missingRoutes.delete(missingRoutes.keys().next().value);
-    missingRoutes.set(g.key,{...pos(g),guid:g.guid,a,at:c.now});
+    // A street route can exist and still cost two unsuccessful detours.
+    // Keep that observation local and separate from a missing route.
+    if (walked) {
+      const here=host.snap.pose, p=host.TryGetObjectPosition?.(g.guid);
+      if (g.detours!==2 || g.region!=="outside" || g.approached || g.contactAt!=null ||
+          g.contactReported || g.errorCode!=null || g.fieldSurvey || m.portalDenials?.[g.key] ||
+          a.requiresQuest || a.quest || !(a.advertised>0 && a.at>=0 && a.at<=c.now && c.now-a.at<REVIEW_MS) ||
+          !here?.objCellId || isEnvCellId(here.objCellId) || here.cellResolved===false ||
+          p?.objCellId!==g.objCellId || host.TryGetObjectWcid?.(g.guid)!==g.wcid ||
+          !(distance(g,p)<1 && distance(here,p)<=48)) return;
+    }
+    streetStops.delete(g.key);
+    if (streetStops.size>=8) streetStops.delete(streetStops.keys().next().value);
+    streetStops.set(g.key,{...pos(g),guid:g.guid,a,at:c.now,walked});
+    if (walked) return;
     // Preserve only a confirmed failure at an observed room. Never
     // save the live handle, path, label or an inferred destination.
     if (!(g.guid>0 && a.at>=0 && a.at<=c.now && c.now-a.at<86400000 &&
@@ -754,15 +766,23 @@ export function discovery(c) {
     return 2/(2+count);
   }
   function repeatedRoom(key,p) {
-    if (missingRoutes.size<2 || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId)) return false;
+    if (streetStops.size<2 || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId)) return false;
     const a=m.portalFacts?.[key], view=portalView(p), here=host.snap.pose;
     if (!a?.wcid || a.advertised==null || a.flags==null || !view || !here?.objCellId ||
         here.cellResolved===false || isEnvCellId(here.objCellId) || !(distance(here,view)>144)) return false;
-    let first;
-    for (const [k,r] of missingRoutes) {
+    let first,stalled;
+    for (const [k,r] of streetStops) {
       if (k===key || c.now<r.at || c.now-r.at>=REVIEW_MS || r.a!==m.portalFacts[k] ||
           m.portals[k] || m.portalDenials?.[k] || !(distance(r,p)<=384) ||
           !sameRoomFacts(a,r.a)) continue;
+      if (r.walked) {
+        const place=m.places[k];
+        if ((r.objCellId>>>16)!==(p.objCellId>>>16) || place?.at!==r.at ||
+            place.outcome!=="blocked" || place.success || !place.failures) continue;
+        if (stalled && r.guid!==stalled.guid && distance(stalled,r)>=12) return true;
+        stalled ??= r;
+        continue;
+      }
       if (first && r.guid!==first.guid && distance(first,r)>=12) return true;
       first ??= r;
     }
@@ -1229,6 +1249,7 @@ export function discovery(c) {
     if (!g.region || g.learned || ["contact","interrupted","unsafe"].includes(result)) return;
     if (result==="blocked" && g.kind==="portal" && g.guid) {
       if (reason==="no street route") noteRoom(g);
+      else if (!reason && g.enter) noteRoom(g,true);
       else noteHeight(g,reason);
     }
     g.learned=true;

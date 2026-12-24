@@ -9,6 +9,7 @@ import { portalSpaceActive } from "../portal_gate.js";
 import { firstBlockingDisk } from "../portal_hazards.js";
 import { approach, clearCounter, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
 import { launchCount, recentFlights } from "./player_motion.js";
+import { physicsReport } from "./protocol_collision.js";
 import { distance, distanceToGoal, serviceWindow, tile, route, sidestep, raisedBarriers } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
@@ -1169,7 +1170,9 @@ export function drivePlayer(c) {
       const arms=weapons.summary(items,known);
       const risk=losses.policy(), reserve=portableReserve(items,known,risk), target=exposure(items,risk);
       const screening=losses.screening();
+      const physics=physicsReport(h.s);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
+        ...(physics && {physics}),
         ...(arms && {arms}),
         ...(reserve.size && {valuables:reserve.size}),
         ...(screening && {valuableFinds:screening}),
@@ -3068,7 +3071,16 @@ export function drivePlayer(c) {
           threat===nearby[0] && threat.level>0 && !m.types[threat.wcid]?.variable)
         escape.single={guid:threat.guid,wcid:threat.wcid,level:threat.level};
       follower=undefined;
-      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,cause,
+      // A health update can precede the first lock. Preserve its timing
+      // separately, without charging the new opponent for that damage.
+      let opening;
+      if (cause==="level" && fight?.start===c.now) {
+        const {incoming,lastDrop}=study.lastExchange();
+        const trial=range();
+        opening={company:company(locked),incoming,lastDrop,
+          ...(trial && {limit:trial.limit,assess:canAssess(trial,locked.wcid,levelOf(locked))})};
+      }
+      emit("retreat",{hp:hp(),stamina:stam(),probe:!!fight?.probe,cause,...(opening && {opening}),
         nearby:nearby.length,unknown:nearby.filter(p=>!levelOf(p)).length,
         higher:nearby.filter(p=>levelOf(p)>1.2*m.level).length,
         estimated:nearby.filter(p=>!p.level && p.estimate>0).length,
@@ -5398,13 +5410,28 @@ export function drivePlayer(c) {
     if (recovering && (main!==0 || !Number.isSafeInteger(free) || roomForDrops(free))) return false;
     stackAfter=c.now+15000;
     const reserve=lessonReserve(h,items,known,free,blocked,scrolls);
-    const forMaterials=free>reserve && main<=8 && items.some(i=>i.containerId===0 && partialStack(i)) &&
+    const forPractice=free>reserve && practice.needsMainSlot(main);
+    const forMaterials=!forPractice && free>reserve && main<=8 && items.some(i=>i.containerId===0 && partialStack(i)) &&
       balance(h,items,0)>0 && materials.needsMainSlot(c.now,items,pack);
-    inspectStacksUntil=reserve>12 || forMaterials ? stackAfter:0;
+    const mainOnly=forPractice || forMaterials;
+    inspectStacksUntil=reserve>12 || mainOnly ? stackAfter:0;
     const active=model.active();
-    const order=stackPlan(items,known,free,
-      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked,forMaterials?free:reserve);
-    if (!order || forMaterials && !items.some(i=>i.guid===order.src && i.containerId===0)) return false;
+    // The next survey can coincide with the inspection deadline and
+    // discard a still-visible reply. Re-read cached stack appraisals on
+    // demand. Only the normal survey can request a missing appraisal.
+    let checked=known;
+    if (free>12 && (mainOnly || free<=reserve)) {
+      for (const i of items) if (partialStack(i) && !known.has(i.guid)) {
+        const row=inspectCarried(i);
+        if (!row) continue;
+        if (checked===known) checked=new Map(known);
+        checked.set(i.guid,row);
+      }
+    }
+    const order=stackPlan(items,checked,free,
+      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked,mainOnly?free:reserve);
+    if (!order || mainOnly && !items.some(i=>i.guid===order.src && i.containerId===0)) return false;
+    if (forPractice) order.forPractice=true;
     if (forMaterials) order.forMaterials=true;
     issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
     return true;

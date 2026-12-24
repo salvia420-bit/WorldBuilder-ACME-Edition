@@ -21953,6 +21953,51 @@ fn drain_pending_setup_part_dims_into(world: &mut holtburger_world::WorldState) 
     })
 }
 
+/// Stage the same physical metadata whether or not this client renders.
+/// The combat dimensions (CPartArray, acclient.c:325382-325391) are the
+/// raw radius and height. The transition uses the actual primitives, even
+/// when both lists are empty. Its radius fallback is a separate quantity.
+#[cfg(target_arch = "wasm32")]
+fn record_setup_physics_pending(setup_id: u32, setup: &holtburger_dat::file_type::SetupModel) {
+    if let Some(r) = setup_collision_radius(setup) {
+        record_setup_radius_pending(setup_id, r);
+    }
+    record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
+    record_setup_shapes_pending(setup_id, setup);
+}
+
+/// Prime movement for a visible spawn without requesting its graphics,
+/// animation, textures or surfaces. Tick movement drains the staged data.
+/// Missing or invalid models leave the ordinary collision fallback intact.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = cacheEntityPhysics)]
+pub async fn cache_entity_physics(setup_id: u32) -> Result<bool, JsValue> {
+    use holtburger_dat::{file_type::SetupModel, ResourceKey, ResourceSource};
+    if setup_id >> 24 != 0x02 {
+        return Ok(false);
+    }
+    let source = global_source::global_source();
+    let initial = [ResourceKey::new("eor/portal", setup_id)];
+    prefetch::ensure_walk_prefetched(&source, &initial, |s| {
+        let _ = s.get_file_by_key(ResourceKey::new("eor/portal", setup_id));
+    })
+    .await?;
+    let Ok(bytes) = source
+        .as_ref()
+        .get_file_by_key(ResourceKey::new("eor/portal", setup_id))
+    else {
+        return Ok(false);
+    };
+    let Ok(setup) = SetupModel::unpack(&mut std::io::Cursor::new(&bytes)) else {
+        return Ok(false);
+    };
+    if setup.id != setup_id {
+        return Ok(false);
+    }
+    record_setup_physics_pending(setup_id, &setup);
+    Ok(true)
+}
+
 /// Compute the collision radius for a SetupModel, mirroring ACE's
 /// `PhysicsObj.GetPhysicsRadius`. Returns `None` when the setup has
 /// no cyl-sphere, no sphere, and a zero `.radius` field (treat as
@@ -28842,19 +28887,7 @@ pub async fn fetch_entity_model_render(
             if let Ok(setup) = holtburger_dat::file_type::SetupModel::unpack(
                 &mut std::io::Cursor::new(&bytes),
             ) {
-                if let Some(r) = setup_collision_radius(&setup) {
-                    record_setup_radius_pending(setup_id, r);
-                }
-                // COMBAT-RADII (2026-07-28): the SAME parse also yields
-                // the RAW CSetup `(radius, height)` pair retail's
-                // `CPartArray::GetRadius`/`GetHeight` scale by `scale.z`
-                // (acclient.c:325382-325391) — a DIFFERENT quantity from
-                // the cyl-sphere cascade above (ACE keeps the same split:
-                // `PartArray.GetRadius()` vs
-                // `PhysicsObj.GetPhysicsRadius()`). Staged alongside, so
-                // one SetupModel fetch feeds both caches.
-                record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
-                record_setup_shapes_pending(setup_id, &setup);
+                record_setup_physics_pending(setup_id, &setup);
             }
         }
     }
@@ -30780,11 +30813,7 @@ pub async fn fetch_entity_animation_keyframes(
     let walk_setup = as_walk_fn(move |s: &dyn ResourceSource| {
         if let Some(setup) = walk_animation_model_records(s, setup_id, &mc_for_walk, &tc_for_walk) {
             // Keep the live physics metadata on both the single and batch paths.
-            if let Some(r) = setup_collision_radius(&setup) {
-                record_setup_radius_pending(setup_id, r);
-            }
-            record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
-            record_setup_shapes_pending(setup_id, &setup);
+            record_setup_physics_pending(setup_id, &setup);
             let _ = try_resolve_cycle_frames(s, &setup, mt_override, stance, motion_command);
             if from_motion_command != 0 {
                 let _ = try_resolve_link_frames(
@@ -31186,11 +31215,7 @@ pub async fn fetch_entity_animation_keyframes_batch(
             // round resolves them in one shared HTTP batch.
             for &setup_id in &setups_for_walk {
                 if let Some(setup) = walk_animation_model_records(s, setup_id, &[], &[]) {
-                    if let Some(r) = setup_collision_radius(&setup) {
-                        record_setup_radius_pending(setup_id, r);
-                    }
-                    record_setup_part_dims_pending(setup_id, setup.radius, setup.height);
-                    record_setup_shapes_pending(setup_id, &setup);
+                    record_setup_physics_pending(setup_id, &setup);
                     // Warm the default cycle for subsequent commands.
                     let _ = try_resolve_cycle_frames(s, &setup, None, 0, 0);
                 }

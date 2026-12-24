@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { collisionCell, collisionWindow } from "../rynth/cybernetic/protocol_collision.js";
+import { collisionCell, collisionWindow, entityCollision, physicsReport } from "../rynth/cybernetic/protocol_collision.js";
 
 // The web loader installs browser hooks. This suite runs in its own process.
 globalThis.location={search:""};
@@ -107,3 +107,108 @@ for (const hold of ["none","cell","building"]) {
     for (const k of ["static","scenery"]) assert.equal(count(k),hold==="building"?1:2,k);
   });
 }
+
+function visibleShape(guid,model=guid) {
+  return {kind:1,guid,modelId:0x02000000+model,landblockId:0x20180001,
+    physicsTranslucency:0,x:21,y:31,z:2};
+}
+
+test("only visible positioned spawns request setups and no borrowed update survives the tick",async()=>{
+  const got=[],h={},q=entityCollision(h,m=>{got.push(m);return true;});
+  const spawn=visibleShape(1);
+  for (const patch of [{kind:0},{kind:3},{kind:4},{guid:0},{guid:NaN},{landblockId:0},
+    {landblockId:0x10110000},{modelId:0x01000001},{physicsTranslucency:1},
+    {physicsTranslucency:NaN},{physicsTranslucency:-1},{x:NaN},{z:Infinity}])
+    q.observe({...spawn,...patch});
+  await q.pump(0);
+  assert.deepEqual(got,[]);
+  assert.equal(physicsReport(h),undefined);
+  const update=Proxy.revocable(spawn,{});
+  q.observe(update.proxy);
+  update.revoke();
+  await q.pump(250);
+  assert.deepEqual(got,[spawn.modelId]);
+  assert.equal(physicsReport({}),undefined);
+  assert.deepEqual(physicsReport(h),{loaded:1,failed:0});
+  assert.equal(physicsReport(h),undefined);
+  const old=entityCollision({},undefined);
+  old.observe(spawn);
+  await old.pump(500);
+});
+
+test("loading is serial, coalesces visible duplicates and preserves a newer model across a late result",async()=>{
+  let finish;
+  const got=[],h={},q=entityCollision(h,m=>{
+    got.push(m);
+    return got.length===1?new Promise(r=>{finish=r;}):true;
+  });
+  const a=visibleShape(1),b=visibleShape(2),c=visibleShape(3);
+  q.observe(a);
+  q.observe(b);
+  q.observe({kind:2,guid:b.guid});
+  q.observe(visibleShape(4));
+  q.observe({...visibleShape(4),physicsTranslucency:1});
+  q.observe(visibleShape(5,a.guid));
+  q.observe({kind:2,guid:a.guid});
+  const wait=q.pump(0);
+  q.observe(visibleShape(5,c.guid));
+  q.observe(visibleShape(6,a.guid));
+  assert.equal(q.pump(200),undefined);
+  assert.deepEqual(got,[a.modelId]);
+  finish(true);
+  await wait;
+  q.observe(a);
+  await q.pump(250);
+  q.observe(b);
+  assert.equal(q.pump(300),undefined);
+  await q.pump(375);
+  await q.pump(600);
+  assert.deepEqual(got,[a.modelId,c.modelId,b.modelId]);
+  assert.deepEqual(physicsReport(h),{loaded:3,failed:0});
+});
+
+test("missing setup keeps fallback and retries once while present without starving later work",async()=>{
+  const got=[],h={},q=entityCollision(h,m=>{
+    got.push(m);
+    if (got.length===1) throw Error("late");
+    if (got.length===3) return Promise.reject(Error("offline"));
+    return got.length===2;
+  });
+  const a=visibleShape(1),b=visibleShape(2);
+  q.observe(a); q.observe(b);
+  await q.pump(0);
+  await q.pump(130);
+  await q.pump(500);
+  assert.deepEqual(got,[a.modelId,b.modelId]);
+  await q.pump(30000);
+  await q.pump(61000);
+  assert.deepEqual(got,[a.modelId,b.modelId,a.modelId]);
+  q.observe(a);
+  await q.pump(62000);
+  q.observe({kind:2,guid:1});
+  await q.pump(93000);
+  assert.deepEqual(physicsReport(h),{loaded:1,failed:3});
+});
+
+test("spawn bursts bound outstanding work and the cache resets on reconnect",async()=>{
+  const got=[],load=m=>{got.push(m);return true;};
+  const q=entityCollision({},load);
+  for (let i=1;i<=200;i++) q.observe(visibleShape(i));
+  for (let i=1;i<=201;i++) await q.pump(i*150);
+  assert.equal(got.length,128);
+  assert.equal(got[0],visibleShape(73).modelId);
+  for (let i=201;i<=585;i++) {
+    q.observe(visibleShape(i));
+    await q.pump(1000+i*150);
+  }
+  q.observe(visibleShape(73));
+  q.observe(visibleShape(585));
+  await q.pump(90000);
+  await q.pump(91000);
+  assert.equal(got.length,514);
+  assert.equal(got.at(-1),visibleShape(73).modelId);
+  const fresh=entityCollision({},load);
+  fresh.observe(visibleShape(585));
+  await fresh.pump(0);
+  assert.equal(got.length,515);
+});

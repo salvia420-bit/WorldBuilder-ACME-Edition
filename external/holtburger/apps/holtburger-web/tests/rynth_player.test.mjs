@@ -35847,7 +35847,7 @@ test("a witnessed emergency return can help at a second distant obstruction once
 });
 
 test("a live ingredient shortfall can free a main slot by merging without spending money",async t=>{
-  for (const mode of ["short","exact","enough","part held","all held","untrained","no skill","no spell",
+  for (const mode of ["short","exact","coins","unidentified","enough","part held","all held","untrained","no skill","no spell",
       "ambiguous","side only","threat","no capacity","no vendor support","unsupported","unclear main","empty purse"]) {
     const {r,held,rows,h,m,step,calls}=await spellStall(t,mode==="untrained"?"no training":"unknown");
     delete rows[81];
@@ -35866,14 +35866,163 @@ test("a live ingredient shortfall can free a main slot by merging without spendi
     const stack=(guid,containerId)=>({guid,wcid:997,itemType:32,name:"Test",stackSize:3,
       equipMask:0,flags:2,containerId,maxStackSize:mode==="no capacity"?5:20});
     held.push(stack(300,mode==="side only"?7:0),stack(301,8));
+    if (mode==="coins" || mode==="unidentified") {
+      for (const i of held.slice(-2)) Object.assign(i,{wcid:312,itemType:64,value:3});
+      const inspect=h.TryGetObjectAppraisal;
+      h.TryGetObjectAppraisal=g=>mode==="unidentified" && g===301?null:inspect(g);
+    }
     h.MergeStacks=(src,dst,n)=>!!calls.push(["merge",src,dst,n]);
     step(30001000);
-    const expect=mode==="short" || mode==="exact";
+    const expect=mode==="short" || mode==="exact" || mode==="coins";
     assert.deepEqual(calls.filter(a=>a[0]==="merge"),expect?[["merge",300,301,3]]:[],mode);
     if (expect) {
       assert.equal(m.pending?.kind,"merge",mode);
       assert.equal(m.pending.forMaterials,true,mode);
       assert.equal(calls.length,1,mode);
     }
+  }
+});
+
+test("two stalled street approaches delay a distant walk to a matching room in the same landblock",()=>{
+  for (const mode of ["pair","one","different witness","timeout","busy","lost","shifted","one turn","used",
+      "near","other area","new life","same door","same room","entered","contact","different flag","changed",
+      "late","reappraised","earned","changed outcome","denial","quest","unstable","moved inside","no viewpoint"]) {
+    const {h,c,step,memory:m,calls,record,now,events}=searchField(0,mode==="near"?112:590);
+    const model=c.interactions.model, before=h.snap.pose;
+    const room=(record.objCellId>>>16)*65536+0x123;
+    const key="portal:371:"+room, p={...record,objCellId:room,x:record.x+15,viewpoint:{...record}};
+    const facts={wcid:371,flags:1,advertised:827,min:1,at:now-60000};
+    m.discovery.openings={[key]:p};
+    m.portalFacts={[key]:facts};
+    for (let i=1;i<=2;i++) {
+      if (mode==="one" && i===2) break;
+      const objCellId=room+(mode==="same room"?1:i)+(mode==="other area" && i===2?65536:0);
+      const other="portal:371:"+objCellId;
+      c.now=now-(mode==="late" && i===1?1290000:(3-i)*30000);
+      const a=m.portalFacts[other]={...facts,at:c.now};
+      const g={...p,region:"outside",fromTile:"a",kind:"portal",key:other,untried:true,enter:true,
+        start:c.now-21000,moving:true,detours:2,objCellId,wcid:371,guid:mode==="same door"?10:10+i,x:record.x+24*i};
+      h.snap.pose={...record,x:g.x-7};
+      h.TryGetObjectWcid=()=>371;
+      h.TryGetObjectPosition=()=>g;
+      if (i===2) {
+        if (mode==="busy") m.pending={kind:"use"};
+        if (mode==="lost") h.TryGetObjectPosition=()=>undefined;
+        if (mode==="shifted") h.TryGetObjectPosition=()=>({...g,x:g.x+6});
+        if (mode==="one turn") g.detours=1;
+        if (mode==="used") g.issued=true;
+        if (mode==="entered") g.inRoom=true;
+        if (mode==="contact") g.contactAt=c.now;
+        if (mode==="unstable") h.snap.pose.cellResolved=false;
+        if (mode==="moved inside") h.snap.pose.objCellId=room;
+        if (mode==="no viewpoint") delete g.viewpoint;
+        if (mode==="different witness") g.moving=false;
+        if (mode==="quest") a.requiresQuest=true;
+      }
+      model.outcome(g,mode==="timeout" && i===2?"timeout":"blocked",
+        mode==="different witness" && i===2?"no street route":undefined);
+      m.pending=null;
+      m.places[other]={at:c.now,failures:1,success:0,outcome:"blocked"};
+      if (i===2) {
+        if (mode==="changed outcome") m.places[other].outcome="lost";
+        if (mode==="earned") m.portals[other]={wcid:371};
+        if (mode==="denial") (m.portalDenials ??= {})[other]={at:c.now};
+        if (mode==="reappraised") m.portalFacts[other]={...a,at:c.now+1};
+      }
+    }
+    if (mode==="different flag") facts.flags++;
+    if (mode==="changed") facts.advertised++;
+    if (mode==="new life") model.reset();
+    c.now=now;
+    h.snap.pose=before;
+    h.TryGetObjectPosition=()=>undefined;
+    assert.equal(model.eligibleOpening(key,{...p,guid:99}),true,mode);
+    assert.equal(model.eligibleOpening(key,p),mode!=="pair",mode);
+    if (mode==="pair") {
+      step(now);
+      assert.ok(!events.some(e=>e.type==="entrance-search"));
+      assert.ok(!m.portalDenials?.[key] && !m.portals[key] && !m.places[key] && !m.discovery.streetMiss);
+      c.now+=1290000;
+      assert.equal(model.eligibleOpening(key,p),true);
+    }
+    assert.deepEqual(calls,[],mode);
+    c.detach();
+  }
+});
+
+test("a spell tool blocked by the main pack can use one ordinary merge before a fresh assessment",()=>{
+  for (const mode of ["needed","enough","unknown","unready","protected","side","threat","missing room",
+      "unsupported","stale","wait for receipt","resting"]) {
+    const {h,c,step,inventory,rows,events,memory:m,calls}=quietCare();
+    c.stats.vitals[3].current=mode==="resting"?65:100;
+    m.magic.spells={};m.level=c.stats.level;
+    Object.assign(inventory[0],{equipMask:0,containerId:7});
+    if (mode==="unready") inventory[0].validLocations=0;
+    const make=(guid,stackSize)=>({guid,stackSize,name:"Test",wcid:182,itemType:64,maxStackSize:20,
+      containerId:mode==="side"?7:0,equipMask:0,flags:2});
+    inventory.push(make(300,3),make(301,14));
+    if (mode==="protected") inventory.at(-1).attuned=true;
+    if (mode==="threat") rows[77]={flags:20,wcid:9191,distance:19,level:12};
+    let main=mode==="missing room"?undefined:mode==="enough"?1:0;
+    Object.assign(h,{TryGetSelfEnchantments:()=>[],TryGetKnownSpells:()=>mode==="unknown"?[]:[8732],
+      TryGetSpellRecord:id=>({id,isBeneficial:true,isSelfTargeted:true,category:id+1,power:17,
+        school:4,metaSpellType:1,duration:500,baseMana:7,components:[]}),
+      TryGetObjectAppraisal:guid=>({guid,identifySuccess:true,properties:{ints:{}}}),
+      TryGetPackRoom:()=>({freeItemSlots:17,main:{free:main}}),
+      MergeStacks:(src,dst,n)=>!!calls.push(["merge",src,dst,n])});
+    if (mode==="stale" || mode==="unsupported") delete h.MergeStacks;
+    step(20000);
+    if (mode==="stale") {
+      h.MergeStacks=()=>!!calls.push(["stale"]);
+      step(20500);
+      assert.ok(!calls.some(a=>a[0]==="stale"));
+    }
+    const needed=mode==="needed" || mode==="wait for receipt";
+    if (needed) assert.ok(events.some(e=>e.type==="practice-deferred" && e.reason==="no-space"),mode);
+    assert.deepEqual(calls.filter(a=>a[0]==="merge"),needed?[["merge",300,301,3]]:[],mode);
+    if (needed) {
+      assert.equal(m.pending?.forPractice,true);
+      assert.equal(m.practice,undefined);
+      inventory.splice(inventory.findIndex(i=>i.guid===300),1);
+      main=1;
+      if (mode==="needed") inventory.at(-1).stackSize=17;
+      step(20800);
+      if (mode==="needed") {
+        assert.equal(m.metrics.merges,1);
+        if (c.goal) c.finish("interrupted");
+        step(31500);
+        assert.ok(events.some(e=>e.type==="practice-start" && e.slots===1 && e.spell===8732));
+      } else assert.equal(m.pending?.kind,"merge");
+      assert.equal(calls.length,1);
+    }
+    c.detach();
+  }
+});
+
+test("an immediate level withdrawal distinguishes recent injuries from the new exchange",()=>{
+  for (const mode of ["recent","older","quiet","second"]) {
+    const actor={flags:20,wcid:4109,level:63,distance:4};
+    const f=scene({13:actor,...(mode==="second" && {14:{flags:20,wcid:4200,level:8,distance:16}})});
+    const {c,combat,events,memory:m,tick}=f;
+    m.level=c.stats.level=32;
+    tick(100000);
+    if (mode!=="quiet") {
+      c.encounters.event({kind:K.CHAT_RECEIVED,u32b:7,text:"Unmatched burns you for 9 points with heat."});
+      c.encounters.event({kind:K.VITAL_HEALTH,f32:100,u32:91,u32b:100});
+      c.stats.vitals[1].current=91;
+    }
+    combat.locked=13;
+    combat.attacker=13;
+    c.now=100000+(mode==="older"?6500:500);
+    c.observe({continuous:true});
+    const stop=events.find(e=>e.type==="retreat");
+    assert.equal(stop?.cause,"level",mode);
+    assert.equal(stop.exchange.taken,0,mode);
+    assert.equal(stop.opening.company,mode==="second",mode);
+    const recent=mode==="recent" || mode==="second";
+    assert.deepEqual(stop.opening.lastDrop,recent?{before:100,after:91,agoMs:500}:undefined,mode);
+    assert.deepEqual(stop.opening.incoming,recent?[{mode:"magic",outcome:"hit",damage:9,agoMs:500}]:undefined,mode);
+    assert.ok(!JSON.stringify(stop).includes("Unmatched"));
+    c.detach();
   }
 });

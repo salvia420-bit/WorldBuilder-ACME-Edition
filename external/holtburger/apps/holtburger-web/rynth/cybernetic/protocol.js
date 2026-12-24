@@ -4,7 +4,7 @@ import * as wasm from "../../pkg/holtburger_web.js";
 import { createLandblockStream } from "../../app/landblock_stream.js";
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { motion } from "./player_motion.js";
-import { collisionCell, collisionWindow } from "./protocol_collision.js";
+import { collisionCell, collisionWindow, entityCollision } from "./protocol_collision.js";
 import { bindSpellDisplay } from "../webhost.js";
 import { getEffectiveSpellFormula } from "../../ui/ac_spell_formula.js";
 
@@ -25,6 +25,7 @@ export async function connect(account, password, {bridge, host, port}) {
   window.__bootState = "char-list-ready";
   const stream = createLandblockStream({ ...wasm, __hbWasmNs: wasm, METERS_PER_LANDBLOCK: 192, entityMap: new Map() });
   const retain=collisionWindow(wasm.enqueueClearLandblockCollision, window.__onLandblockEvicted);
+  const objects=entityCollision(h,wasm.cacheEntityPhysics);
   let region, retry = 0;
   function pump() {
     for (const event of h.poll_events()) {
@@ -34,8 +35,9 @@ export async function connect(account, password, {bridge, host, port}) {
       } finally { event.free(); }
     }
     for (const update of h.pollEntityUpdates()) {
-      try { motion(h,update); } finally { update.free(); }
+      try { motion(h,update); objects.observe(update); } finally { update.free(); }
     }
+    objects.pump();
     h.tickMovement();
     const cell = collisionCell(h);
     if (!cell || (cell >>> 16 === region && performance.now() < retry)) return;
