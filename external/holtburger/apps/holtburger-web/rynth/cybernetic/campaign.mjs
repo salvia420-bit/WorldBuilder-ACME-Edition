@@ -12,7 +12,7 @@ import { finishPlayerLogout } from "./player_logout.js";
 import supervisor from "../supervisor.cjs";
 import { Store, createCampaign, checkpointInterval } from "./store.mjs";
 import { evaluate, switchbacks } from "./evaluate.mjs";
-import { openViewer, browserOptions } from "./watch.mjs";
+import { openViewer, browserOptions, browserReserve, awaitHost } from "./watch.mjs";
 import { watchStats } from "./watch_stats.mjs";
 const { positionals: [command, ...ids], values } = parseArgs({ allowPositionals: true, options: {
   minutes: { type: "string", default: "10" },
@@ -238,7 +238,18 @@ async function run(store, player) {
     while (!done()) {
       let page, watchdog, phase="launch", orderly=false;
       try {
-        if (!browser?.isConnected()) browser = await chromium.launch(browserOptions(render, values.headed, values.focus, values.wire));
+        const preparing = values.protocol && process.env.PLAYER_SUPERVISOR && existsSync("/relay/prepare");
+        if (!browser?.isConnected()) {
+          if (preparing && !browserReserve(readFileSync("/proc/meminfo", "utf8"))) {
+            console.warn("Browser launch held for RAM reserve");
+            break;
+          }
+          browser = await chromium.launch(browserOptions(render, values.headed, values.focus, values.wire));
+        }
+        if (preparing) {
+          phase = "host";
+          if (!await awaitHost(() => existsSync("/relay/ready"), done, sleep)) break;
+        }
         page = await browser.newPage({ serviceWorkers: "block", viewport });
         if (values.focus) await page.bringToFront();
         phase="enter";

@@ -84,7 +84,7 @@ def main():
     if not any(roots()):
         log('Waiting for matching client assets')
         return
-    db=ace=client=None
+    db=ace=client=owner=None
     try:
         db=database.start()
         database.ready(db)
@@ -92,25 +92,43 @@ def main():
         check_private()
         logfile=R/'logs/ace.log'
         offset=logfile.stat().st_size if logfile.exists() else 0
+        # The lab and its client are one admitted campaign. Under pressure
+        # prepare an empty browser while the server loads, with the full
+        # launch reserve still required by both. Login waits for readiness.
+        sample=guard.sample()
+        if STOP or PAUSE.exists() or guard.reason(sample): return
+        early=sample['available']<guard.OPTIONAL_MIB and not (R/'wire.enabled').exists()
         ace=start_server()
+        owner,child_link=socket.socketpair()
+        def supervise(option):
+            with child_link:
+                fd=child_link.fileno()
+                return sp.Popen([sys.executable,'-u',R/'supervise.py',option,str(fd)],pass_fds=(fd,))
+        if early:
+            client=supervise('--prepare-host-fd')
         with logfile.open('rb') as startup:
             startup.seek(offset)
             for _ in range(180):
                 if ace.poll()!=None: raise RuntimeError('ACE startup failed')
                 if b'Registering ModManager commands' in startup.read(256*1024): break
-                if STOP or PAUSE.exists(): return
+                if STOP or PAUSE.exists() or early and client.poll()!=None: return
                 time.sleep(1)
             else: raise RuntimeError('ACE startup timeout')
-        if STOP or PAUSE.exists() or guard.reason(guard.sample()): return
-        owner,child_link=socket.socketpair()
+        if STOP or PAUSE.exists() or guard.reason(guard.sample(),playing=early): return
+        if early:
+            if client.poll()!=None: return
+            try: owner.sendall(b'R')
+            except OSError: return
+        else:
+            client=supervise('--release-host-fd')
+        # Send EOF before waiting for the supervisor to finish its archive.
         with owner:
-            with child_link:
-                fd=child_link.fileno()
-                client=sp.Popen([sys.executable,'-u',R/'supervise.py','--release-host-fd',str(fd)],
-                                pass_fds=(fd,))
             await_logout(owner,client,db,ace)
         if client.wait(timeout=150): raise RuntimeError('Player closed with error')
     finally:
+        if owner is not None:
+            owner.close()
+            child_link.close()
         finish(client,wait=120)
         finish(ace,b'shutdown\n',90)
         try:

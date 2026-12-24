@@ -15,6 +15,19 @@ import workload_priority as wp
 
 
 class LaunchTests(unittest.TestCase):
+    def test_index_builds_share_the_heavy_slot_but_lookups_do_not(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(g, "PROC", Path(folder)):
+            p = Path(folder) / str(os.getpid()+1)
+            p.mkdir()
+            for name in ("updatedb", "updatedb.plocat", "updatedb.plocate", "plocate-build", "cargo",
+                         "plocate", "locate", "unrelated"):
+                with self.subTest(name=name):
+                    (p / "comm").write_text(name + "\n")
+                    expected = name not in ("plocate", "locate", "unrelated")
+                    self.assertEqual(g.competing_job(), expected)
+            (p / "comm").unlink()
+            self.assertFalse(g.competing_job())
+
     def test_only_protocol_changes_the_javascript_heap_preferences(self):
         original = dict(PLAYER_ID="test", PLAYER_MINUTES="360", PATH="/node/bin")
         for mode in ("protocol", "wire"):

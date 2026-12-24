@@ -186,6 +186,10 @@ def competing_job():
             continue
         try:
             name = (path / 'comm').read_text().strip()
+            # The system file indexer can occupy the same reserve as a
+            # browser. Linux truncates updatedb.plocate in /proc/PID/comm.
+            if name in ('updatedb', 'updatedb.plocat', 'updatedb.plocate', 'plocate-build'):
+                return True
             if name in ('cargo', 'rustc', 'wasm-pack', 'wasm-opt', 'chrome-headless', 'headless_shell'):
                 return True
             if name not in ('node', 'nodejs', 'dotnet', 'chrome', 'chromium'):
@@ -315,7 +319,7 @@ def status():
     import workload_priority
     result = dict(priorities=workload_priority.scan(), buildCap=capped(BUILD), reviewCap=capped(LIGHT), reviewReady=optional_ok())
     try:
-        result.update(sample(), heavyBusy=busy(), cooldownSeconds=cooling(),
+        result.update(sample(), heavyBusy=busy() or competing_job(), cooldownSeconds=cooling(),
                       lastStop=last_trip()[1], paused=(ROOT / 'paused').exists())
         result['reservesMiB'] = dict(start=START_MIB, playing=reserve(result, playing=True),
                                      normalPlay=PLAY_MIB, logout=LOGOUT_MIB, optional=OPTIONAL_MIB,

@@ -82,9 +82,20 @@ def paused():
     try: return bool(db.execute('select paused from campaign').fetchone()[0])
     finally: db.close()
 
+def host_ready(fd,bot):
+    """Read a single local readiness byte without consuming the logout link."""
+    with socket.socket(fileno=os.dup(fd)) as host_link:
+        host_link.settimeout(.5)
+        until=time.monotonic()+190
+        while bot.poll() is None and time.monotonic()<until:
+            if resources(playing=True): return False
+            try: return host_link.recv(1)==b'R'
+            except socket.timeout: continue
+    return False
+
 def release_host(args):
     """Only the optional lab inherits a one-byte shutdown channel."""
-    if len(args)!=2 or args[0]!='--release-host-fd':
+    if len(args)!=2 or args[0] not in ('--release-host-fd','--prepare-host-fd'):
         return
     try:
         with socket.socket(fileno=int(args[1])) as link:
@@ -104,6 +115,7 @@ def main():
         return
     reason=resources()
     if reason: log(reason); return
+    staged=len(sys.argv)==3 and sys.argv[1]=='--prepare-host-fd'
     web=bridge=bot=relay=None
     cfg=json.loads((R/'player.json').read_text())
     if cfg['bridge']!='ws://127.0.0.1:18080/': raise RuntimeError('Bridge port mismatch')
@@ -116,7 +128,7 @@ def main():
     try:
         bridge=child([HB/'target/release/holtburger-wsbridge','--listen','127.0.0.1:18080','--allow-target',f'{host}:{port}:{port+1}','--max-conns','2'],'bridge')
         web=child([sys.executable,R/'web.py'],'web')
-        time.sleep(2)
+        time.sleep(.25 if staged else 2)
         companions=[bridge,web]
         if any(p.poll()!=None for p in companions): raise RuntimeError('Port occupied or local service failed')
         reason=resources()
@@ -137,8 +149,18 @@ def main():
             if (Path(folder.name)/'18765').is_socket(): break
             time.sleep(.1)
         else: raise RuntimeError("Player relay failed")
+        if staged:
+            if wire: raise RuntimeError('Cannot prepare a publisher')
+            (Path(folder.name)/'prepare').touch(exist_ok=False)
+        reason=resources()
+        if reason: log(reason); return
         log('Starting isolated player',minutes,'minutes')
         bot=child(sandbox(folder.name,wire,minutes),'campaign')
+        if staged:
+            # Only the lab owner can signal readiness. Never send host
+            # output, world data or credentials over the control channel.
+            if not host_ready(int(sys.argv[2]),bot): return
+            (Path(folder.name)/'ready').touch(exist_ok=False)
         while bot.poll()==None:
             if any(p.poll()!=None for p in companions): raise RuntimeError('Local service stopped')
             reason=resources(playing=True)

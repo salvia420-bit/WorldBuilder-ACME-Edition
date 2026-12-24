@@ -4915,6 +4915,29 @@ test("focused viewer uses one native 1080p H.264 stream without publishing a gam
   assert.ok(!html.includes(params.url));
 });
 
+test("local host preparation requires the browser reserve and positive acknowledgement", async () => {
+  const { awaitHost, browserReserve } = await import("../rynth/cybernetic/watch.mjs");
+  const floor = 2560 * 1024;
+  for (const [line, expected] of [
+    ["", false], ["MemFree: 9999999 kB", false], ["MemAvailable: 4000000", false],
+    ["MemAvailable: 1024 MB", false], ["MemAvailable: -1 kB", false],
+    ["MemAvailable:\n9999999 kB", false], ["MemAvailable: 9999999999999999999 kB", false],
+    [`MemAvailable: ${floor - 1} kB`, false], [`MemAvailable:   ${floor} kB`, true],
+    [`MemFree: 1 kB\nMemAvailable:\t${floor + 1} kB\nCached: 100 kB\n`, true],
+  ]) assert.equal(browserReserve(line), expected, line);
+  for (const [at, stop, expected, elapsed] of [
+    [0, Infinity, true, 0], [1750, Infinity, true, 1750],
+    [0, 0, false, 0], [500, 500, false, 500], [2500, 750, false, 750],
+    [Infinity, Infinity, false, 190000], [190000, Infinity, false, 190000],
+  ]) {
+    let t = 0;
+    const ready = await awaitHost(() => t >= at, () => t >= stop,
+      async ms => { assert.equal(ms, 250); t += ms; }, () => t);
+    assert.equal(ready, expected);
+    assert.equal(t, elapsed);
+  }
+});
+
 test("canvas feed is opt-in, restricted to local viewers and strips private fields", { timeout: 10000 }, async t => {
   const { WebSocket } = await import("ws");
   const { once } = await import("node:events");

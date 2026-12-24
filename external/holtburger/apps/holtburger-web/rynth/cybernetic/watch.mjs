@@ -6,6 +6,24 @@ import { randomBytes } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { watchPanel } from "./watch_panel.mjs";
 
+// The private lab may start a blank browser while the same campaign's
+// server loads. Check the reserve again immediately before a new launch.
+export function browserReserve(info) {
+  const kb = Number(/^MemAvailable:[ \t]+(\d+) kB$/m.exec(info)?.[1]);
+  return Number.isSafeInteger(kb) && kb >= 2560 * 1024;
+}
+
+// The optional host has a three-minute startup bound. No navigation,
+// credential use or game traffic is allowed before its ready signal.
+export async function awaitHost(ready, stopped, sleep, now = Date.now) {
+  const limit = now() + 190000;
+  while (!stopped() && now() < limit) {
+    if (ready()) return true;
+    await sleep(250);
+  }
+  return false;
+}
+
 export function browserOptions(render, headed = false, focus = false, wire = false) {
   const args = ["--mute-audio"];
   if (!render) args.push("--disable-gpu");

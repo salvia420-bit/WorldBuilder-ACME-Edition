@@ -158,6 +158,90 @@ class Volumes(unittest.TestCase):
                 owner.await_logout(outer, running, running, running)
                 finish.assert_not_called()
 
+    def test_prepare_requires_a_live_host_and_preserves_the_logout_link(self):
+        _, supervisor = self.load_owners()
+        for token, stopped, fault, expected in (
+                (b'R', False, None, True), (b'C', False, None, False),
+                (b'', False, None, False), (b'R', True, None, False),
+                (b'R', False, 'pause requested', False), (b'R', False, 'RAM reserve', False)):
+            with self.subTest(token=token, stopped=stopped, fault=fault):
+                host, link = socket.socketpair()
+                bot = SimpleNamespace(poll=lambda: 0 if stopped else None)
+                with host, link, patch.object(supervisor, 'resources', return_value=fault) as check:
+                    host.settimeout(1)
+                    host.sendall(token)
+                    host.shutdown(socket.SHUT_WR)
+                    self.assertEqual(supervisor.host_ready(link.fileno(), bot), expected)
+                    if not stopped:
+                        check.assert_called_once_with(playing=True)
+                    if expected:
+                        supervisor.release_host(['--prepare-host-fd', str(link.detach())])
+                        self.assertEqual(host.recv(1), b'C')
+                        self.assertEqual(host.recv(1), b'')
+
+    def test_campaign_boot_waits_for_the_host_and_releases_before_archive(self):
+        import json
+        import os
+        for mode in ('compact', 'normal', 'publisher', 'reserve', 'stopped', 'pressure'):
+            with self.subTest(mode=mode):
+                owner, _ = self.load_owners()
+                available = {'normal': 3400, 'reserve': 2500}.get(mode, 2730)
+                (self.home/'player.json').write_text(json.dumps(dict(host='127.0.0.1', port=19000)))
+                (self.home/'logs').mkdir(exist_ok=True)
+                flag = self.home/'wire.enabled'
+                flag.unlink(missing_ok=True)
+                if mode == 'publisher':
+                    flag.touch()
+                events = []
+                compact = mode in ('compact', 'stopped', 'pressure')
+                guard = owner.guard
+                guard.BUILD = 'test'
+                guard.OPTIONAL_MIB = 3072
+                guard.capped = guard.member = lambda group: True
+                guard.workload_score = lambda score: None
+                guard.sample = lambda: {'available': available}
+                guard.reason = lambda m, *, playing=False: (mode == 'pressure' and playing) or m['available'] < 2560
+                guard.backup_ok = lambda: False
+                running = SimpleNamespace(poll=lambda: None, returncode=0)
+                owner.database.start = lambda: events.append('database') or running
+                owner.database.ready = lambda db: None
+                owner.check_private = lambda: None
+                owner.finish = lambda *a, **kw: None
+                def start():
+                    events.append('host')
+                    with (self.home/'logs/ace.log').open('ab') as f:
+                        f.write(b'Registering ModManager commands')
+                    return running
+                owner.start_server = start
+                channels = []
+                def spawn(argv, **kwargs):
+                    self.assertEqual(argv[-2], '--prepare-host-fd' if compact else '--release-host-fd')
+                    channel = socket.socket(fileno=os.dup(kwargs['pass_fds'][0]))
+                    channel.settimeout(.3)
+                    channels.append(channel)
+                    self.addCleanup(channel.close)
+                    events.append('prepare')
+                    def wait(timeout):
+                        self.assertEqual(channel.recv(1), b'')
+                        events.append('archive')
+                        return 0
+                    return SimpleNamespace(poll=lambda: 0 if mode == 'stopped' else None, wait=wait)
+                def logout(*args):
+                    if compact:
+                        self.assertEqual(channels[0].recv(1), b'R')
+                    events.append('logout')
+                owner.await_logout = logout
+                with patch.dict('sys.modules', web=SimpleNamespace(roots=lambda: iter([self.home]))), \
+                        patch.object(owner.sp, 'Popen', side_effect=spawn):
+                    owner.main()
+                if mode == 'reserve':
+                    self.assertEqual(events, [])
+                elif mode in ('pressure', 'stopped'):
+                    self.assertEqual(events, ['database', 'host', 'prepare'])
+                    self.assertEqual(channels[0].recv(1), b'')
+                else:
+                    self.assertEqual(events, ['database', 'host', 'prepare', 'logout', 'archive'])
+
     def test_no_host_or_database_without_exact_client_release(self):
         (self.home / 'player.json').write_text('{"host":"127.0.0.1","port":19000}')
         guard = SimpleNamespace(BUILD='builds', member=lambda group: True, capped=lambda group: True,
