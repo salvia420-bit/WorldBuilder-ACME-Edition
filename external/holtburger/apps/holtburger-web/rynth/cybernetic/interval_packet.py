@@ -6,7 +6,7 @@ from collections import Counter
 DURATIONS = ('travel', 'combat', 'loot', 'recovery', 'death', 'resupply')
 TOTALS = {'paid': 'paid', 'linked': 'directXp', 'xp': 'allXp', 'deaths': 'losses'}
 ACTIONS = ('study', 'heal', 'buy', 'cast', 'attune', 'talk', 'shop', 'recall')
-DECISIONS = ('scout', 'revisit', 'hunt', 'portal', 'talk', 'shop')
+DECISIONS = ('scout', 'revisit', 'hunt', 'portal', 'talk', 'shop', 'attune')
 APPROACHES = ('talk', 'scout', 'shop', 'leave')
 RESULTS = {'issue': 'Issued', 'confirmed': 'Confirmed', 'unconfirmed': 'Unconfirmed'}
 EVENTS = (
@@ -14,7 +14,7 @@ EVENTS = (
     'decision', 'outcome', *RESULTS, 'portal-contact',
     'portal-availability', 'entrance-search', 'entrance-search-end', 'arrival',
     'portal-appraisal', 'interior-start', 'practice-end', 'transfer-learned',
-    'transfer-field', 'interior-result', 'pressure-hop'
+    'transfer-field', 'interior-result', 'pressure-hop', 'stone-bend', 'stone-return'
 )
 
 
@@ -89,6 +89,13 @@ def aggregate(events, totals):
             result = e['outcome']
             counts[e['kind'] + result.title()] += 1
             counts[result + 'Ms'] += natural(e.get('duration', 0))
+        elif kind == 'outcome' and e.get('kind') == 'attune' and e.get('outcome') == 'lost':
+            counts['attuneLost'] += 1
+            counts['attuneLostMs'] += natural(e.get('duration', 0))
+        elif kind == 'stone-bend':
+            counts['attuneBends'] += 1
+        elif kind == 'stone-return':
+            counts['attuneReacquired'] += 1
         elif kind == 'pressure-hop':
             counts['hopChecks'] += 1
             counts['hopGrade'] += int(e.get('clear') is False and e.get('obstacle') == 'grade')
@@ -150,7 +157,7 @@ def aggregate(events, totals):
                 counts['studySkillNotice'] += 1
     if any(t[key] != counts[metric] for key, metric in TOTALS.items()):
         raise ValueError("journal and interval totals disagree")
-    for key in ('blocked', 'timeout'):
+    for key in ('blocked', 'timeout', 'attuneLost'):
         if counts[key + 'Ms']:
             counts[key + 'Sec'] = round(counts.pop(key + 'Ms') / 1000)
     stats = {key + 'Sec': round(t[key] / 1000) for key in DURATIONS}
@@ -165,6 +172,7 @@ METRICS = frozenset('''
     crowdWalks projectedPasses castRefused studySkillNotice
     samples occupied peers attacked critical locks ratedLocks nearLocks highLocks groupLocks
     allXp paid directXp bestXp escapes losses lostFleeing lostInGroup recentMagicAtLoss
+    attuneLost attuneLostSec attuneBends attuneReacquired
     searchStarts searchEnds stalled stalledNoCheck inspections disabled restored contacts
     portalGoalArrivals indoorStarts portalSuccess portalUnsafe portalOtherEnd
     practiceInterrupted sessionStarts healSpentUnconfirmed
@@ -191,6 +199,8 @@ def packet(rows):
         'ProjectedPasses estimates approaches within 14m on crowdWalks, not actual contacts. '
         'CastRefused and studySkillNotice (acknowledged, retained lesson) are subsets of unconfirmed. '
         'A charged unconfirmed heal spent a unit. Order and receipt counts are independent. '
+        'AttuneLost counts walks ending on lost sight. AttuneLostSec overlaps active time. '
+        'AttuneBends and attuneReacquired count sight changes. Only attuneConfirmed confirms a bind. '
         'Near/high locks use estimates at 80-120% or above 120% of player level. '
         'Paid counts direct rewards. BestXp is a single reward. Searches, issues and results can cross boundaries. '
         'Inspections, contacts, portal-goal arrival and indoor starts are distinct unpaired counts. '
@@ -214,6 +224,7 @@ QUESTIONS = {
         travel='Travel dominates with little direct reward per active second.',
         entry='Repeated searches close without an observed check or contact.',
         blocked='Repeated blocked objectives or a failed egress consume time.',
+        sight='Repeated loss of a marker ends approaches before confirmation.',
         mix='Low return per reward and few near locks among rated locks.',
         action='A concentration of unconfirmed actions, beyond open boundary effects.',
         none='No clear regression, insufficient evidence or improved throughput.'),

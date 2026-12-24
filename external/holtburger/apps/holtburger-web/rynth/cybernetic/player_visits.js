@@ -1282,7 +1282,12 @@ export function portalVisits(c) {
           canTurn(returning || advanced,sample,resumed ? lead.walkPenalty : lead.turnPenalty)) {
         r.circuitSince=since;
         r.bestGap=lead.best;
-        if (resumed && advanced) r.resumed=true;
+        // Both quiet progress and progress after a fight may warrant
+        // a shorter turn. Keep the field payment a distinct observation.
+        if (advanced) {
+          r.advanceTurn=true;
+          if (resumed) r.resumed=true;
+        }
       }
       if (lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
           lead.cell===rec.cell && lead.visit===rec.visit.at && !lead.checks && lead.closest>144 &&

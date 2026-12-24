@@ -15,6 +15,26 @@ def totals(**extra):
 
 
 class ClosedEvidence(unittest.TestCase):
+    def test_lost_markers_and_detours_never_establish_a_binding(self):
+        raw=dict(key='PRIVATE',guid=997777770,wcid=997777770,planned=997777770,range=997777770)
+        trip=[('decision',dict(raw,kind='attune')),('outcome',dict(raw,kind='attune',outcome='lost',duration=2400))]
+        first=report.aggregate(trip*3+[('decision',dict(raw,kind='attune')),('stone-bend',raw),
+                                      ('outcome',dict(raw,kind='scout',outcome='lost',duration=4500))],totals())
+        second=report.aggregate([('stone-return',raw),('issue',dict(raw,kind='attune'))],totals())
+        last=report.aggregate([('confirmed',dict(raw,kind='attune'))],totals())
+        self.assertEqual((first['attuneDecisions'],first['attuneLost'],first['attuneLostSec']),(4,3,7))
+        self.assertEqual(first['attuneBends'],1)
+        self.assertNotIn('attuneReacquired',first)
+        self.assertEqual((second['attuneReacquired'],second['attuneIssued']),(1,1))
+        self.assertNotIn('attuneConfirmed',second)
+        self.assertEqual(last['attuneConfirmed'],1)
+        self.assertNotIn('attuneIssued',last)
+        data=json.dumps(report.packet([first,second,last]))
+        self.assertNotIn('PRIVATE',data)
+        self.assertNotIn('997777770',data)
+        with self.assertRaises(ValueError):
+            report.aggregate([('outcome',dict(kind='attune',outcome='lost',duration=-100))],totals())
+
     def test_permitted_counts_only(self):
         private=dict(name="PRIVATE",wcid=987654321,cell=987654321,pose=dict(x=987654321),
                      notes="PRIVATE",prompt="PRIVATE",at=987654321)

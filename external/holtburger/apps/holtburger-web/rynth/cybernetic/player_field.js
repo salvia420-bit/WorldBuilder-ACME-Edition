@@ -1351,7 +1351,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
-  if (circuit && (alternate!==choice || !choice && lead.resumed) && !detail?.crossing) {
+  if (circuit && (alternate!==choice || !choice && lead.advanceTurn) && !detail?.crossing) {
     const [u,v]=choice ? position(choice) : [x,y];
     if (!choice || gap(u,v)>=lead.bestGap-18 &&
         track.some(p=>p.at>=lead.circuitSince && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
@@ -1360,7 +1360,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       const from=choice || first;
       // Returning 50 metres along the same track can score as a large
       // gain even though the feet never passed the previous closest point.
-      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.resumed) &&
+      const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn) &&
         from.kind==="scout" && !from.relief && !from.emptySearch && !from.departure && !from.streetStep &&
         offsetStep(from,false);
       if (refine) alternate=refine;

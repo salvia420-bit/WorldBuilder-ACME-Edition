@@ -10566,10 +10566,11 @@ test("fresh land does not displace survival, an actual target, a return, or a ta
   }
 });
 
-function stoneScene(distance=2) {
+function stoneScene(distance=2,session) {
   const rows={};
   const f=scene(rows), {memory:m,h,c:{bot}}=f;
   f.c.detach();
+  if (session) h.s=session;
   bot.kernel.status={looted:0};
   let event,tick;
   Object.assign(h,{onTick:fn=>tick=fn,onEvent:fn=>event=fn,GetPlayerId:()=>91,
@@ -33502,6 +33503,199 @@ test("only a current active outdoor observation on a quiet walk supplies a remem
     assert.equal(lead?.targetZ,mode==="clear" || mode==="mild"?record.z:undefined,mode);
     assert.deepEqual(calls,[]);
     assert.equal(Object.keys(m.portals).length,0);
+    c.detach();
+  }
+});
+
+function streetStone(d=72,low=72,half=44) {
+  let x,y;
+  const f=stoneScene(d,{terrainHeightAt(a,b) {
+    return a>=x+8 && a<=x+32 && Math.abs(b-y)<half ? 1+2*(a-x-8) : 1;
+  }});
+  const {h,c,step,rows}=f,{pose}=h.snap;
+  Object.assign(pose,{x:low,y:94,cellResolved:true});
+  [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const marker={...pose,x:pose.x+d}, ids=[7];
+  rows[7].flags|=16;
+  const scans=compassScene(f,ids);
+  const where=h.TryGetObjectPosition;
+  h.TryGetObjectPosition=g=>{
+    if (g!==7) return where(g);
+    assert.ok(ids.includes(7),"no request outside the compass");
+    return marker;
+  };
+  step(800000);
+  return {...f,marker,ids,scans,pose,router:c.bot.router};
+}
+
+function traceStone(mode="clear",speed=6,start=72,reach=72,half=44) {
+ const f=streetStone(reach,start,half),{pose,marker,ids,c,router,calls,memory:m,step,h,confirm,rows,combat}=f;
+ const route=router.route;
+ let now=800000,out=0,returned=0,max=0,stop,missing=false;
+ for(let i=0;i<route.length && c.goal?.kind==="attune";i++){
+   const a={...pose},b=route[i];
+   const n=Math.ceil(Math.hypot(b.x-a.x,b.y-a.y)*2/speed);
+   router.leg=i;
+   for(let k=1;k<=n;k++){
+    pose.x=a.x+(b.x-a.x)*k/n;
+    pose.y=a.y+(b.y-a.y)*k/n;
+    const gap=Math.hypot(pose.x-marker.x,pose.y-marker.y,pose.z-marker.z);
+    max=Math.max(max,gap);
+    if(gap>75){
+     if(!out && mode==="gap") now+=2500;
+     missing=true;out++;ids.length=0;
+     if(mode==="cancelled") router.state="FAILED";
+     if(mode==="replaced") router.route=[...route];
+     if(mode==="unresolved") pose.cellResolved=false;
+     if(mode==="busy") combat.attacker=9;
+     if(mode==="portal") {
+       rows[8]={flags:0x40000,itemType:65536,wcid:881,distance:4};
+       h.NearbyGuids=()=>[8];
+       const position=h.TryGetObjectPosition;
+       h.TryGetObjectPosition=g=>g===8?{...b,objCellId:b.lb}:position(g);
+     }
+     if(mode==="stuck") {now+=500;step(now);now+=4500;}
+     if(mode==="jump") pose.y+=40;
+    }else if(missing){
+     if(mode!=="gone") ids.push(7);
+     if(mode==="changed") rows[7].wcid++;
+     if(mode==="hidden") h.TryGetObjectBoolProperty=(_,id)=>id===71;
+     if(mode==="moved") marker.x+=4;
+     missing=false;returned++;
+    }
+    if(gap<60) h.NearbyGuids=()=>mode==="near"?[]:[7];
+    now+=500;step(now);
+    assert.equal(m.sanctuary,undefined);
+    if(calls.length) assert.ok(gap<=2.3);
+    if(calls.length||c.goal?.kind!=="attune"){stop=gap;break;}
+   }
+   if(calls.length)break;
+ }
+ const uses=calls.filter(([z])=>z==="use").length;
+ const used=uses && calls[0][1]===7;
+ if(used && mode!=="no receipt")confirm();
+ step(now+500);
+ const bound=!!m.sanctuary;
+ c.dispose();
+ return {mode,speed,legs:route.length,out,returned,max:Math.round(max),gap:Math.round(stop||0),uses,bound};
+}
+
+test("a street detour can leave compass range once and reacquire the same lifestone before use",()=>{
+  for(const mode of ["clear","busy","no receipt","gone","hidden","moved","changed","cancelled","replaced",
+      "gap","jump","unresolved","stuck","near","portal"]) {
+    const r=traceStone(mode);
+    assert.ok(r.legs>1 && r.out>=1,mode);
+    const arrival=["clear","busy","no receipt"].includes(mode);
+    assert.equal(r.uses,Number(arrival),mode);
+    assert.equal(r.bound,arrival && mode!=="no receipt",mode);
+    if(arrival) {
+      assert.ok(r.out>1 && r.max>75);
+      assert.equal(r.returned,1);
+    }
+    if(["cancelled","replaced","gap","jump","unresolved","stuck","portal"].includes(mode))
+      assert.equal(r.out,1,mode);
+  }
+  const slow=traceStone("clear",2);
+  assert.ok(slow.out>1 && slow.returned===0);
+  assert.equal(slow.uses,0);
+});
+
+function stableApproach(penalty=5) {
+  const f=searchField(penalty,1200),{pose,c,now,key,memory:m,step}=f;
+  const start={...pose},v=c.voyages;
+  step(now);
+  assert.equal(c.goal?.frontier?.entrance,key);
+  c.pack=()=>({kitUses:12});
+  function observe(i,dx) {
+    c.now=m.elapsed=now+i*1000;
+    Object.assign(pose,testOpeningOffset(start,dx),{cellResolved:true});
+    v.observe(pose,1,1,true);
+  }
+  const aim=()=>v.direction(pose,[],c.interactions.model.eligibleOpening);
+  const track=[];
+  for(let i=1;i<=32;i++) {
+    // Clear ground, then come back around to the same point.
+    observe(i,i<=20?8*i:160-8*Math.min(i-20,32-i));
+    track.push({xy:worldXY(pose.objCellId,pose.x,pose.y),at:c.now});
+  }
+  occupyLandblock(m,pose,c.now);
+  return {...f,track,aim,observe};
+}
+
+test("a full loop on a steady mild approach examines a short turn without needing an intervening fight",()=>{
+  for (const mode of ["fallback","loop","short track","off route","rejected","danger","seen","forward","footsteps","other turn"]) {
+    const {c,memory:m,pose,key,events,calls,aim,observe,track,now}=stableApproach();
+    const leg=aim();
+    assert.ok(leg.circuitSince>now);
+    assert.equal(leg.resumed,undefined);
+    const from={...pose,kind:"scout",bearing:0,x:pose.x+48};
+    const side={...pose,kind:"scout",y:pose.y+36};
+    const next={...pose,kind:"scout",x:pose.x-48};
+    const other={...pose,kind:"scout",y:pose.y-48};
+    const options=mode==="other turn"?[other]:mode==="fallback"?[from]:mode==="forward"?[next]:[];
+    const path=mode==="short track"?track.slice(-7):track;
+    const threat=mode==="danger"?[{...side,y:side.y+18}]:[];
+    let tries=0;
+    const turns=()=>{
+      tries++;
+      if (mode==="footsteps") return [{...from,x:pose.x+36}];
+      if (mode==="off route") return [{...side,y:pose.y+37}];
+      if (mode==="seen") return [{...side,contact:true}];
+      return [side];
+    };
+    const result=frontierChoice(from,options,m,pose,c.now,p=>mode!=="rejected" || p!==side,leg,
+      undefined,threat,{track:path,offsetSteps:turns});
+    const yes=mode==="fallback" || mode==="loop";
+
+    assert.equal(!!result.frontier?.offset,yes,mode);
+    assert.ok(tries<=1);
+    if(mode==="forward" || mode==="other turn" || mode==="short track")assert.equal(tries,0,mode);
+    if (yes) {
+      assert.equal(result,side);
+      assert.ok(result.frontier.circuit && result.frontier.retrace);
+      assert.equal(result.frontier.entrance,key);
+      assert.equal(result.frontier.resumed,undefined);
+      c.goal=result;
+      observe(33,160);
+      assert.equal(aim()?.circuitSince,undefined);
+      c.now=now+112000;
+      assert.equal(aim(),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a movement warning distinguishes an unreadable sighting, a recovery limit and a confirmed high level",()=>{
+  for (const mode of ["unknown","estimate","peer","high","avoided","safe","behind"]) {
+    const {h,step,now,c,pose,memory:m,key,rows,events}=searchField(5,400);
+    step(now);
+    assert.equal(c.goal.frontier.entrance,key);
+    const a=c.goal.bearing+(mode==="behind"?Math.PI:0);
+    const level=mode==="safe" || mode==="avoided"?1:mode==="peer"?m.level:mode==="estimate" || mode==="unknown"?undefined:m.level*2;
+    rows[7]={flags:20,wcid:810,level};
+    if(mode==="estimate")m.types[810]={level:m.level,at:now};
+    if(mode==="avoided")m.cooldown["risk:810"]=now+30000;
+    h.TryGetObjectPosition=()=>({...pose,x:pose.x+54*Math.cos(a),y:pose.y+54*Math.sin(a)});
+    step(now+700);
+    const end=events.find(e=>e.type==="outcome" && e.reason==="hazard");
+    if(mode==="safe" || mode==="behind") {
+      assert.equal(end,undefined,mode);
+    } else {
+      const w=end?.warning;
+      assert.equal(w?.wcid,810,mode);
+      assert.equal(w.metres,54);
+      assert.equal(w.margin,48);
+      assert.equal(w.vitae,5);
+      assert.equal(w.source,mode==="estimate"?"estimate":mode==="unknown"?"unknown":"measured");
+      assert.equal(w.level,mode==="estimate"?m.level:level);
+      assert.equal(!!w.avoid,mode==="avoided");
+      assert.equal(!!w.recovery,mode!=="avoided");
+      assert.equal(!!w.high,mode==="high");
+      assert.equal(w.guid,undefined);
+      assert.equal(w.name,undefined);
+    }
     c.detach();
   }
 });

@@ -119,7 +119,7 @@ export function drivePlayer(c) {
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
   // threat. Only penalize movement that closes on it, never moving away.
-  function crossings(from,to,threats,clearance=14,except) {
+  function crossings(from,to,threats,clearance=14,except,observation) {
     if (isEnvCellId(from.objCellId) || isEnvCellId(to.objCellId)) return 0;
     const [x,y]=xy(from), [u,v]=xy(to), dx=u-x, dy=v-y;
     if (!dx && !dy) return 0;
@@ -127,7 +127,10 @@ export function drivePlayer(c) {
     for (const p of threats) {
       if (p.kind!=="creature" || isEnvCellId(p.objCellId) || except && p.guid===except) continue;
       const [a,b]=xy(p), rx=a-x, ry=b-y;
-      if (closesOn(dx,dy,rx,ry,clearance)) count++;
+      if (!closesOn(dx,dy,rx,ry,clearance)) continue;
+      count++;
+      if (observation && (!observation.nearest || p.distance<observation.nearest.distance))
+        observation.nearest=p;
     }
     return count;
   }
@@ -289,6 +292,7 @@ export function drivePlayer(c) {
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
       ...(streetFailure && {streetFailure}),
       ...(g.obstructions && {obstructions:g.obstructions}),
+      ...(g.warning && {warning:g.warning}),
       ...(g.frontierDelay && {frontierDelay:g.frontierDelay}),
       ...(deferred && {deferred:true}),
       ...(deferred && g.streetPause),
@@ -682,7 +686,8 @@ export function drivePlayer(c) {
     // A free scout may refresh a sighting once before the next sweep.
     // Walking and combat never need to poll for a creature marker.
     const early=c.now<nextCompass;
-    if (early && (!checkPeer || c.goal || combat.locked || combat.underAttack() || m.pending)) return;
+    const returning=c.goal?.stoneBend?.out!=null && distance(pose,c.goal)<=RADAR_RANGE_OUTDOOR;
+    if (early && !returning && (!checkPeer || c.goal || combat.locked || combat.underAttack() || m.pending)) return;
     checkPeer=false;
     if (!isOutdoorCell(pose.objCellId) ||
         !(h.nearbyRangeM>=60 && h.nearbyRangeM<RADAR_RANGE_OUTDOOR) ||
@@ -744,6 +749,7 @@ export function drivePlayer(c) {
     }
   }
   function survey(pose,continuous) {
+    if (!continuous && c.goal?.stoneBend) delete c.goal.stoneBend;
     live=[];
     openings=[];
     study.begin();
@@ -3890,7 +3896,7 @@ export function drivePlayer(c) {
           !loading && !preparing && !provision.seeking() && !interested() && !returns.length &&
           c.lastPenalty<=5 && m.vitae===c.lastPenalty && interruptedWalks.retryCost(c.now,pose,m);
         const offsetSteps=freeChoice && entrance && !short &&
-          (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.resumed) &&
+          (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.advanceTurn) &&
           !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
           first=>interruptedWalks.offsetSteps(c.now,pose,first,refine)?.filter(q=>
             fieldWalk(q) && !crossings(pose,q,live,48)) : undefined;
@@ -4364,6 +4370,26 @@ export function drivePlayer(c) {
     emit(event,{clear:true,sent,...proof});
     return sent;
   }
+  // A planned bend around a wall or slope can briefly take a fixed
+  // marker off the compass. Let the existing walk run, without reading
+  // the object, making a new route or treating a bearing as a sighting.
+  function outsideCompass(pose,g) {
+    const pass=g.stoneBend;
+    if (!pass || g.kind!=="attune" || g.issued || !g.moving || m.pending ||
+        router.state!=="WALK" || router.route!==pass.route || !router.route[router.leg] ||
+        !isOutdoorCell(pose.objCellId) || pose.cellResolved===false || previousSurvey!==c.now ||
+        live.some(p=>p.guid===g.guid) || !anchor || c.now<pass.at || c.now-pass.at>1500) return false;
+    const d=distance(pose,g);
+    if (!(d>RADAR_RANGE_OUTDOOR && d<=pass.edge+3) ||
+        c.now-(pass.out ?? pass.at)>12000 || c.now-anchor.at>4100) return false;
+    if (distance(pose,anchor)>1.5) anchor={...coord(pose),at:c.now};
+    if (pass.out==null) {
+      pass.out=c.now;
+      emit("stone-bend",{range:Math.ceil(d),planned:Math.ceil(pass.edge)});
+    }
+    pass.at=c.now;
+    return true;
+  }
   // Range on the movement tick can be a step ahead of the survey.
   // Give the next observation a chance to see a near arrival and, if
   // necessary, drive one last precise leg. No use without close sight.
@@ -4458,7 +4484,19 @@ export function drivePlayer(c) {
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
       const clearance=(g.frontier?.block!=null || g.frontier?.entrance || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
         !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
-      if (crossings(pose,step,hard,clearance,g.challenge && g.guid)) {
+      const observation={};
+      const count=crossings(pose,step,hard,clearance,g.challenge && g.guid,observation);
+      if (count) {
+        // One bounded explanation for the stopped leg, even for a
+        // sighting between samples or beyond the ordinary 48 m survey.
+        const p=observation.nearest, level=levelOf(p);
+        g.warning={count,wcid:p.wcid,metres:Math.round(p.distance),margin:clearance,
+          source:p.level?"measured":p.estimate?"estimate":"unknown",level,vitae:c.lastPenalty,
+          ...(level>1.2*m.level && {high:true}),
+          ...(model.beyondRecovery(level) && {recovery:true}),
+          ...(!level && depleted() && {depleted:true}),
+          ...(uncertain(p) && freePull() && {recent:true}),
+          ...(p.avoid && {avoid:true}),...(p.costly && {costly:true})};
         if (clearance===48 && fieldWalk(g)) {
           const entrance=g.frontier?.entrance;
           const free=!entrance && isFreeWalk(g) && !g.relief && !g.frontier?.supplier &&
@@ -4501,10 +4539,20 @@ export function drivePlayer(c) {
     if (g.interaction) {
       if (g.accessLead && !g.issued && (!safeEnquiry(g) || !social.currentLead(g))) return c.finish("contact");
       if (social.act(g,pose,issue)!==false) return;
-    } else if (g.guid && !target) return c.finish("lost");
+    } else if (g.guid && !target) {
+      if (outsideCompass(pose,g)) return;
+      return c.finish("lost");
+    }
     if (g.kind==="attune") {
       if (!canAttune(target) || g.key!==objectKey(target) || distance(target,g)>=1)
         return c.finish("lost","stone changed");
+      if (g.stoneBend) {
+        const pass=g.stoneBend;
+        if (pass.out!=null) {
+          emit("stone-return",{ms:c.now-pass.out,range:Math.ceil(target.distance)});
+          delete g.stoneBend;
+        } else pass.at=c.now;
+      }
       if (target.distance<=2.3) {
         const q=h.TryGetObjectPosition(g.guid), flags=h.TryGetObjectDescFlags(g.guid);
         if (!q?.objCellId || !isOutdoorCell(q.objCellId) || !(distance(pose,q)<=2.3 && distance(g,q)<1) ||
@@ -4858,6 +4906,14 @@ export function drivePlayer(c) {
     const course=via?.length?[...via,...legs]:legs;
     const turn=flightTurn(g,pose,course[0]);
     followWalk(g,turn?[...turn,...course]:course);
+    if (g.kind==="attune" && target.compass && via?.length && !turn && c.goal===g &&
+        router.state==="WALK" && router.route?.at(-1)===first &&
+        course.every(l=>isOutdoorCell(l.lb) && !l.portal && !l.enterCell)) {
+      let edge=0;
+      for (const l of via) edge=Math.max(edge,distance(g,{...l,objCellId:l.lb}));
+      if (Number.isFinite(edge) && edge>RADAR_RANGE_OUTDOOR)
+        g.stoneBend={route:router.route,edge,at:c.now};
+    }
   }
   function needGeometry(cell) {
     if (!isEnvCellId(cell) || graph?.has(cell)) return false;
