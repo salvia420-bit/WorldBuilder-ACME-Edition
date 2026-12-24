@@ -110,6 +110,11 @@ export function merchantSearch(c) {
       return cancel("stalled");
     if (target.pause!=null && (extra || target.starting) && !clearPass) return cancel("pressure");
     if (target.starting && c.goal && !c.goal.frontier?.materials) return cancel("diverted");
+    const g=c.goal;
+    if (target.huntAt!=null && g && g.kind!=="scout" &&
+        !(g.kind==="hunt" && g.start===target.huntAt)) return cancel("diverted");
+    if (!pressure && ready && !extra && target.pause==null && g?.frontier?.materials &&
+        distance(pose,target.view)<=target.initial-54) target.walkAt=c.now;
     if (pressure) {
       if (target.pause!=null) return;
       const d=distance(pose,target.view);
@@ -120,17 +125,24 @@ export function merchantSearch(c) {
       // Once past halfway, two more clear scout lengths can earn one
       // brief wait for a passerby. An ordinary interruption still ends
       // the search. Neither clock nor the best distance is reset here.
-      if (target.second || !c.goal?.frontier?.materials || !starting && !(d<=target.initial-12 && d<=target.best+12) ||
+      // A nearby target can win the next choice just as a supplier
+      // step ends. Preserve only a recent, measured advance. The
+      // hunt must finish on its own before the errand can compete.
+      const hunt=!extra && ready && g?.kind==="hunt" && !g.objective && !g.forSupplies && !g.enter &&
+        !g.challenge && g.level>0 && g.level<=m.level && g.start>=target.walkAt &&
+        g.start<=c.now && c.now-target.walkAt<=4000 && d<=target.initial-54;
+      if (target.second || !(g?.frontier?.materials || hunt) || !starting && !(d<=target.initial-12 && d<=target.best+12) ||
           extra && !(clearPass && ready && d<=target.initial/2 && d<=target.resumeGap-108))
         return cancel("pressure");
       target.pause=c.now;
+      if (hunt) target.huntAt=g.start;
       if (starting) target.starting=true;
       if (extra) target.second=true;
       c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start,
-        ...(starting && {starting:true}),...(extra && {passing:true})});
+        ...(starting && {starting:true}),...(extra && {passing:true}),...(hunt && {hunt:true})});
       return;
     }
-    if (target.pause==null || !ready) return;
+    if (target.pause==null || !ready || target.huntAt!=null && g?.kind==="hunt") return;
     if (target.starting && c.goal?.frontier?.materials) {
       const d=distance(pose,target.view);
       if (d>target.initial) return cancel("cost");
@@ -146,6 +158,7 @@ export function merchantSearch(c) {
     c.emit("material-search-resume",{distance:Math.round(d),ms:c.now-target.pause,left});
     delete target.pause;
     delete target.starting;
+    delete target.huntAt;
     target.resumeGap=d;
   }
   function direction(pose,track,demand) {

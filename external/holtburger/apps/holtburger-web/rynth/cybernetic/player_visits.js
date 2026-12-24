@@ -649,6 +649,29 @@ export function portalVisits(c) {
   function returnValue(q) {
     return c.lastPenalty>5 ? Math.min(q.lower,q.value)*(1-c.lastPenalty/100) : q.value;
   }
+  // A death far out in the field need not erase a short, clean
+  // visit. Require a later confirmed bind that actually shortens
+  // the approach by a landblock, and be closer still on foot.
+  function closerHome(key,rec,pose) {
+    const v=rec.visit, from=rec.from, home=m.sanctuary, old=m.previousHomes?.[0];
+    const loss=m.recentDeaths?.at(-1), site=m.deathSite, a=m.portalFacts?.[key], place=m.places[key];
+    if (!(Number.isSafeInteger(rec.life) && rec.life>=0 && rec.life<m.metrics.deaths &&
+          v.at===rec.at+v.inside && v.at<loss && loss<home?.at && home.at<=c.now && home.wcid>0 &&
+          v.paid>=4 && v.level<=m.level && m.level-v.level<=1 &&
+          c.lastPenalty>=0 && c.lastPenalty<=5 && c.lastPenalty===m.vitae &&
+          v.lowHp-c.lastPenalty>=90 && pose?.cellResolved===true &&
+          place?.at===rec.at && place.outcome==="success" && !place.deaths &&
+          a?.at>=rec.at && [pose,from,home,old,site].every(p=>p && outdoorLanding(p.objCellId) &&
+            [p.x,p.y,p.z].every(Number.isFinite))) ||
+        accessStop(key,rec,from,a,from,lead)) return false;
+    const d=distance(home,from);
+    if (!(d+192<=distance(old,from) && distance(pose,from)<d &&
+          distance(site,from)>=192 && distance(site,pose)>=192)) return false;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const [u,vv]=worldXY(from.objCellId,from.x,from.y);
+    const [aX,aY]=worldXY(site.objCellId,site.x,site.y);
+    return !closesOn(u-x,vv-y,aX-x,aY-y,192);
+  }
   // A fresh comparison on a paid return can count the distance already
   // covered. Never use elapsed time alone. Bound the adjustment by the
   // original estimate and quiet walking observed on this search.
@@ -667,14 +690,16 @@ export function portalVisits(c) {
     // The first paid return might be too small to support a regular
     // commute. It can justify one follow-up at a steeper discount.
     // Keep the lower estimate for ranking and for every check en route.
-    if (!q || q.canRetry || q.blocked || q.concern || q.n!==1 || !walk ||
-        c.lastPenalty!==0 || m.vitae!==0 || !supplied(rec.visit)) return q;
+    if (!q || q.canRetry || q.blocked || q.concern || q.n!==1 || !supplied(rec.visit)) return q;
     const s=m.expeditions[key],v=rec.visit;
-    if (s.stopped || s.deaths || s.returns!==1 || rec.life!==m.metrics.deaths ||
-        v.reason!=="returned" || v.risk!==false || v.level!==m.level ||
+    if (s.stopped || s.deaths || s.returns!==1 ||
+        v.reason!=="returned" || v.risk!==false ||
         !(v.inside>=120000 && v.paid>=3 && v.lowHp>=90 && v.baseline>0 &&
           v.at<=c.now && c.now-v.at<=7200000)) return q;
-    const value=Math.min(q.value,q.estimate-q.noise);
+    const current=walk>0 && c.lastPenalty===0 && m.vitae===0 &&
+      rec.life===m.metrics.deaths && v.level===m.level;
+    if (!current && !closerHome(key,rec,pose)) return q;
+    const value=Math.min(q.value,q.estimate-q.noise)*(1-c.lastPenalty/100);
     return value>0 ? {...q,value,sampleReturn:true} : q;
   }
   // A safe, well sampled interior need not lose its value forever

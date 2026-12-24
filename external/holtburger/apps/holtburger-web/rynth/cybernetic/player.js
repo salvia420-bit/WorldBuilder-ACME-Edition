@@ -2168,7 +2168,18 @@ export function drivePlayer(c) {
     model.receipt(p,ok);
     weapons.result(p,ok);
     if (!p.magic) armor.result(p,ok,items,known);
-    if (p.kind==="door") passage.result(p,ok);
+    if (p.kind==="door") {
+      passage.result(p,ok);
+      // The street route may go through another entrance on the
+      // way to the planned one. An opened door alone proves no move.
+      const g=c.goal, here=h.snap.pose;
+      if (ok && !p.refused && !p.interrupted && p.open && p.door && p.range<=2.4 &&
+          g?.kind==="portal" && g.enter && g.untried && g.moving && g.streetStep &&
+          !g.fieldSurvey && !g.issued && g.start<=p.sent && p.sent<=c.now && c.now-p.sent<=3500 &&
+          here?.cellResolved===true && isOutdoorCell(here.objCellId) &&
+          here.objCellId>>>16===g.objCellId>>>16 && distance(here,p.door)<=2.5)
+        g.streetDoor={...coord(here),at:c.now};
+    }
     // Several different pieces can fail for the same occupied location.
     // Pace the whole slot, without declaring a missing reply a permanent
     // restriction. Login interruptions are not equipment evidence.
@@ -2335,6 +2346,28 @@ export function drivePlayer(c) {
     const prior=p.wcid && m.types[p.wcid];
     return p.estimate>limit && prior?.level===p.estimate && !prior.variable &&
       prior.at<=c.now && c.now-prior.at<86400000;
+  }
+  // A recent attack can outlast the fight. A short scouting leg can
+  // also acquire two new risks before the ordinary close check fires.
+  // Compare their first measured ranges on this leg with the current
+  // ones. Only interrupt a walk that is still closing on both.
+  function pairAhead(pose,g,step) {
+    if (hard.length<2 || !fieldWalk(g) || g.relief || fight || rest || m.pending ||
+        !isOutdoorCell(pose.objCellId) || !isOutdoorCell(step.objCellId) || !(m.level>0)) return false;
+    const [x,y]=xy(pose), [u,v]=xy(step), limit=trialCeiling(m.level);
+    let first;
+    for (const p of hard) {
+      const seen=p.nearStart;
+      if (!seen || !p.resolvedNear || p.uncertainPosition || p.at!==c.now ||
+          !(seen.at>g.start && seen.at<c.now && seen.metres-1-p.distance>=2) ||
+          !beyondTrials(p,limit) || m.types[p.wcid]?.variable ||
+          !(Math.abs(p.z-pose.z)<=1+.5*p.distance)) continue;
+      const [a,b]=xy(p);
+      if (!closesOn(u-x,v-y,a-x,b-y,30) || h.TryGetObjectInstanceIdProperty?.(p.guid,44)) continue;
+      if (first && first.guid!==p.guid && first.wcid!==p.wcid) return true;
+      first ??=p;
+    }
+    return false;
   }
   // Repeated attempts to move can fail while incidental XP keeps the
   // progress clock fresh. Measure the feet across independent walks.
@@ -2902,6 +2935,7 @@ export function drivePlayer(c) {
   }
   c.observe=({continuous=true,wall=Date.now()}={})=>{
     const pose=h.snap.pose;
+    if (!continuous && c.goal?.streetDoor) delete c.goal.streetDoor;
     if (!hp()) return;
     condition();
     // An incoming attack can stay recent through the entire corpse
@@ -5066,8 +5100,9 @@ export function drivePlayer(c) {
         (g.kind==="scout" || g.kind==="revisit" || g.kind==="hunt" && !combat.underAttack())) {
       const leg=router.route?.[router.leg];
       const step=leg?.lb ? {...leg,objCellId:leg.lb} : g;
-      const clearance=(g.frontier?.block!=null || g.frontier?.entrance || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
-        !g.narrow && needsSpace()) && isFreeWalk(g) ? 48 : 14;
+      const wide=(g.frontier?.block!=null || g.frontier?.entrance || g.frontier?.continuing || g.avoidedRecent || g.detourHeading ||
+        !g.narrow && needsSpace()) && isFreeWalk(g);
+      const clearance=wide ? 48 : pairAhead(pose,g,step) ? 30 : 14;
       const observation={};
       const count=crossings(pose,step,hard,clearance,g.challenge && g.guid,observation);
       if (count && !(count===1 && clearance===48 && (c.lastPenalty===0 ?
@@ -5076,6 +5111,7 @@ export function drivePlayer(c) {
         // sighting between samples or beyond the ordinary 48 m survey.
         const p=observation.nearest, level=levelOf(p);
         g.warning={count,wcid:p.wcid,metres:Math.round(p.distance),margin:clearance,
+          ...(clearance===30 && {pair:true}),
           projected:Math.floor(observation.gap),
           source:p.level?"measured":p.estimate?"estimate":"unknown",level,vitae:c.lastPenalty,
           ...(level>1.2*m.level && {high:true}),
@@ -5204,7 +5240,7 @@ export function drivePlayer(c) {
       if (!g.departure && !g.issued && !g.contactReported && !m.pending &&
           isOutdoorCell(pose.objCellId) && c.portalBook.inactive(target,g.key))
         return c.finish("interrupted","inactive");
-      if (g.enter && (g.inRoom && entering || pose.cellResolved===false ||
+      if (g.enter && ((g.inRoom || g.enteredEarly) && entering || pose.cellResolved===false ||
           target.objCellId!==g.objCellId || !(distance(target,g)<1))) return c.finish("lost");
       if (c.lastPenalty && !(g.enter && !entering && c.lastPenalty===g.entryPenalty) &&
           !g.departure && !outdoorExit(target,g.key) &&
@@ -5216,6 +5252,21 @@ export function drivePlayer(c) {
           c.portalBook.contactEvidence(target,g.key,m.portalFacts[g.key])!==true))
         return c.finish("interrupted");
       if (!c.portalBook.allows(g.key,g.recheck)) return c.finish("interrupted");
+      // A resolved crossing at that door supersedes just the outdoor
+      // waypoint. Recheck the live entrance below and require a normal
+      // indoor route from the new feet. Keep the same goal and timeout.
+      const from=g.streetDoor;
+      if (from && g.enter && !entering && g.streetStep && g.moving && router.state==="WALK" &&
+          !g.issued && !g.inRoom && !g.contactReported && !g.approached && !g.enteredEarly &&
+          c.now>from.at && c.now-from.at<=1500 && pose.cellResolved===true &&
+          isEnvCellId(pose.objCellId) && pose.objCellId>>>16===from.objCellId>>>16 &&
+          distance(from,pose)<=6 && Math.abs(from.z-pose.z)<=.45 &&
+          graph?.has(pose.objCellId) && graph.has(g.objCellId)) {
+        stop();
+        delete g.streetStep;
+        delete g.streetDoor;
+        g.enteredEarly=c.now;
+      }
       if (g.untried || g.repeatVisit) {
         const leg=g.bent && g.moving && router.state==="WALK" && router.route?.[router.leg];
         const delay=entranceDelay(target,g.key,true) ||
@@ -5464,6 +5515,7 @@ export function drivePlayer(c) {
     }
     if (!legs?.length) return c.finish("blocked",
       entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined,streetFailure);
+    if (g.enteredEarly===c.now) emit("street-route",{kind:g.kind,legs:legs.length,inside:true});
     if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     let inward;
     if (entering) {
