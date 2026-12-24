@@ -33153,3 +33153,214 @@ test("deferred long returns leave room for an independently appraised trial",()=
     c.detach();
   }
 });
+
+function closingCrowd(mode="approach",level=26,ceiling=Math.floor(2.5*level)){
+  const opponent={wcid:3001,level:ceiling+1,flags:20,distance:14};
+  const rows={22:opponent,23:{wcid:3002,level,flags:20,distance:3}};
+  const {h,c,combat,memory:m,tick,events}=scene(rows);
+  m.level=c.stats.level=level;
+  const now=100000000,pose=h.snap.pose;
+  const won=["just won","mixed","one missed","two wins","recent injury"].includes(mode);
+  if(won){
+    rows[21]={wcid:3003,level,flags:20,distance:2};
+    combat.locked=21;
+  }
+  if(["estimate","expired","future","mixed","fluctuating","no estimate"].includes(mode)){
+    if(mode!=="no estimate") m.types[opponent.wcid]={level:opponent.level,
+      at:mode==="expired"?now-86400000:mode==="future"?now+3000:now-100000,variable:mode==="fluctuating"};
+    opponent.level=0;
+  }
+  if(mode==="at limit") opponent.level=ceiling;
+  if(mode==="slow") opponent.distance=9.5;
+  if(mode==="projection") opponent.distance=9.75;
+  if(mode==="fleeting") opponent.distance=9.749;
+  if(mode==="other block") pose.cellResolved=false;
+  if(mode==="single") delete rows[23];
+  if(mode==="duplicate"){delete rows[23];h.NearbyGuids=()=>[22,22];}
+  if(mode==="distant") rows[23].distance=18;
+  if(mode!=="no pressure" && mode!=="pressure began") combat.attacker=99;
+  tick(now);
+  if(mode==="pressure began") combat.attacker=99;
+  if(mode==="pressure cleared") combat.attacker=0;
+  if(mode==="replacement") opponent.wcid++;
+  if(mode==="changed") opponent.level++;
+  if(mode==="mixed") opponent.level=ceiling+1;
+  if(mode==="new guid"){rows[28]=rows[22];delete rows[22];}
+  if(mode==="player motion") pose.x+=5;
+  if(mode==="recent injury") c.stats.vitals[1].current=77;
+  pose.cellResolved=mode!=="unresolved";
+  opponent.distance=mode==="stationary"?14:mode==="far"?12.2:mode==="teleport"?3.5:9;
+  if(won){
+    combat.kills=mode==="two wins"?2:1;
+    combat.lastKillGuid=mode==="one missed"?20:21;
+    delete rows[21];
+    combat.locked=0;
+  }else if(mode==="fight") combat.locked=23;
+  else if(mode!=="standing") c.goal={kind:mode==="attune"?"attune":"scout",key:"walk",start:now,
+    objCellId:pose.objCellId,x:pose.x+16,y:pose.y,z:pose.z,contact:mode==="contact",refuge:mode==="returning"};
+  if(["uncertain","height","lateral"].includes(mode)){
+    h.TryGetObjectPosition=id=>({...pose,cellResolved:mode!=="uncertain" || id!==23,
+      x:pose.x+(mode==="lateral" && id===22?-9:mode==="height" && id===22?2:rows[id].distance),
+      z:pose.z+(mode==="height" && id===22?8:0)});
+  }
+  c.now=now+(mode==="old"?1501:mode==="instant"?100:500);
+  c.observe({continuous:mode!=="gap"});
+  const left=events.find(e=>e.type==="retreat");
+  const sight=c.lastSight();
+  c.detach();
+  return {m,pose,left,sight};
+}
+
+test("a second close opponent and measured closing movement can justify leaving before the first hit",()=>{
+  for(const mode of ["approach","just won","mixed","estimate","recent injury","one missed","two wins",
+      "no pressure","pressure began","pressure cleared","at limit","expired","future","fluctuating",
+      "no estimate","replacement","changed","new guid","single","duplicate","distant","other block",
+      "unresolved","stationary","far","teleport","player motion","old","instant","gap","fight",
+      "slow","uncertain","height","lateral","projection","fleeting",
+      "attune","returning","standing","contact"]){
+    const {m,pose,left,sight}=closingCrowd(mode);
+    const expect=["approach","just won","mixed","estimate","recent injury","projection"].includes(mode);
+    assert.equal(!!left?.closing,expect,mode);
+    if(mode==="gap") assert.ok(!sight.nearest.some(p=>p.closing));
+    if(expect){
+      assert.equal(left.cause,"outmatched");
+      assert.ok(left.overmatched);
+      assert.ok(sight.nearest.some(p=>p.closing));
+      assert.ok(m.danger[tile(pose)]>0);
+      assert.ok(!m.cooldown["risk:3001"] && !m.cooldown["risk:3002"]);
+    }
+  }
+});
+
+test("a temporary improvement need not erase an earlier result when the exact reading becomes harder again",async()=>{
+  const {studyWaits,delayLesson,lessonFromPack}=await import("../rynth/cybernetic/player_book.js");
+  for(const mode of ["gone","changed","trained","rank","base","fluctuated","strong","fell",
+      "elapsed","other","refused","restart","missing","upgraded","new attempt","replaced"]){
+    const s={training:2,ranks:41,base:57,current:60};
+    const c={memory:{cooldown:{}},stats:{skills:{61:s}},now:20000};
+    let w=studyWaits(c);
+    const p={kind:"study",key:"study:5",id:5,guid:19,wcid:301,sent:c.now-9500,
+      useDone:true,retained:true,studyNotice:true,mentionsSkill:true,studySkill:61};
+    const i={guid:19,wcid:p.wcid,itemType:0x2000};
+    const items=[i],known=new Map([[i.guid,{wcid:p.wcid,lesson:p.id,flags:0,requirements:[]}]]);
+    const host={TryGetKnownSpells:()=>[],CanUseObject:()=>true,UseObject:assert.fail,TryGetSpellRecord:assert.fail};
+    const order=()=>lessonFromPack(host,items,known,c.stats,()=>false,k=>c.memory.cooldown[k]>c.now,w);
+    const check=()=>w.review(items,known);
+    const start=c.now;
+    if(mode==="refused") p.refused=true;
+    delayLesson(c.memory.cooldown,p,c.now,w);
+    c.now+=45000;
+    s.current++;
+    check();
+    assert.equal(w.held(i,p.id),false,mode);
+    assert.equal(order(),undefined,mode);
+    if(mode==="gone") w.review([],known);
+    if(mode==="changed") known.get(19).lesson=8;
+    if(mode==="replaced") i.wcid=known.get(19).wcid=302;
+    if(mode==="trained") s.training=3;
+    if(mode==="rank") s.ranks++;
+    if(mode==="base") s.base++;
+    if(mode==="other") delayLesson(c.memory.cooldown,{...p,id:6,key:"study:6",guid:32,wcid:48,sent:c.now-9500},c.now,w);
+    if(mode==="missing") delete c.stats.skills[61];
+    if(mode==="restart"){
+      c.memory=JSON.parse(JSON.stringify(c.memory));
+      w=studyWaits(c);
+    }
+    check();
+    c.stats.skills[61]=s;
+    c.now=start+1800000;
+    assert.ok(order(),mode);
+    if(mode==="upgraded"){
+      c.now+=9500;
+      delayLesson(c.memory.cooldown,{...p,sent:c.now-9500},c.now,w);
+      c.now+=1800000;
+    }else if(mode!=="strong") s.current=mode==="fell"?57:60;
+    if(mode==="elapsed" || mode==="new attempt") c.now=start+7200000;
+    check();
+    const held=["fluctuated","fell","other","restart","upgraded"].includes(mode);
+    assert.equal(w.held(i,p.id),held,mode);
+    assert.equal(!!order(),!held,mode);
+    if(mode==="new attempt"){
+      c.now+=9500;
+      delayLesson(c.memory.cooldown,{...p,sent:c.now-9500},c.now,w);
+      c.now+=7200000;
+      assert.equal(w.held(i,p.id),false,mode);
+    }
+  }
+});
+
+function postFightWalk(mode="better",d=1200) {
+  const f=searchField(2,d),{pose,c,h,now,key,record,memory:m,step}=f;
+  const origin={...pose},v=c.voyages;
+  step(now);
+  assert.equal(c.goal?.frontier?.entrance,key);
+  c.pack=()=>({kitUses:mode==="short"?11:14});
+  const see=(i,at,rest=true)=>{
+    c.now=m.elapsed=now+i*1000;
+    Object.assign(pose,testOpeningOffset(origin,at),{cellResolved:true});
+    const foe=rest?undefined:{kind:"creature",at:c.now,distance:6};
+    v.observe(pose,mode==="hurt"?.96:1,mode==="tired"?.78:1,rest,false,foe);
+  };
+  see(1,8);see(2,16);
+  for(let i=3;i<=7;i++)see(i,20,false);
+  if(mode!=="unpaid") v.paid({wcid:415,pose:{...pose,cellResolved:mode!=="unknown"},gain:500});
+  m.metrics.lastXpMs=c.now;
+  const penalty=mode==="same"?2:mode==="worse"?3:1;
+  m.vitae=c.lastPenalty=penalty;
+  h.TryGetVitae=()=>1-penalty/100;
+  for(let i=8;i<=47;i++){
+    if(mode==="missing" && i===12) delete m.vitae;
+    else if(mode==="missing") m.vitae=penalty;
+    if(mode==="regressed" && i===14) m.vitae=c.lastPenalty=2;
+    if(mode==="regressed" && i===15) m.vitae=c.lastPenalty=penalty;
+    see(i,mode==="barely"?38:Math.min(112,20+8*(i-7)),mode!=="pressure" || i!==42);
+  }
+  if(mode==="stale") m.portalFacts[key].at=c.now;
+  if(mode==="moved") m.discovery.openings[key]={...record};
+  if(mode==="more xp") m.metrics.lastXpMs=c.now-2000;
+  if(mode==="recovery") m.recoveringSince=c.now-1000;
+  if(mode==="unsafe") c.clearForReturnTurn=()=>false;
+  if(mode==="mismatch") h.TryGetVitae=()=>.95;
+  if(mode==="used")m.cooldown.examineArea++;
+  const aim=()=>v.direction(pose,[],c.interactions.model.eligibleOpening);
+  return {...f,aim,see};
+}
+
+test("an intervening field win and easing penalty can leave one measured turn on the same untried approach",()=>{
+  for(const mode of ["better","same","short","hurt","tired","unpaid","unknown","worse","regressed","missing",
+      "barely","pressure","stale","moved","more xp","recovery","unsafe","mismatch","used"]){
+    const {aim,c,calls,pose,memory:m,see,key,now,events}=postFightWalk(mode);
+    const r=aim();
+    assert.equal(!!r?.resumed,mode==="better" || mode==="same",mode);
+    if(r?.resumed){
+      assert.ok(r.circuitSince>now+7000);
+      assert.equal(r.retraceSince,undefined);
+      see(48,64);
+      const leg=aim(), [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+      occupyLandblock(m,pose,c.now);
+      const path=[0,8,16,24,32,40,48,40,32,24,16,8,0].map((dx,i)=>({xy:[x-dx,y],at:c.now+(i-12)*1000}));
+      const run=(track,blocked=false,backtrack=false)=>{
+        const back={...pose,kind:"scout",x:pose.x+(backtrack?48:-48),bearing:Math.PI};
+        const other={...pose,kind:"scout",y:pose.y+36};
+        const step=frontierChoice(back,[back],m,pose,c.now,()=>true,leg,undefined,
+          blocked?[{...other,y:other.y+16}]:[],{track,offsetSteps:()=>[other]});
+        return step.frontier;
+      };
+      assert.ok(!run(path.slice(-6))?.resumed);
+      assert.ok(!run(path,true)?.resumed);
+      const opposite=path.map(p=>({...p,xy:[2*x-p.xy[0],y]}));
+      assert.ok(run(opposite,false,true)?.resumed);
+      const turn=run(path);
+      assert.ok(turn?.offset && turn.resumed && turn.circuit);
+      assert.equal(turn.entrance,key);
+      c.goal={kind:"scout",frontier:turn};
+      see(49,64);
+      assert.equal(aim()?.circuitSince,undefined);
+      c.now=now+110000;
+      assert.equal(aim(),undefined);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});

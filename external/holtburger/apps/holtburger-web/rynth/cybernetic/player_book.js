@@ -13,17 +13,18 @@ export function studyWaits(c) {
   const measured=s=>(s?.training===2 || s?.training===3) &&
     whole(s.ranks) && whole(s.base) && whole(s.current);
   const wait=r=>r.repeat===2 ? 28800000 : r.repeat===1 ? 14400000 : 7200000;
-  function matches(r,key,grace=0) {
+  function intact(r,key,grace=0) {
     if (!whole(r?.at) || r.at>c.now || c.now-r.at>=wait(r)+grace ||
         !whole(r.skill) || !r.skill) return false;
     const s=c.stats?.skills?.[r.skill];
     if (key==="unread") return s?.training===0 || s?.training===1;
     return measured(s) && measured(r) && s.training===r.training &&
-      s.ranks===r.ranks && s.base===r.base && s.current<=r.current;
+      s.ranks===r.ranks && s.base===r.base;
   }
+  const improved=(r,key)=>key==="proficiency" && c.stats.skills[r.skill].current>r.current;
   const same=(r,i,id)=>r?.guid===i.guid && r.wcid===i.wcid && r.id===id;
   function held(i,id) {
-    return lists.some(key=>m.training?.[key]?.some(r=>same(r,i,id) && matches(r,key)));
+    return lists.some(key=>m.training?.[key]?.some(r=>same(r,i,id) && intact(r,key) && !improved(r,key)));
   }
   function record(p) {
     const skill=p.untrained ?? p.studySkill, s=c.stats?.skills?.[skill];
@@ -34,11 +35,11 @@ export function studyWaits(c) {
     // A lapsed wait never blocks use. A repeat needs a second personal
     // receipt shortly after expiry, with no improvement in between.
     const old=db[key]?.find(r=>same(r,p,p.id) && r.skill===skill &&
-      matches(r,key,1800000) && c.now-r.at>=wait(r));
+      !r.improved && intact(r,key,1800000) && !improved(r,key) && c.now-r.at>=wait(r));
     const row={guid:p.guid,wcid:p.wcid,id:p.id,skill,at:c.now};
     if (old) row.repeat=old.repeat===1 || old.repeat===2 ? 2 : 1;
     if (!missing) Object.assign(row,{training:s.training,ranks:s.ranks,base:s.base,current:s.current});
-    const rows=(db[key] || []).filter(r=>matches(r,key,1800000) && r.guid!==p.guid && r.id!==p.id);
+    const rows=(db[key] || []).filter(r=>intact(r,key,1800000) && r.guid!==p.guid && r.id!==p.id);
     rows.push(row);
     db[key]=rows.slice(-8);
   }
@@ -48,9 +49,13 @@ export function studyWaits(c) {
       if (!rows?.length) continue;
       for (let n=rows.length-1;n>=0;n--) {
         const r=rows[n];
-        if (!matches(r,key,1800000) || !items.some(i=>i.guid===r.guid && i.wcid===r.wcid &&
+        if (!intact(r,key,1800000) || !items.some(i=>i.guid===r.guid && i.wcid===r.wcid &&
             i.itemType===0x2000 && !i.equipMask && !i.attuned && !i.bonded && !(i.stackSize>1)) ||
             known.has(r.guid) && known.get(r.guid)?.lesson!==r.id) rows.splice(n,1);
+        // Keep a personal shortfall if a temporary improvement wears off.
+        // While stronger the player can try again normally. An intervening
+        // improvement prevents doubling the wait if the skill falls again.
+        else if (improved(r,key)) r.improved=true;
       }
       if (!rows.length) delete m.training[key];
     }

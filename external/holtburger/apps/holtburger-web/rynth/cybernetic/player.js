@@ -743,7 +743,7 @@ export function drivePlayer(c) {
       checkPeer=!early && !blocked("glance");
     }
   }
-  function survey(pose) {
+  function survey(pose,continuous) {
     live=[];
     openings=[];
     study.begin();
@@ -811,8 +811,16 @@ export function drivePlayer(c) {
             const gain=distance(pose,prior)-row.distance;
             if (gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12) {
               if (!pressed) row.approaching=true;
-              else if (prior.pressureAt===prior.at && row.level>0 && prior.level===row.level)
-                row.closingUnderPressure=true;
+              else if (prior.pressureAt===prior.at) {
+                if (row.level>0 && prior.level===row.level) row.closingUnderPressure=true;
+                // The actor moved towards the same point at our feet.
+                // Compare levels again after the current survey has
+                // resolved personal estimates, excluding changing types.
+                if (continuous && row.distance<=12 && row.distance-2000*gain/gap<=6 &&
+                    prior.distance>row.distance && prior.distance<=24 && prior.distance-row.distance<=.04*gap &&
+                    distance(prior,row)<=.02*gap && Math.abs(row.z-pose.z)<=1+.5*row.distance)
+                  row.closingLevel=levelOf(prior);
+              }
             }
           }
         }
@@ -2108,20 +2116,31 @@ export function drivePlayer(c) {
         !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
         !combat.underAttack()) return;
     const walk=fieldWalk(c.goal);
-    // The warning for the last kill can linger. Only consider estimates
-    // immediately after winning, while hurt, with a fresh close crowd.
-    const pressed=cleared && (walk || !c.goal) && !returns.length && hp()<.9;
-    if (!walk && !pressed) return;
+    // The last kill can leave an attack indication. Static estimates
+    // require a fresh win while hurt. Closing motion is checked separately.
+    const fresh=cleared && (walk || !c.goal) && !returns.length;
+    const pressed=fresh && hp()<.9;
+    if (!walk && !fresh) return;
     const near=new Set(), measured=new Set(), high=new Set();
+    let closing;
     const limit=trialCeiling(m.level);
     for (const p of live) {
       if (!nearbyFoe(p) || !p.guid || p.guid===cleared || p.at!==c.now || !isOutdoorCell(p.objCellId)) continue;
-      if (p.distance<=12) near.add(p.guid);
+      if (p.distance<=12) {
+        near.add(p.guid);
+        // After two pressured sightings, a rapidly closing actor
+        // beyond any voluntary trial can leave no time for a first hit.
+        // Require another close opponent and motion by the actor itself.
+        if (p.closingLevel>limit && p.closingLevel===levelOf(p) &&
+            beyondTrials(p,limit) && !m.types[p.wcid]?.variable) closing=p;
+      }
       if (p.level>limit) measured.add(p.guid);
       if (walk && near.size && measured.size>=2) return "measured";
       if (pressed && beyondTrials(p,limit)) high.add(p.guid);
     }
     if (near.size>=3 && high.size>=3) return "after win";
+    if (closing && near.size>=2 && live.some(p=>p.guid!==closing.guid &&
+        p.resolvedNear && near.has(p.guid))) return "closing";
   }
   function missedStep(pose,g) {
     if (!fieldWalk(g) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
@@ -2509,7 +2528,7 @@ export function drivePlayer(c) {
     if (pinned && (c.now>=pinned.until || isEnvCellId(pose.objCellId) ||
         distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     const before=m.discovery.blocks?.count;
-    survey(pose);
+    survey(pose,continuous);
     viewWall=wall;
     viewHp=health;
     viewMax=c.stats.vitals[1].max;
@@ -2694,6 +2713,7 @@ export function drivePlayer(c) {
         ...(exposedCare && {exposedCare:true}),
         ...(unprotected && {unprotected:true}),
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
+        ...(outmatched==="closing" && {closing:true}),
         ...(switchLoss && {loss:switchLoss}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),
@@ -3850,8 +3870,9 @@ export function drivePlayer(c) {
         const retry=!lead && !glance && freeChoice && !short && hp()>=.95 && supplied &&
           !loading && !preparing && !provision.seeking() && !interested() && !returns.length &&
           c.lastPenalty<=5 && m.vitae===c.lastPenalty && interruptedWalks.retryCost(c.now,pose,m);
-        const offsetSteps=freeChoice && entrance && !short && provisioned && c.lastPenalty===0 &&
-          m.vitae===0 && !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
+        const offsetSteps=freeChoice && entrance && !short &&
+          (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.resumed) &&
+          !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
           first=>interruptedWalks.offsetSteps(c.now,pose,first,refine)?.filter(q=>
             fieldWalk(q) && !crossings(pose,q,live,48)) : undefined;
         const course=!lead && destination?.committed && freeChoice && fieldWalk(g) && g.kind==="scout" &&
@@ -4163,7 +4184,8 @@ export function drivePlayer(c) {
       if (nearest.length===3) continue;
       nearest.push({metres:Math.ceil(p.distance),...(p.level ? {level:p.level} :
         p.estimate ? {estimate:p.estimate} : {}),...(p.guid===viewLock && {locked:true}),
-        ...(p.approaching && {approaching:true})});
+        ...(p.approaching && {approaching:true}),
+        ...(p.closingLevel>0 && p.closingLevel===levelOf(p) && {closing:true})});
     }
     return {agoMs,hp:viewHp,maxHp:viewMax,stamina:viewStamina,maxStamina:viewCapacity,
       locked:!!viewLock,underAttack:viewPressed,retreating:viewLeaving,nearby:counted.size,close,nearest};

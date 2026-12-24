@@ -217,7 +217,14 @@ export function portalVisits(c) {
     if (!(e.gain>0 && e.wcid && e.pose?.objCellId)) return;
     landing=undefined;
     transfers.receipt(e);
-    if (lead?.opening) lead.rewarded=true;
+    if (lead?.opening) {
+      lead.rewarded=true;
+      // A field win does not evaluate the destination. Require another
+      // real advance from here before considering any wider turn.
+      if (lead.walkPenalty && lead.start<c.now && Number.isSafeInteger(e.gain) &&
+          outdoors(e.pose) && e.pose.cellResolved!==false)
+        lead.fieldPay={at:c.now,gap:lead.best};
+    }
     finishWithdrawal("combat");
     // Resuming an exit comparison after a round trip never transfers
     // a payment from an intervening room to the original entrance.
@@ -768,6 +775,11 @@ export function portalVisits(c) {
     delete lead.reading;
     if (lead.turnPenalty && (lead.turnPenalty!==c.lastPenalty || m.vitae!==lead.turnPenalty))
       delete lead.turnPenalty;
+    if (lead.walkPenalty) {
+      if (c.lastPenalty>0 && c.lastPenalty<=lead.walkPenalty && m.vitae===c.lastPenalty)
+        lead.walkPenalty=c.lastPenalty;
+      else delete lead.walkPenalty;
+    }
     if (pose.cellResolved===false || staleLead()) return;
     const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
     if (!p) return;
@@ -1117,10 +1129,10 @@ export function portalVisits(c) {
     const p=lead?.inspect && m.discovery.openings?.[lead.key];
     if (p && p.checked===lead.start) p.inspectionSpent=true;
   }
-  function canTurn(advanced,sample) {
+  function canTurn(advanced,sample,penalty=lead.turnPenalty) {
     if (c.lastPenalty===0) return m.vitae===0;
-    return advanced && lead.turnPenalty>0 && c.lastPenalty===lead.turnPenalty &&
-      m.vitae===lead.turnPenalty && sample.hp>=.98 && m.recoveringSince==null &&
+    return advanced && penalty>0 && c.lastPenalty===penalty &&
+      m.vitae===penalty && sample.hp>=.98 && m.recoveringSince==null &&
       c.pack?.().kitUses>=12 && c.clearForReturnTurn?.();
   }
   // The same long walk can offer several different things to inspect.
@@ -1219,9 +1231,13 @@ export function portalVisits(c) {
       if (scouting && c.lastPenalty===0 && m.vitae===0) r.retraceSince=lead.at;
       // At a stable mild penalty require a real advance and the entire
       // measured circuit. A reversal alone cannot change the heading.
-      const advanced=scouting && lead.turnPenalty>0 && lead.turnPenalty<=5 &&
-        r.d<=lead.initial-36 && lead.best<=lead.initial-36 && !lead.combatMs &&
-        m.metrics.lastXpMs<=lead.start && m.cooldown.examineArea===lead.start+600000;
+      const pay=lead.fieldPay;
+      const resumed=scouting && lead.walkPenalty>0 && pay?.at>lead.start &&
+        pay.at<=c.now-20000 && lead.at>pay.at && lead.best<=pay.gap-36 &&
+        m.metrics.lastXpMs<=pay.at && c.now-lead.interrupted>=12000;
+      const advanced=scouting && r.d<=lead.initial-36 && lead.best<=lead.initial-36 &&
+        m.cooldown.examineArea===lead.start+600000 &&
+        (resumed || lead.turnPenalty>0 && lead.turnPenalty<=5 && !lead.combatMs && m.metrics.lastXpMs<=lead.start);
       // Only a continuing search in good standing can price a circuit.
       // Include an already productive return, with the same trip and
       // receipt, only after real progress. A transfer cannot qualify.
@@ -1253,9 +1269,10 @@ export function portalVisits(c) {
           lead.closest>144 && r.d<=lead.best+72 && c.now-since>=12000 &&
           c.now-lead.at-lead.defending<=70000 && c.now-lead.start+20000<lead.budget &&
           sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 && !m.pending &&
-          canTurn(returning || advanced,sample)) {
+          canTurn(returning || advanced,sample,resumed ? lead.walkPenalty : lead.turnPenalty)) {
         r.circuitSince=since;
         r.bestGap=lead.best;
+        if (resumed && advanced) r.resumed=true;
       }
       if (lead.repeat && !lead.transfer && !lead.fieldSurvey && rec?.visit?.paid>0 &&
           lead.cell===rec.cell && lead.visit===rec.visit.at && !lead.checks && lead.closest>144 &&
@@ -1344,6 +1361,7 @@ export function portalVisits(c) {
       ...(best.repeat && {cell:rec.cell,visit:rec.visit?.at,walk:best.walk,walkMs:0,earned:0,paid:0,
         reference:baseline()})};
     const distant=!best.repeat && best.d>144;
+    if (distant && lead.opening && lead.turnPenalty) lead.walkPenalty=lead.turnPenalty;
     if (best.allowance) m.cooldown.fieldSurvey=c.now+REVIEW_MS;
     if (best.inspect) {
       const p=db.openings[best.key];
