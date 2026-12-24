@@ -10,7 +10,7 @@ import { firstBlockingDisk } from "../portal_hazards.js";
 import { approach, clearCounter, clearHop, crossesOpening, detour, dodgeTurn, escapeTurn, hopFacing, portalDisk } from "./outdoor.js";
 import { launchCount, recentFlights } from "./player_motion.js";
 import { physicsReport } from "./protocol_collision.js";
-import { distance, distanceToGoal, serviceWindow, tile, route, sidestep, raisedBarriers } from "./planner.js";
+import { courtyardExit, distance, distanceToGoal, serviceWindow, tile, route, sidestep, raisedBarriers } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { clearDoorway, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
@@ -327,6 +327,11 @@ export function drivePlayer(c) {
     if (g.kind==="portal" && outcome==="blocked" && !reason) visits.blockedDetour(g);
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
+    const quiet=pinnedWalk?.quietHop;
+    if (quiet && quiet.sent===g.hop?.at && outcome==="blocked" && !reason &&
+        g.kind==="scout" && g.stationary && c.now-quiet.sent>=2500 && afterHop<.4 &&
+        pinnedWalk.last===c.now && h.snap.pose.cellResolved===true && grounded(h.snap.pose))
+      quiet.blocked=c.now;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
       ...(streetFailure && {streetFailure}),
       ...(g.obstructions && {obstructions:g.obstructions}),
@@ -2371,7 +2376,8 @@ export function drivePlayer(c) {
   }
   // Repeated attempts to move can fail while incidental XP keeps the
   // progress clock fresh. Measure the feet across independent walks.
-  // Keep only the first failed destination and counters in this session.
+  // Keep the first failed destination, counters and the latest quiet
+  // hop in this session. Losing the observation also loses the retry.
   let obstruction, trap, pinnedWalk;
   const fieldWalk=g=>g && plainWalk(g) && !g.guid && !g.outing && !g.streetStep && !g.departure &&
     !g.enter && !g.issued && isOutdoorCell(g.objCellId);
@@ -2612,6 +2618,8 @@ export function drivePlayer(c) {
           !(distance(pose,q)<.5 && Math.abs(pose.z-q.z)<.3) || m.recoveringSince!=null ||
           m.lossAt!=null || combat.locked || q.max!==c.stats.vitals[1].max) pinnedWalk=undefined;
       else {
+        if (q.quietHop && (pose.cellResolved!==true || q.hp>health || combat.underAttack() ||
+            escape || !(distance(q.quietHop,pose)<.4) || m.pending)) delete q.quietHop;
         if (q.hp>health && combat.underAttack() && !(c.now-q.hit<4000)) {
           q.losses++;
           q.hit=c.now;
@@ -2936,6 +2944,7 @@ export function drivePlayer(c) {
   c.observe=({continuous=true,wall=Date.now()}={})=>{
     const pose=h.snap.pose;
     if (!continuous && c.goal?.streetDoor) delete c.goal.streetDoor;
+    if (!continuous && c.goal?.courtExit) c.goal.courtExit.interrupted=true;
     if (!hp()) return;
     condition();
     // An incoming attack can stay recent through the entire corpse
@@ -4918,6 +4927,19 @@ export function drivePlayer(c) {
   }
   // The router still owns movement. A low jump may release a collision
   // at the feet, but never resets the stall clock or extends the walk.
+  // Two failed turns on a different scout can earn another attempt
+  // within the quiet cooldown. Only a sent jump followed by a measured
+  // blocked finish at the same feet counts. Never shorten the timer.
+  function stalledHop(pose,g) {
+    const r=pinnedWalk, q=r?.quietHop;
+    if (q && q.count<3 && q.sent+120000===m.cooldown.walkHop &&
+        q.blocked>q.sent && q.blocked<g.start && c.now-q.sent>=12000 &&
+        g.key && g.key!==q.key && g.kind==="scout" && fieldWalk(g) && !g.relief &&
+        r.last===c.now && r.different && r.attempts>=q.attempts+2 &&
+        !r.heals && !r.losses && pose.cellResolved===true && distance(q,pose)<.4 &&
+        hp()>=.95 && stam()>=.8 && !live.some(p=>p.kind==="creature" && p.distance<=48))
+      return q;
+  }
   function walkHop(pose,leg,g,noTurn=false,boxed) {
     const pressed=!escape && leg?.escapeStep && pressedScout(pose,g);
     const quiet=!escape && !pressed, owner=escape || g, key=quiet?"walkHop":"flightHop";
@@ -4934,7 +4956,8 @@ export function drivePlayer(c) {
       delete owner.aligning;
       return;
     }
-    if (owner.triedHop && !aligning || !leg?.lb || blocked(key) && !retry || combat.locked || m.pending ||
+    const again=quiet && blocked(key) && stalledHop(pose,g);
+    if (owner.triedHop && !aligning || !leg?.lb || blocked(key) && !retry && !again || combat.locked || m.pending ||
         h.snap.castBusy || h.GetBusyState() || !(stam()>=.4 && c.stats.vitals[3]?.current>=30) ||
         !h.Jump || h.s?.canJumpNow?.()!==true) return;
     if (quiet) {
@@ -4952,6 +4975,7 @@ export function drivePlayer(c) {
         !(Math.hypot(p.x-pose.x,p.y-pose.y,p.z-pose.z)<.25) ||
         !(Number.isFinite(load) && load>=0 && load<150)) return;
     const feet={...p,objCellId:pose.objCellId};
+    if (again && !(Math.cos(feet.heading-again.heading)<=.75)) return;
     const event=quiet?"walk-hop":pressed?"pressure-hop":"escape-hop";
     // An early check cannot use an old landing or wait for alignment.
     // If it fails the second turn and its normal hop are still available.
@@ -4981,6 +5005,12 @@ export function drivePlayer(c) {
     owner.triedHop=true;
     const sent=h.Jump(.01)===true;
     if (sent) owner.hop={...coord(pose),at:c.now,retry,...(boxed && {step:leg})};
+    if (quiet && sent && pinnedWalk?.last===c.now && pose.cellResolved===true && g.kind==="scout") {
+      const count=again ? again.count+1 : 1;
+      pinnedWalk.quietHop={...coord(pose),sent:c.now,key:g.key,attempts:pinnedWalk.attempts,
+        heading:feet.heading,count};
+      if (again) proof.attempt=count;
+    }
     emit(event,{clear:true,sent,...proof});
     return sent;
   }
@@ -5229,6 +5259,7 @@ export function drivePlayer(c) {
         }
       }
     }
+    let crossing;
     const entering=(g.kind==="hunt" || g.kind==="portal") && g.enter && !isEnvCellId(pose.objCellId);
     const crowdedStep=entering && g.streetStep && exposed(pose,g.streetStep,live);
     if (entering && (target?.objCellId!==g.objCellId || g.kind==="hunt" && !inspectEntrance(target,!!g.streetStep) ||
@@ -5240,6 +5271,27 @@ export function drivePlayer(c) {
       if (!g.departure && !g.issued && !g.contactReported && !m.pending &&
           isOutdoorCell(pose.objCellId) && c.portalBook.inactive(target,g.key))
         return c.finish("interrupted","inactive");
+      // The covered part of an outdoor walk ends only at its measured
+      // exit. Replan from the actual feet with the original deadline.
+      if (g.courtExit) {
+        const {landing,rooms,at}=g.courtExit;
+        if (pose.cellResolved!==true || g.courtExit.interrupted || c.now<at || c.now-at>15000 ||
+            combat.underAttack() || g.entryPenalty!==c.lastPenalty || readPenalty()!==g.entryPenalty ||
+            m.danger[tile(landing)]>c.now ||
+            live.some(p=>p.kind==="creature" && p.distance<=48) ||
+            m.danger[tile(pose)]>c.now || !(hp()>=.95 && stam()>=.8) ||
+            !(entering ? isOutdoorCell(pose.objCellId) && pose.objCellId>>>16===landing.objCellId>>>16 &&
+              distance(pose,landing)<=2.7 && Math.abs(pose.z-landing.z)<=.45 && grounded(pose) :
+              rooms.has(pose.objCellId))) return c.finish("unsafe");
+        if (entering) {
+          stop();
+          g.moving=false;
+          g.courtDone=true;
+          delete g.enteredEarly;
+          delete g.courtExit;
+          emit("street-route",{kind:g.kind,courtyard:true});
+        }
+      }
       if (g.enter && ((g.inRoom || g.enteredEarly) && entering || pose.cellResolved===false ||
           target.objCellId!==g.objCellId || !(distance(target,g)<1))) return c.finish("lost");
       if (c.lastPenalty && !(g.enter && !entering && c.lastPenalty===g.entryPenalty) &&
@@ -5262,6 +5314,8 @@ export function drivePlayer(c) {
           isEnvCellId(pose.objCellId) && pose.objCellId>>>16===from.objCellId>>>16 &&
           distance(from,pose)<=6 && Math.abs(from.z-pose.z)<=.45 &&
           graph?.has(pose.objCellId) && graph.has(g.objCellId)) {
+        if (!g.courtDone && g.courtRoute===router.route) crossing=router.route;
+        delete g.courtRoute;
         stop();
         delete g.streetStep;
         delete g.streetDoor;
@@ -5489,6 +5543,23 @@ export function drivePlayer(c) {
     const blockedCentres=!escape && g.kind==="scout" && !g.guid && !g.paidRoom && optionalWalk(g) ?
       scoutBarriers(plan,pose,exclude) : exclude;
     let legs=route(plan,pose,g,blockedCentres,terrain,cause=>{streetFailure=cause;});
+    if (!legs?.length && crossing && !combat.underAttack() && grounded(pose) &&
+        readPenalty()===g.entryPenalty &&
+        hp()>=.95 && stam()>=.8 && !live.some(p=>p.kind==="creature" && p.distance<=48)) {
+      const path=courtyardExit(plan,pose,g,blockedCentres,terrain,crossing);
+      if (path) {
+        const {landing,step}=path, walls=wallsAt(landing);
+        const rooms=new Set([pose.objCellId,...path.legs.slice(0,-1).map(l=>l.lb)]);
+        if (!Array.from(rooms).some(id=>m.danger[id]>c.now) && !(m.danger[tile(landing)]>c.now) &&
+            walls.length && clearBend(landing,{...step,lb:step.objCellId},g) &&
+            !crossesWall(...xy(landing),step.x-landing.x,step.y-landing.y,walls) &&
+            fieldRoutes([{...step,kind:"scout",distance:distance(landing,step)}],
+              landing,terrain,walls,null,null,h.s,{strict:true}).length) {
+          legs=path.legs;
+          g.courtExit={rooms,landing,at:c.now};
+        }
+      }
+    }
     if (!legs?.length && g.kind==="leave" && g.preferGround && !g.moving &&
         !escape && !shop && !m.pending && !combat.locked && !combat.underAttack() &&
         hp()>=.95 && stam()>=.8 && grounded(pose) && isEnvCellId(pose.objCellId) &&
@@ -5530,7 +5601,7 @@ export function drivePlayer(c) {
     }
     requireDoorCrossings(legs);
     legs=offsetDeparture(pose,g,plan,legs) || legs;
-    if (g.kind==="portal" && !g.streetStep) legs.at(-1).portal=true;
+    if (g.kind==="portal" && !g.streetStep && !g.courtExit) legs.at(-1).portal=true;
     // Even the router's double-radius completion must fit use range.
     else if (g.kind==="attune") legs.at(-1).arriveM=1.1;
     else if (g.returnPortal) legs.at(-1).arriveM=6;
@@ -5538,7 +5609,7 @@ export function drivePlayer(c) {
     g.moving=true;
     if (g.localMaterial) delete g.localMaterial;
     anchor={...coord(pose),at:c.now};
-    let via;
+    let via,courtRoute;
     let first=legs[0];
     if (g.kind==="attune") {
       // An exposed path is acceptable. A solid wall still needs a route.
@@ -5567,6 +5638,7 @@ export function drivePlayer(c) {
         const court=!via && inward && courtApproach(pose,g,plan,exclude,walls,first,inward);
         if (court) {
           via=court.via;
+          courtRoute=true;
           if (court.alternative) {
             g.avoidEntrance=g.streetStep;
             first=legs[0]=court.alternative;
@@ -5590,6 +5662,7 @@ export function drivePlayer(c) {
     const course=via?.length?[...via,...legs]:legs;
     const turn=flightTurn(g,pose,course[0]);
     followWalk(g,turn?[...turn,...course]:course);
+    if (courtRoute && !turn && c.goal===g && router.state==="WALK") g.courtRoute=router.route;
     if (g.kind==="attune" && target.compass && via?.length && !turn && c.goal===g &&
         router.state==="WALK" && router.route?.at(-1)===first &&
         course.every(l=>isOutdoorCell(l.lb) && !l.portal && !l.enterCell)) {

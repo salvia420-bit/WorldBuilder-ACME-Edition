@@ -1,5 +1,5 @@
 import { tile } from "./planner.js";
-import { currentEncounter, metrics } from "./player_encounters.js";
+import { currentEncounter, levelEncounter, metrics } from "./player_encounters.js";
 import { dangerEstimate, uncertaintyCost, voluntaryRisk } from "./player_risk.js";
 import { lossStudy, projectedLoss } from "./player_costs.js";
 import { engagementRange } from "./player_policy.js";
@@ -196,12 +196,24 @@ export function competitiveFight(m,g,state) {
   const approach=g.distance>engagementRange;
   if (approach && !(g.level>0 && walk>0 && Number.isFinite(walk))) return false;
   const record=combat.profiles?.[g.wcid+"/"+mode];
-  if (record?.level!==m.level) return false;
-  const {base,row,risk}=exposures(m,g,now);
-  if (!(base?.paid>=3 && row?.paid>=3 && row.ms>0 && row.paid<=row.bouts) ||
+  const local=levelEncounter(record,m.level);
+  if (!local || local!==record && local.enemy!==level) return false;
+  // A rolling profile keeps its original level. Price only the matched
+  // receipts at this level, while retaining every broader risk veto.
+  const {base,row:history,risk}=exposures(m,g,now);
+  if (!history || history.deaths || history.retreats || history.danger) return false;
+  const row=local===record ? history : metrics(local);
+  if (!(base?.paid>=3 && row?.paid>=3 && row.ms>0 && row.xp>0 && row.paid<=row.bouts) ||
       row.deaths || row.retreats || row.danger) return false;
-  const exposure=dangerEstimate(risk,row,state);
-  if (!voluntaryRisk(exposure,{...state,recent:now-record.at<REVIEW_MS})) return false;
+  const exposure=dangerEstimate(risk,history,state);
+  const conditions={...state,recent:now-record.at<REVIEW_MS};
+  if (!voluntaryRisk(exposure,conditions)) return false;
+  let cost=uncertaintyCost(exposure);
+  if (row!==history) {
+    const current=dangerEstimate(undefined,row,state);
+    if (!voluntaryRisk(current,conditions)) return false;
+    cost=Math.max(cost,uncertaintyCost(current));
+  }
   const loss=projectedLoss(m);
   const quote=fightQuote(g,base,row,db.ledger,walk,loss,db.delay);
   if (!(quote?.rate>0)) return false;
@@ -214,7 +226,7 @@ export function competitiveFight(m,g,state) {
   // benchmark, with a larger margin for a short record.
   const usual=base.paid>=row.paid+3 ?
     fightQuote({distance:0},base,undefined,db.ledger,0,loss,db.delay)?.rate : 0;
-  const value=quote.rate*(1-uncertaintyCost(exposure));
+  const value=quote.rate*(1-cost);
   return value>Math.max(usual,target*(1+1/Math.sqrt(row.paid)));
 }
 

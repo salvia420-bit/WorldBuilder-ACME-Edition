@@ -249,6 +249,48 @@ function street(graph, cell, excludeEdges, approachFrom, avoid, heightAt, onMiss
   return best ?? null;
 }
 
+// A short outdoor walk can go through a covered passage. From the
+// observed room, find a real exit on that walk and independently check
+// that the original approach still works from its outdoor landing.
+export function courtyardExit(graph,pose,goal,exclude,heightAt,course) {
+  if (goal?.kind!=="portal" || !goal.enter || !goal.untried || !heightAt ||
+      !isEnvCellId(pose?.objCellId) || pose.cellResolved!==true || !graph?.has(pose.objCellId) ||
+      !graph.has(goal.objCellId) || !Array.isArray(course) || course.length<3 || course.length>13) return;
+  const block=pose.objCellId>>>16;
+  const point=l=>({objCellId:l.lb,x:l.x,y:l.y,z:l.z});
+  const ground=l=>l && l.lb>>>16===block && (l.lb&65535)>0 && (l.lb&65535)<=64 &&
+    !l.portal && !l.enterCell && !l.doorway && Math.abs(l.z-pose.z)<=.45;
+  if (goal.objCellId>>>16!==block || !course.every(ground)) return;
+  const step=point(course.at(-1));
+  if (!(distance(pose,step)<=24)) return;
+  const legs=route(graph,pose,{...step,kind:"leave",preferGround:true},exclude,heightAt);
+  if (!legs || legs.length<3 || legs.length>9 || !ground(legs.at(-1))) return;
+  const landing=point(legs.at(-1)), door=point(legs.at(-2));
+  if (!(distance(landing,step)+2<=distance(pose,step) && distance(door,pose)>=2 &&
+        Math.abs(heightAt(worldX(landing.objCellId,landing.x),worldY(landing.objCellId,landing.y))-landing.z)<=.45)) return;
+  // Stay on the path that led to the door. Do not route an untried
+  // entrance through another floor or a distant part of the building.
+  function along(leg) {
+    // Only the turns are stored. The next door can be in the middle
+    // of a straight leg between them, including on a landcell seam.
+    return course.some((q,i)=>{
+      if (!i) return false;
+      const a=course[i-1], dx=q.x-a.x, dy=q.y-a.y, n=dx*dx+dy*dy;
+      const u=leg.x-a.x, v=leg.y-a.y;
+      const t=n>0 ? Math.max(0,Math.min(1,(u*dx+v*dy)/n)) : 0;
+      return Math.hypot(u-t*dx,v-t*dy)<=1.25;
+    });
+  }
+  for (const leg of legs.slice(0,-1)) {
+    if (!leg.doorway || leg.portal || leg.lb>>>16!==block || !isEnvCellId(leg.lb) ||
+        !(Math.abs(leg.z-pose.z)<=.45) || !along(leg)) return;
+  }
+  const next=route(graph,landing,goal,exclude,heightAt);
+  if (!next?.[1]?.doorway || next.at(-1).lb!==goal.objCellId ||
+      !ground(next[0]) || !(distance(step,point(next[0]))<1)) return;
+  return {legs,landing,step};
+}
+
 // Prefer the opening we actually crossed, even after a shop transaction
 // replaced the original goal. The other door can lead to the same cell.
 function wayOut(graph, pose, memory) {
