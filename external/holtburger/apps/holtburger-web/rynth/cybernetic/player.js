@@ -511,6 +511,7 @@ export function drivePlayer(c) {
       if (c.goal.untried || c.goal.repeatVisit) m.cooldown.untriedPortal=c.now+300000;
       delete m.portalDenials?.[c.goal.key];
       const from=coord(c.goal);
+      if (isEnvCellId(from.objCellId) && isOutdoorCell(cell)) social.leftInterior(from.objCellId);
       if (c.goal.enter && c.goal.inRoom && isEnvCellId(from.objCellId) && portalView(c.goal))
         from.viewpoint=coord(c.goal.viewpoint);
       m.portals[c.goal.key]={wcid:c.goal.wcid,from,cell,at:c.now,life:m.metrics.deaths};
@@ -1341,7 +1342,11 @@ export function drivePlayer(c) {
         g.enter && (pose.objCellId!==g.objCellId || g.streetStep || pose.cellResolved===false ||
           !(distance(p,g)<1) || !c.portalBook.read(g,g.key,undefined,true) ||
           !c.portalBook.allows(g.key) || c.portalBook.contactEvidence(g,g.key,m.portalFacts[g.key])!==true) ||
-        !(distance(pose,p)<=2.3) || objectKey({...p,kind:"portal",wcid})!==g.key) {
+        !(distance(pose,p)<=2.3) || objectKey({...p,kind:"portal",wcid})!==g.key ||
+        g.quietRoomMs && (pose.cellResolved!==true || !(distance(p,g)<1) ||
+          !markerVisible(g.guid,h.TryGetObjectDescFlags(g.guid),true) ||
+          c.portalBook.read(g,g.key,undefined,true)?.advertised!==g.advertised ||
+          !c.portalBook.allows(g.key) || c.portalBook.contactEvidence(g,g.key,m.portalFacts[g.key])!==true)) {
       delete g.contactAt;
       return;
     }
@@ -3832,6 +3837,31 @@ export function drivePlayer(c) {
       if (gates.has(to)) blocked.add(edgeKey(id,to));
     return blocked;
   }
+  function liveRoomPortal(p,key) {
+    if (p.kind!=="portal" || !isEnvCellId(p.objCellId) || !p.wcid || p.at!==c.now ||
+        !markerVisible(p.guid,p.flags,true) || blocked(key) || m.portals[key] ||
+        m.danger[tile(p)]>c.now || !model.eligibleOpening(key,p) ||
+        live.some(q=>q.kind==="portal" && q.guid!==p.guid && distance(p,q)<3)) return;
+    const a=c.portalBook.read(p,key,undefined,true);
+    if (a?.advertised>0 && c.portalBook.allows(key) &&
+        c.portalBook.contactEvidence(p,key,a)===true) return a.advertised;
+  }
+  // In an otherwise exhausted room, compare independent, inspected
+  // options. A second copy of the same sign is not a second choice.
+  function compareRoomPortals(pose,walkable,add) {
+    const quietRoomMs=visits.quietRoom(pose);
+    if (!(quietRoomMs>=30000) || !travelReady() || blocked("untriedPortal") || c.lastPenalty ||
+        m.vitae || m.lossAt!=null || m.discovery.outing || c.pack().kitUses<6 ||
+        m.recentDeaths?.some(t=>c.now-t<600000) || live.some(p=>p.kind==="creature")) return;
+    const choices=[];
+    for (const p of live) {
+      if (p.kind!=="portal" || p.distance>24 || !walkable.has(p.objCellId)) continue;
+      const key=objectKey(p),advertised=liveRoomPortal(p,key);
+      if (advertised!=null) choices.push({...p,key,advertised,quietRoomMs});
+    }
+    if (!choices.some(p=>p.wcid!==choices[0].wcid && p.advertised!==choices[0].advertised)) return;
+    for (const p of choices) add(p,32);
+  }
   function choose(pose,redirect=false) {
     const indoor=isEnvCellId(pose.objCellId);
     const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
@@ -4199,6 +4229,7 @@ export function drivePlayer(c) {
             !blocked("scout:"+tile(p)),(a,b)=>nextRoomOpen(rooms,exclude,a,b));
           if (prior) add({...point(prior,"scout"),paidRoom:true,priorRoom:true,shortCheck:true,
             ...(prior.pairedRoom && {pairedRoom:prior.pairedRoom})},32);
+          if (!options.length) compareRoomPortals(pose,walkable,add);
         }
       }
     } else {
@@ -5356,6 +5387,9 @@ export function drivePlayer(c) {
       if (c.lastPenalty && !(g.enter && !entering && c.lastPenalty===g.entryPenalty) &&
           !g.departure && !outdoorExit(target,g.key) &&
           !((g.untried || g.repeatVisit) && visits.surveyReady(g.key))) return c.finish("interrupted");
+      if (g.quietRoomMs && (pose.cellResolved!==true || target.objCellId!==g.objCellId ||
+          !(distance(target,g)<1) || live.some(p=>p.kind==="creature") ||
+          liveRoomPortal(target,g.key)!==g.advertised)) return c.finish("interrupted");
       if (g.departure && (!visits.leave() || !clearDeparture(target) ||
           !c.portalBook.read(target,g.key,undefined,true))) return c.finish("interrupted");
       if (g.departure==="connections" && (visits.exitPreference(target)==null ||

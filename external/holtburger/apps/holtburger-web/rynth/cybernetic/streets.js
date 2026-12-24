@@ -171,6 +171,8 @@ function clearDeparture(a,b,near,radius=.5) {
   return true;
 }
 
+const STREET_ARRIVAL_M=1.2;
+
 function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,session,grade) {
   const { x, y, tx, ty, xs, ys } = area;
   const grid = x => Math.round(x / step);
@@ -310,7 +312,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       const wx = a + k * dx / n, wy = b + k * dy / n;
       const z = terrain?.(wx, wy);
       legs.push({ ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z),
-        arriveM: narrow ? .24 : fine ? .55 : 1.2,
+        arriveM: narrow ? .24 : fine ? .55 : STREET_ARRIVAL_M,
         ...(narrow && {streetCorner:true,localStep:true}) });
     }
     i = j;
@@ -325,16 +327,18 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
 
 // Check the actual grade between grid points, including the first
 // and last fractions of a cell. An unloaded strip cannot approve a turn.
-function terrainGrade(height,steep) {
+function terrainGrade(height,steep,margin=0) {
   return (u,v,a,b)=>{
     const dx=a-u, dy=b-v;
     const d=Math.hypot(dx,dy);
+    const sideX=d?dy*margin/d:0, sideY=d?-dx*margin/d:0;
     // Grid rounding can miss a cliff edge or an unloaded strip.
     const n=Math.ceil(d);
     let z=height(u,v);
     for (let i=1;i<=n;i++) {
       const p=u+dx*i/n,q=v+dy*i/n,h=height(p,q);
       if (steep(p,q) || !(Math.abs(h-z)<=1.13*d/n)) return false;
+      if (margin && (steep(p+sideX,q+sideY) || steep(p-sideX,q-sideY))) return false;
       z=h;
     }
     return true;
@@ -499,15 +503,37 @@ export function entranceBend(pose,target,session,wallsAt,report) {
   if (!ridge && !wall) return;
   // Use only the coarse bounded search. No door activation, endpoint
   // relocation, fine-grid retry or intermediate contact leg.
-  const grade=terrainGrade(height,steep);
-  const via=gridRoute(4,area,doorWalls(walls),pose,target,height,false,session,grade);
-  if (!(via?.length && via.length<=6)) return;
-  let u=x,v=y,walk=0;
-  for (const leg of [...via,target]) {
-    const a=worldX(leg.lb,leg.x), b=worldY(leg.lb,leg.y), dx=a-u, dy=b-v;
-    walk+=Math.hypot(dx,dy);
-    if (!(walk<=Math.min(120,1.8*length)) || crossesWall(u,v,dx,dy,walls)) return;
-    u=a;v=b;
+  const view=doorWalls(walls),grade=terrainGrade(height,steep);
+  const route=check=>gridRoute(4,area,view,pose,target,height,false,session,check);
+  function clear(path,early=0) {
+    if (!(path?.length && path.length<=6)) return false;
+    let u=x,v=y,walk=0;
+    for (const leg of [...path,target]) {
+      const a=worldX(leg.lb,leg.x),b=worldY(leg.lb,leg.y);
+      const d=Math.hypot(a-u,b-v);
+      if (!Number.isFinite(d)) return false;
+      if (d===0) continue;
+      const step=leg===target || !early?d:Math.max(0,d-early*leg.arriveM);
+      const dx=(a-u)*(step/d),dy=(b-v)*(step/d);
+      walk+=step;
+      if (!(walk<=Math.min(120,1.8*length)) || crossesWall(u,v,dx,dy,walls)) return false;
+      if (early && (!grade(u,v,u+dx,v+dy) || crossesSea(session,u,v,u+dx,v+dy))) return false;
+      u+=dx;v+=dy;
+    }
+    return true;
+  }
+  let via=route(grade);
+  if (!clear(via)) return;
+  // A fresh mover completion can turn at twice the ordinary radius.
+  // Only retry a vulnerable bend. Prefer extra clearance if the same
+  // coarse search finds it within the original walk and contact limits.
+  const toleratesTurn=path=>clear(path,1) && clear(path,2);
+  if (ridge && !toleratesTurn(via)) {
+    const wide=route(terrainGrade(height,steep,2*STREET_ARRIVAL_M));
+    if (clear(wide) && toleratesTurn(wide)) {
+      via=wide;
+      if (report) report.widerTurn=true;
+    }
   }
   if (report) {
     if (ridge) report.slope=true;

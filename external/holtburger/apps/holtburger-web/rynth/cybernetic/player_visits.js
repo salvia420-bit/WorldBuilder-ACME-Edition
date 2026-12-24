@@ -461,7 +461,10 @@ export function portalVisits(c) {
             local={cell:pose.objCellId,paid:0,last:c.now,entered:c.now,seen:c.now,
               level:m.level,life:m.metrics.deaths};
           if (c.now<local.seen || c.now-local.seen>10000 || !(hp>=.9) || !quiet ||
-              pose.cellResolved!==true || withdrawing) local.unsure=true;
+              pose.cellResolved!==true || withdrawing) {
+            local.unsure=true;
+            local.quietSince=undefined;
+          } else local.quietSince ??= c.now;
           local.seen=c.now;
           if (hp<.6) local.risk=true;
         }
@@ -1809,6 +1812,13 @@ export function portalVisits(c) {
         best.repeat && {expected:best.value,approach:best.walk,budget}),...(distant && slow && {pace:slow})});
     return best;
   }
+  // A quiet stay can support trying a visible door even when the
+  // arrival did not identify its source. Never price an entrance here.
+  function quietRoom(pose) {
+    if (!trip && local?.quietSince!=null && !local.paid && !local.risk &&
+        local.level===m.level && local.life===m.metrics.deaths && local.seen===c.now &&
+        sameInterior(local.cell,pose)) return c.now-local.quietSince;
+  }
   // The time of the last outdoor payment can predate this whole
   // visit. Use the witnessed landing to price a short first look.
   function firstLook(pose) {
@@ -2016,7 +2026,7 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     deferStreet,blockedDetour,approachRecovery,approached,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
-    firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
+    firstLook,quietRoom,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,holdOpening,checkOpening,obstruct,shopped:transfers.shopped,

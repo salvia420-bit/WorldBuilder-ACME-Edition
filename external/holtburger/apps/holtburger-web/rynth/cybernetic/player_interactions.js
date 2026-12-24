@@ -4,6 +4,7 @@ import { distance, tile } from "./planner.js";
 import { progress } from "./memory.js";
 import { discovery } from "./player_discovery.js";
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
+import { isEnvCellId } from "../nav_frame.js";
 
 const textOf=s=>typeof s==="string" ? s.slice(0,1024).toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim() : "";
 const mentions=(text,name)=>name.length>=3 && (" "+text+" ").includes(" "+name+" ");
@@ -222,6 +223,7 @@ export function interactions(c,requestId) {
       if (p.action==="talk") {
         visible.add(id);
         const t=contacts.get(id);
+        if (t) delete t.departed;
         const prev=enquiries[id];
         const job=model.requestFor(id), response=model.responses[id];
         const retained=job?.wanted.some(w=>items.some(i=>i.wcid===w));
@@ -278,7 +280,15 @@ export function interactions(c,requestId) {
   }
   // A remembered request can outlive the actual words. Without a known
   // target or live dialogue there is no way to identify a requested drop.
-  const actionable=t=>!t.needed && (t.wanted.length || t.prey.length || t.lead || contacts.has(t.id));
+  // After a witnessed exit, a conversation with no identified item,
+  // prey or source can still recognise a drop. It gives no direction
+  // for the next outdoor step. Keep its words and original expiry.
+  function leftInterior(cell) {
+    for (const t of contacts.values())
+      if (isEnvCellId(t.objCellId) && t.objCellId>>>16===cell>>>16) t.departed=true;
+  }
+  const actionable=t=>!t.needed && (t.wanted.length || t.prey.length || t.lead ||
+    contacts.has(t.id) && !contacts.get(t.id).departed);
   const missing=t=>!t.needed && !model.targets(t).some(w=>items.some(i=>i.wcid===w));
   const lootTask=()=>model.active().some(actionable);
   function wantsLoot(guid) {
@@ -440,7 +450,7 @@ export function interactions(c,requestId) {
     c.finish(ok?"success":"unconfirmed");
     scan(items);
   }
-  return {model,begin:()=>nearby.clear(),identify,scan,act,event,receipt,settle,wantsLoot,lootTask,wantsHunt,portalHint,
+  return {model,begin:()=>nearby.clear(),identify,scan,act,event,receipt,settle,wantsLoot,lootTask,wantsHunt,portalHint,leftInterior,
     currentLead:g=>accessContact()?.guid===g.guid,
     // An unresolved request still deserves the short post-kill wait
     // for a new drop, even without a lead to guide the next walk.

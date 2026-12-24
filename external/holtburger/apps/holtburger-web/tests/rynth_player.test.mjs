@@ -10214,6 +10214,74 @@ test("a long lock gets one bounded finish only on fresh unhurt personal progress
   }
 });
 
+test("a witnessed exit frees a walk while a request can still recognise a future drop",()=>{
+  for (const mode of ["unresolved","item","prey","source","held","expiry","return","inside",
+      "unconfirmed","different floor plan","outdoor","second"]) {
+    const inside=0x24150112;
+    const rows={1:{name:"Quartz Diver",wcid:199,distance:2}};
+    const f=scene(rows),{c,step,reply,tick,memory:m}=f,pose=f.h.snap.pose;
+    pose.objCellId=mode==="outdoor"?0x24150011:inside;
+    pose.cellResolved=true;
+    step(0);
+    reply("Quartz Diver tells you, The cavern held a collection of Ember Pearls.");
+    step(1100);
+    reply("Quartz Diver tells you, Find the Frost Drake and kill it. Bring back one of those pearls!");
+    step(4300);
+    const s=c.interactions, j=s.model.active()[0];
+    assert.ok(j && s.seeking() && s.lootTask(),mode);
+    assert.equal(j.objCellId,pose.objCellId);
+    if (mode==="held") s.model.bind(j.id,803);
+    if (mode==="source") j.lead=819;
+    if (mode==="second") m.discovery.jobs.extra={...j,id:"extra",prey:[555]};
+    const giver=rows[1];
+    delete rows[1];
+    const source={...pose,objCellId:mode==="different floor plan"?inside+65536:pose.objCellId+1};
+    const key="portal:679:"+tile(source),landing=mode==="inside"?inside+4:0x51440001;
+    c.now=5000;
+    c.goal={kind:"portal",guid:7,wcid:679,key,start:4500,
+      ...(mode!=="unconfirmed" && {contactAt:4900}),...source};
+    c.arrived(landing);
+    pose.objCellId=landing;
+    tick(5500);
+    if (mode==="unconfirmed") assert.equal(m.portals[key],undefined);
+    else assert.equal(m.portals[key].cell,landing);
+    assert.equal(s.model.requestFor(j.id),j);
+    const free=["unresolved","item","prey","return","expiry"].includes(mode);
+    assert.equal(s.seeking(),!free,mode);
+    assert.equal(s.lootTask(),!free,mode);
+    if (["unresolved","held","unconfirmed","different floor plan"].includes(mode)) {
+      c.pack=()=>({free:15,kitUses:12});
+      for (let n=-4;n<=4;n++) occupyLandblock(m,{...pose,objCellId:pose.objCellId+n*65536*256},5400);
+      pose.x=pose.y=96;
+      pose.z=1;
+      m.progress=5400;
+      f.h.TryGetVitae=()=>1;
+      step(6500);
+      assert.equal(c.goal?.kind,"scout",mode);
+      assert.equal(!!c.goal.frontier,free,mode);
+    }
+    if (free) {
+      assert.ok(s.awaitingDrop(),mode);
+      if (mode==="expiry") tick(920000);
+      if (mode==="return") {
+        pose.objCellId=inside;
+        rows[1]=giver;
+        tick(6000);
+        assert.ok(s.seeking());
+      } else if (mode==="prey") {
+        rows[44]={wcid:880,name:"Frost Drake"};
+        assert.ok(s.wantsHunt(44));
+        assert.ok(s.seeking(880));
+      } else {
+        rows[72]={wcid:885,name:mode==="unresolved"?"Blue Sand":"Ember Pearl"};
+        assert.equal(!!s.wantsLoot(72),mode==="item",mode);
+        assert.equal(s.lootTask(),mode==="item",mode);
+      }
+    }
+    c.detach();
+  }
+});
+
 test("an old request with no identifiable target stays open without blocking a free walk",()=>{
   const f=errand(),{c,rows,tick}=f;
   const j=c.interactions.model.active()[0];
@@ -36811,6 +36879,50 @@ test("one clean shorter paid record can earn a conservative second trip",()=>{
   }
 });
 
+test("a portal turn over a ridge allows for stopping short of a waypoint",async()=>{
+  const {entranceBend}=await import("../rynth/cybernetic/streets.js");
+  const {steepTerrain}=await import("../rynth/cybernetic/terrain.js");
+  for (const mode of ["bend","reverse","uphill","seam","level","barrier","gap"]) {
+    const [x,y]=worldXY(0x31780001,mode==="seam"?0:96,96);
+    const sign=mode==="reverse"?-1:1;
+    const height=(u,v)=>{
+      if (mode==="gap" && Math.abs(u-x)<2) return NaN;
+      const clamp=d=>Math.max(-24,Math.min(d,0));
+      const r=clamp((u-x)*sign),s=clamp(v-y);
+      const z=.75*r+.5*Math.max(r,s);
+      return 40+(mode==="level"?0:mode==="uphill"?-z:z);
+    };
+    const point=(u,v)=>worldToOutdoorCell(u,v,height(u,v));
+    const p=point(x+16*sign,y-20);
+    const pose={...p,objCellId:p.lb,cellResolved:true};
+    const target={...point(x-32*sign,y-16),portal:true}, original={...target};
+    const walls=mode==="barrier"?[[[x,y-120],[x,y+120]]]:[];
+    const via=entranceBend(pose,target,{terrainHeightAt:height},()=>walls);
+    assert.deepEqual(target,original);
+    if (["level","barrier","gap"].includes(mode)) {
+      assert.equal(via,undefined,mode);
+      continue;
+    }
+    assert.ok(via?.length && via.length<=6,mode);
+    const steep=steepTerrain(height);
+    for (const scale of [0,.75,1,2]) {
+      // Both ordinary arrival and a fresh mover completion can advance
+      // the route before the feet have reached the planned vertex.
+      let [a,b]=worldXY(p.lb,p.x,p.y);
+      for (const leg of [...via,target]) {
+        const [u,v]=worldXY(leg.lb,leg.x,leg.y);
+        const length=Math.hypot(u-a,v-b);
+        const d=leg===target?length:Math.max(0,length-leg.arriveM*scale);
+        if (!d) continue;
+        const n=Math.ceil(d*10),dx=(u-a)*d/length,dy=(v-b)*d/length;
+        for(let j=1;j<=n;j++)
+          assert.equal(steep(a+dx*j/n,b+dy*j/n),false,mode+" at "+scale);
+        a+=dx;b+=dy;
+      }
+    }
+  }
+});
+
 test("a level street can bend around a building before an outdoor portal",async()=>{
   const {entranceBend}=await import("../rynth/cybernetic/streets.js");
   const {crossesWall}=await import("../rynth/cybernetic/terrain.js");
@@ -38137,6 +38249,101 @@ test("a live search records its nearest readiness stop without spending an entry
     const expected=["health","stamina","cooldown"].includes(mode)?{reason:mode,distance:36}:
       mode==="two"?{reason:"stamina",distance:30}:undefined;
     assert.deepEqual(end.hold,expected,mode);
+    c.detach();
+  }
+});
+
+test("a quiet room without an attributed entry can compare distinct live portals after its scouts",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if(before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  for (const mode of ["clear","short","new room","same object","same destination","single","quest",
+      "too high","split","faded","injury","paid","entry","cooldown","changed","company","shortage","later",
+      "unknown destination","recent death","vanished","denied","changed label","previous","pressure","overlap","tick change"]) {
+    const f=interior(mode==="entry"?"measured":"distant");
+    const {h,c,rows,step,pose,now,landing:a,memory:m,events}=f;
+    const b=a+1,d=a+2;
+    pose.cellResolved=true;
+    h.TryGetVitae=()=>1;
+    const cell=(id,links,x)=>{
+      const [u,v]=worldXY(a,pose.x+x,pose.y);
+      return {cellId:id,cellOriginX:u,cellOriginY:v,cellOriginZ:pose.z,
+        takePortalCellIds:()=>links,takePortalDoorways:()=>[]};
+    };
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
+      cell(a,mode==="split"?[b]:[b,d],0),cell(b,[a],-9),cell(d,mode==="split"?[]:[a],13)]};
+    const pos={81:{...pose,objCellId:b,x:pose.x-9},82:{...pose,objCellId:d,x:pose.x+13}};
+    rows[81]={wcid:714,flags:0x40004,itemType:65536,distance:9};
+    rows[82]={wcid:715,flags:0x40004,itemType:65536,distance:13};
+    if (mode==="same object") rows[82].wcid=rows[81].wcid;
+    if (mode==="single" || mode==="later") delete rows[82];
+    if (mode==="company") {
+      rows[91]={wcid:716,flags:20,distance:27};
+      pos[91]={...pose,objCellId:d,x:pose.x+27};
+    }
+    if (mode==="overlap") pos[82]={...pos[81],objCellId:d};
+    let changed=false;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{MinLevel:mode==="too high" && guid===82?99:1},
+      strings:{...(mode==="quest" && guid===82 && {QuestRestriction:"missing"}),
+        AppraisalPortalDestination:mode==="unknown destination"?"":changed?"other":
+            guid===81 || mode==="same destination"?"first path":"second path"}}});
+    h.TryGetObjectState=guid=>mode==="faded" && guid===82?0xc00:0xc0c;
+    h.CanUseObject=()=>false;
+    h.TryGetObjectPosition=id=>pos[id];
+    m.progress=mode==="later"?now-121000:now+3500;
+    if (mode==="recent death") m.recentDeaths=[now];
+    if (mode==="previous") m.portals["portal:714:"+b]={wcid:714,from:pos[81],cell:a,at:now};
+    if (mode==="denied") m.portalDenials={["portal:714:"+b]:{at:now}};
+    if (mode!=="cooldown") delete m.cooldown.untriedPortal;
+    m.visits[b]=now+3500;
+    if (mode!=="new room") m.visits[d]=now+3500;
+    if (mode==="shortage")c.pack=()=>({free:12,kitUses:3});
+    if (mode==="paid")c.award({pose,wcid:617,creatureLevel:15,gain:410});
+    if (mode==="injury")c.voyages.caution(false);
+    for (let t=4000;t<=(mode==="short"?29000:41000) && !c.goal;t+=1000) {
+      step(now+t);
+      if (t===4000) await new Promise(resolve=>setImmediate(resolve));
+    }
+    if (["clear","changed","changed label","pressure","vanished","tick change"].includes(mode)) {
+      assert.equal(c.goal?.kind,"portal",mode);
+      assert.ok(c.goal.quietRoomMs>=30000,mode);
+      assert.ok(c.now-now<50000,mode);
+      assert.equal(events.find(e=>e.type==="interior-start"),undefined);
+      assert.equal(m.portals[f.key],undefined);
+      const g=c.goal;
+      if (mode==="clear" || mode==="tick change") {
+        const dest=pos[g.guid];
+        pose.objCellId=dest.objCellId;
+        pose.x=dest.x+1;
+        rows[g.guid].distance=1;
+        const {router}=c.bot;
+        assert.ok(router.route.at(-1).portal);
+        router.leg=router.route.length-1;
+        step(c.now+500);
+        assert.ok(g.contactAt>=g.start);
+        if (mode==="tick change") {
+          changed=true;
+          c.now+=100;
+          c.observeContact();
+          assert.equal(g.contactAt,undefined);
+        }
+        c.arrived(a+10);
+        assert.equal(m.portals[g.key]?.cell,mode==="tick change"?undefined:a+10);
+        assert.equal(m.portals[f.key],undefined);
+      } else {
+        if (mode==="changed") pos[g.guid].x+=3;
+        if (mode==="vanished") delete rows[g.guid];
+        if (mode==="changed label") changed=true;
+        if (mode==="pressure") {
+          rows[91]={wcid:716,flags:20,distance:15};
+          pos[91]={...pose,objCellId:d,x:pose.x+15};
+        }
+        step(c.now+500);
+        assert.ok(!c.goal && !g.issued,mode);
+      }
+    } else if (mode==="new room") assert.equal(c.goal?.kind,"scout",mode);
+    else if (mode==="later") assert.equal(c.goal?.kind,"portal",mode);
+    else assert.notEqual(c.goal?.kind,"portal",mode);
     c.detach();
   }
 });
