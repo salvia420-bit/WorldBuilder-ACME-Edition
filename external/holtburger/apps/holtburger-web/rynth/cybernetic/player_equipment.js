@@ -6,17 +6,17 @@ import { meets } from "./armor.js";
 const pin=i=>({guid:i.guid,wcid:i.wcid});
 const matches=(i,p)=>i.guid===p.guid && i.wcid===p.wcid;
 const locate=(items,p)=>items.find(i=>matches(i,p));
-function exclusion(piece,known,stats,mask) {
+function exclusion(piece,known,stats,mask,original=false) {
   const row=piece && known.get(piece.guid);
   if (!row || !row.wcid || row.wcid!==piece.wcid || row.flags==null) return "unknown";
   if (![2,4].includes(row.itemType)) return "type";
   if (row.validLocations!==mask) return "coverage";
   if (!(row.armor>0)) return "rating";
-  if (row.protectedItem) return "protected";
+  if (row.protectedItem && !(original && row.stowable && piece.guid===row.guid && piece.bonded===1)) return "protected";
   if (!meets(row.requirements,stats)) return "requirements";
 }
-function eligible(piece,known,stats,mask) {
-  return exclusion(piece,known,stats,mask) ? null : known.get(piece.guid);
+function eligible(piece,known,stats,mask,original=false) {
+  return exclusion(piece,known,stats,mask,original) ? null : known.get(piece.guid);
 }
 
 export function armorTrial(c,issue) {
@@ -43,13 +43,13 @@ export function armorTrial(c,issue) {
       const mask=order.mask;
       const worn=items.filter(i=>i.equipMask & mask);
       const candidate=locate(items,order);
-      const before=eligible(worn[0],known,c.stats,mask);
+      const before=eligible(worn[0],known,c.stats,mask,true);
       const after=eligible(candidate,known,c.stats,mask);
       const possible=!!(before && after && worn.length===1 && before.equipMask===mask &&
         !after.equipMask && after.itemType===before.itemType && after.armor>1.1*before.armor &&
         h.UnwieldItem && (!h.has || h.has("UnwieldToPack")));
       emit("armor-check",{mask,occupied:worn.length,possible,free:h.TryGetPackRoom?.()?.main?.free,
-        ...(!before && {worn:exclusion(worn[0],known,c.stats,mask)}),
+        ...(!before && {worn:exclusion(worn[0],known,c.stats,mask,true)}),
         ...(!after && {candidate:exclusion(candidate,known,c.stats,mask)})});
       if (possible) m.armorTrial={stage:"planned",mask,at:c.now,before:pin(before),after:pin(after)};
       return;
@@ -74,7 +74,7 @@ export function armorTrial(c,issue) {
     const {mask}=t;
     const old=locate(items,t.before), candidate=locate(items,t.after);
     const worn=items.filter(i=>i.equipMask & mask);
-    const before=eligible(old,known,c.stats,mask);
+    const before=eligible(old,known,c.stats,mask,true);
     const after=eligible(candidate,known,c.stats,mask);
     const pair=before && after && !candidate.equipMask && before.itemType===after.itemType &&
       after.armor>1.1*before.armor;

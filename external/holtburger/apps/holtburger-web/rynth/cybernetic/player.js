@@ -1572,6 +1572,10 @@ export function drivePlayer(c) {
       stock:c.pack().kitUses,walk:walkingCost(track,c.now)};
   }
   function peerReady(trial,p) {
+    if (trial.observedStep && !(hp()>=.98 && stam()>=.9 && c.pack().kitUses>=12 &&
+        !visits.searchKey() && p.at===c.now && !p.uncertainPosition && p.distance<=48 &&
+        m.types?.[p.wcid]?.level===p.level && !study.hitAfter(c.now-15000,15000) &&
+        !live.some(q=>q.kind==="creature" && q.guid!==p.guid && q.distance<=48))) return false;
     return !trial.peerTrial || trial.mode===fightingStyle() && c.lastPenalty===0 && m.vitae===0 &&
       !p.costly && !m.types?.[p.wcid]?.variable && c.pack().kitUses>=6 && !combat.underAttack() &&
       !m.pending && !returns.length && m.lossAt==null && readPenalty()===0;
@@ -3513,13 +3517,14 @@ export function drivePlayer(c) {
       spareItems(items,known,earnedItems(),losses.policy()).some(i=>main==null || main>1 || !i.containerId);
   }
   const sessionStart=c.now;
-  function firstRoomReady(pose,skirt=false) {
+  function firstRoomReady(pose,mode="empty") {
     if (escape || rest || shop || m.pending || returns.length || combat.locked || combat.underAttack() ||
         busyLoot() || interested() || social.seeking() || social.lootTask() || crossingsSeen.stranded() ||
         c.lastPenalty || m.vitae || m.lossAt!=null || m.recentDeaths?.some(t=>c.now-t<600000) ||
         !(hp()>=.95 && stam()>=.8 && c.pack().kitUses>=6) || !clearSpot(pose) ||
         live.some(p=>p.kind==="creature" && p.distance<=48 &&
-          (!skirt || !(p.level>0 && p.level<.7*m.level) || hazardous(p)))) return;
+          (mode==="empty" || hazardous(p) || p.distance<=12 ||
+            mode==="skirt" && !(p.level>0 && p.level<.7*m.level)))) return;
     return visits.firstLook(pose);
   }
   function firstRoomPath(pose,g,rooms,exclude) {
@@ -4075,13 +4080,33 @@ export function drivePlayer(c) {
     if (indoor && !street && !redirect && !c.goal && g?.kind==="portal" &&
         !g.departure && !g.untried && !g.returnPortal &&
         !g.repeatVisit && !g.recheck && !g.enter && !g.objective && !g.interaction && !g.contact &&
-        !g.plan && !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck || q.kind==="hunt")) {
+        !g.plan && !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck || q.departure)) {
       const look=firstRoomReady(pose);
-      if (look && look.ms<8000 && (loading || look.hub)) return;
-      if (look && !look.hub && rooms && !loading) {
+      const hunt=ranked.find(q=>q.kind==="hunt");
+      if (!hunt && look && look.ms<8000 && (loading || look.hub)) return;
+      if (!hunt && look && !look.hub && rooms && !loading) {
         const room=ranked.find(q=>q.kind==="scout" && !q.guid && !q.refuge &&
           !m.visits[q.objCellId] && q.distance<=24 && firstRoomPath(pose,q,rooms,exclude));
         if (room) g={...room,firstRoom:true};
+      }
+      // Seeing residents is a reason to finish looking. It grants no
+      // new fight. Use the best ordinary eligible nearby hunt or a
+      // flat, clear branch. Bound the wait for identification and cells.
+      if (!look && live.some(p=>p.kind==="creature" && p.distance<=48 &&
+          p.objCellId>>>16===pose.objCellId>>>16)) {
+        const survey=firstRoomReady(pose,"survey");
+        if (survey && !survey.hub) {
+          if (rooms && !loading && hunt && hunt.distance<=24 && hunt.score>0 && levelOf(hunt)>0 &&
+              !hunt.enter && !hunt.forSupplies && open?.has(hunt.objCellId) &&
+              !live.some(p=>p.kind==="portal" &&
+                firstBlockingDisk(portalDisk(pose),portalDisk(hunt),[portalDisk(p)]))) g=hunt;
+          else if (rooms && !loading && (!hunt || hunt.distance>24)) {
+            const room=ranked.find(q=>q.kind==="scout" && !q.guid && !q.refuge && optionalWalk(q) &&
+              !m.visits[q.objCellId] && q.distance<=24 && clearBranch(pose,q,rooms,exclude));
+            if (room) g={...room,surveyRoom:true};
+          }
+          if (g.kind==="portal" && survey.ms<8000) return;
+        }
       }
     }
     if (rooms && !street && !redirect && !loading && !c.goal && g?.kind==="scout" &&
@@ -4091,7 +4116,7 @@ export function drivePlayer(c) {
           markerVisible(p.guid,p.flags) && reportsContact(h.TryGetObjectState?.(p.guid))) &&
         nextRoomOpen(rooms,exclude,pose.objCellId,g.objCellId) &&
         !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck ||
-          q.departure || q.paidRoom || q.kind==="hunt") && firstRoomReady(pose,true)?.hub===false) {
+          q.departure || q.paidRoom || q.kind==="hunt") && firstRoomReady(pose,"skirt")?.hub===false) {
       const other=ranked.find(q=>q!==g && q.kind==="scout" && !q.guid && optionalWalk(q) &&
         !q.interaction && q.distance<=24 && !m.visits[q.objCellId] && clearBranch(pose,q,rooms,exclude));
       g=other ? {...other,skirtPortal:true} : {...g,portalInPath:true};
@@ -4734,7 +4759,8 @@ export function drivePlayer(c) {
     if (g.firstRoom && pose.objCellId!==g.objCellId && (firstRoomReady(pose)?.hub!==false ||
         !firstRoomPath(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
       return c.finish("interrupted");
-    if (g.skirtPortal && pose.objCellId!==g.objCellId && (firstRoomReady(pose,true)?.hub!==false ||
+    if ((g.skirtPortal || g.surveyRoom) && pose.objCellId!==g.objCellId &&
+        (firstRoomReady(pose,g.surveyRoom?"survey":"skirt")?.hub!==false ||
         !clearBranch(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
       return c.finish("interrupted");
     if (g.paidRoom && (visits.leave() || !visits.betweenFights(g) || !visits.roomReady(g) ||

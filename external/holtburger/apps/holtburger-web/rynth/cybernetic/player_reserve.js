@@ -25,23 +25,24 @@ function portable(i,r,plan) {
     !r.lesson && !r.role && !r.charges && !r.boost && Number.isSafeInteger(r.weight) &&
     r.weight>=0 && expensive(i.value,plan));
 }
-export function portableReserve(items,known,preference) {
-  const plan=exposure(items,preference), keep=new Set(), types=new Set(), copies=new Set();
-  if (plan) {
-    const rows=items.filter(i=>portable(i,known.get(i.guid),plan));
-    rows.sort((a,b)=>b.value/(1+known.get(b.guid).weight)-a.value/(1+known.get(a.guid).weight) ||
-      b.value-a.value || a.guid-b.guid);
-    // Keep different kinds first. Retain no more than one equivalent
-    // copy when other ordinary goods could pay for supplies.
-    for (const unique of [true,false]) for (const i of rows) {
-      if (keep.size>=plan.limit) break;
-      if (unique && types.has(i.itemType) || copies.has(i.wcid)) continue;
-      keep.add(i.guid);
-      copies.add(i.wcid);
-      types.add(i.itemType);
-    }
+function assortment(rows,known,limit) {
+  const keep=new Set(), types=new Set(), copies=new Set();
+  rows.sort((a,b)=>b.value/(1+known.get(b.guid).weight)-a.value/(1+known.get(a.guid).weight) ||
+    b.value-a.value || a.guid-b.guid);
+  // Keep different kinds first. Retain no more than one equivalent
+  // copy when other ordinary goods could pay for supplies.
+  for (const unique of [true,false]) for (const i of rows) {
+    if (keep.size>=limit) break;
+    if (unique && types.has(i.itemType) || copies.has(i.wcid)) continue;
+    keep.add(i.guid);
+    copies.add(i.wcid);
+    types.add(i.itemType);
   }
   return keep;
+}
+export function portableReserve(items,known,preference) {
+  const plan=exposure(items,preference);
+  return plan ? assortment(items.filter(i=>portable(i,known.get(i.guid),plan)),known,plan.limit) : new Set();
 }
 export function portableFind(h,row,items,known,plan,check) {
   if (!portable(row,row,plan)) return false;
@@ -49,16 +50,35 @@ export function portableFind(h,row,items,known,plan,check) {
   if (!lightEnough(h,row.weight) ||
       !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
   if (check) check.light=true;
-  let held=0, same=0;
+  const held=[];
+  let same=0, pending=false;
   for (const i of items) {
     // A previous purchase or pickup may still await appraisal. Reserve
     // space for it now. Do not turn a delayed response into extra loot.
     if (i.equipMask || !portableKinds.includes(i.itemType) || !expensive(i.value,plan) ||
         i.bonded || i.attuned || i.stackSize!==1) continue;
     const r=known.get(i.guid);
-    if (r && r.wcid===i.wcid && !portable(i,r,plan)) continue;
-    if (i.wcid===row.wcid || ++held>=plan.limit) return false;
+    const matched=r && r.guid===i.guid && r.wcid===i.wcid;
+    if (matched && !portable(i,r,plan)) continue;
+    if (i.wcid===row.wcid || i.guid===row.guid || held.length>=plan.limit) return false;
+    if (!matched) pending=true;
+    held.push(i);
     if (i.itemType===row.itemType && ++same>1) return false;
+  }
+  if (held.length===plan.limit) {
+    // A full reserve of similar finds can miss a better assortment.
+    // Allow one spare in the pack only when a new kind would replace
+    // a duplicate for more value at no extra weight. Never sell here.
+    if (pending || same || held.length<2 || new Set(held.map(i=>i.wcid)).size!==held.length ||
+        new Set(held.map(i=>i.itemType)).size===held.length) return false;
+    const compared=new Map(held.map(i=>[i.guid,known.get(i.guid)]));
+    if (compared.size!==held.length) return false;
+    compared.set(row.guid,row);
+    const keep=assortment([...held,row],compared,plan.limit);
+    const spare=held.find(i=>!keep.has(i.guid));
+    if (!spare || !keep.has(row.guid) || row.value<=spare.value ||
+        row.weight>compared.get(spare.guid).weight) return false;
+    if (check) check.diversified=true;
   }
   if (check) check.chosen=true;
   return true;
@@ -160,6 +180,7 @@ export function lossStudy(c) {
       if (r.eligible) totals.eligible++;
       if (r.light) totals.light++;
       if (r.chosen) totals.chosen++;
+      if (r.diversified) totals.diversified=(totals.diversified || 0)+1;
     }
     finds.clear();
     return totals;

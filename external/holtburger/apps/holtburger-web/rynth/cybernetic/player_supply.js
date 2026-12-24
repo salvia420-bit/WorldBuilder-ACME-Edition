@@ -105,24 +105,37 @@ export function merchantSearch(c) {
     if (danger || !outdoor(pose) || !isOutdoorCell(pose.objCellId) || pose.cellResolved===false)
       return cancel("pressure");
     const extra=target.resumeGap!=null;
-    if (!validTime() || target.pause!=null && (c.now<target.pause || c.now-target.pause>=(extra?20000:45000)))
+    if (!validTime() || target.pause!=null && (c.now<target.pause ||
+        c.now-target.pause>=(target.starting?12000:extra?20000:45000)))
       return cancel("stalled");
-    if (target.pause!=null && extra && !clearPass) return cancel("pressure");
+    if (target.pause!=null && (extra || target.starting) && !clearPass) return cancel("pressure");
+    if (target.starting && c.goal && !c.goal.frontier?.materials) return cancel("diverted");
     if (pressure) {
       if (target.pause!=null) return;
       const d=distance(pose,target.view);
+      // A passerby can appear before the first stride finishes. Only
+      // retain the intention while that ordinary walk earns progress.
+      const starting=!extra && ready && clearPass && target.best===target.initial &&
+        c.now-target.start<8000 && d<=target.initial && d>target.initial-12;
       // Once past halfway, two more clear scout lengths can earn one
       // brief wait for a passerby. An ordinary interruption still ends
       // the search. Neither clock nor the best distance is reset here.
-      if (target.second || !c.goal?.frontier?.materials || !(d<=target.initial-12 && d<=target.best+12) ||
+      if (target.second || !c.goal?.frontier?.materials || !starting && !(d<=target.initial-12 && d<=target.best+12) ||
           extra && !(clearPass && ready && d<=target.initial/2 && d<=target.resumeGap-108))
         return cancel("pressure");
       target.pause=c.now;
+      if (starting) target.starting=true;
       if (extra) target.second=true;
-      c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start,...(extra && {passing:true})});
+      c.emit("material-search-pause",{distance:Math.round(d),ms:c.now-target.start,
+        ...(starting && {starting:true}),...(extra && {passing:true})});
       return;
     }
     if (target.pause==null || !ready) return;
+    if (target.starting && c.goal?.frontier?.materials) {
+      const d=distance(pose,target.view);
+      if (d>target.initial) return cancel("cost");
+      if (d>target.initial-12) return;
+    }
     const need=demand();
     if (!need?.parts?.size) return cancel("resolved");
     if (!matches(need)) return cancel("unavailable");
@@ -132,6 +145,7 @@ export function merchantSearch(c) {
       return cancel("cost");
     c.emit("material-search-resume",{distance:Math.round(d),ms:c.now-target.pause,left});
     delete target.pause;
+    delete target.starting;
     target.resumeGap=d;
   }
   function direction(pose,track,demand) {

@@ -226,11 +226,13 @@ function itemProperties(h,item,a) {
   const props = a.properties || {};
   const prop = (id,name=wearFields.get(id)) => props.ints?.[name] ?? props.ints?.[id] ?? h?.TryGetObjectIntProperty(guid,id);
   const flags = h?.TryGetObjectDescFlags(guid);
-  const restricted = !!(item.attuned || item.bonded || prop(114,"Attuned") || prop(33,"Bonded") ||
+  const otherRestriction = !!(item.attuned || prop(114,"Attuned") ||
     flags & 0x11000000 || props.bools?.Retained || props.bools?.[91] || h?.TryGetObjectBoolProperty?.(guid,91) ||
     ["Quest","QuestRestriction","Inscription",33,37,7].some(k=>props.strings?.[k] ||
       typeof k==="number" && h?.TryGetObjectStringProperty?.(guid,k)) ||
     prop(188) || prop(257) || prop(259));
+  const bond=prop(33,"Bonded");
+  const restricted=!!(otherRestriction || item.bonded || bond);
   const protectedItem=restricted || !!a.spellBook?.length;
   const booster = prop(89,"BoosterEnum"), boost = prop(90,"BoostValue");
   // Charges change in the inventory before an old appraisal is replaced.
@@ -258,6 +260,15 @@ function itemProperties(h,item,a) {
     (a.wcid!=null && a.wcid!==item.wcid || !agrees(props.ints,"ItemType",1,item.itemType) ||
       item.value!=null && !agrees(props.ints,"Value",19,item.value) ||
       item.stackSize===1 && !agrees(props.ints,"StackSize",12,1));
+  // Bonding alone need not pin an old piece of armor to the body.
+  // This exception is only for putting it back in this player's pack
+  // and restoring it on failure. It stays protected for every trade.
+  const stowable=item.bonded===1 && bond===1 && !otherRestriction && !a.spellBook?.length &&
+    agrees(props.ints,"Bonded",33,1) && agrees(props.ints,"Attuned",114,0) &&
+    !special && !conflict && !lesson && !charges && !boost && !kit &&
+    flags!=null && [2,4].includes(item.itemType) && validLocations>0 &&
+    agrees(props.ints,"ValidLocations",9,validLocations) && item.stackSize===1 &&
+    !(item.maxStackSize>1) && !item.requiresBackpackSlot && !item.itemsCapacity && !item.containersCapacity;
   // A healer's boost is a skill modifier. Use the disclosed vital and
   // the remaining charges, even if the object also carries a food flag.
   // Keep the ordinary healer default on clients that omit the vital.
@@ -273,7 +284,7 @@ function itemProperties(h,item,a) {
   }
   return { ...item, flags, protectedItem, role, boost, charges, targetedKit:!!role && kit>0,
     ...(role && kit>0 && {multiplier:kit}),
-    ...(inert && {inert:true}),...(special && {special:true}),
+    ...(inert && {inert:true}),...(special && {special:true}),...(stowable && {stowable:true}),
     validLocations,...(passive && {passive:true}),...(conflict && {conflict:true}),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
     ...(Number.isFinite(conversion) && {conversion}),
@@ -306,7 +317,9 @@ export function upgrade(items, known, stats, blocked, holdHand=false) {
     // exchange. Do not let it hide a usable find or consume the slot retry.
     if (worn.length && row.protectedItem && [2,4].includes(row.itemType)) continue;
     const old = known.get(worn[0]?.guid);
-    if (worn.length && (!score(old) || old.protectedItem || old.itemType !== item.itemType ||
+    const stow=old?.stowable && old.guid===worn[0]?.guid && old.wcid===worn[0]?.wcid &&
+      old.validLocations===mask && old.equipMask===mask && meets(old.requirements,stats);
+    if (worn.length && (!score(old) || old.protectedItem && !stow || old.itemType !== item.itemType ||
         score(row) <= score(old)*1.1)) continue;
     choices.push({guid:item.guid,mask,gain:score(row)-score(old)});
   }

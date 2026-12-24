@@ -22,7 +22,7 @@ function peerStep(m,now,mode,level,base) {
       m.cooldown?.challenge>now || m.cooldown?.peerTrial>now ||
       m.recentDeaths?.some(t=>now-t<REVIEW_MS)) return;
   let bouts=0, paid=0, measured=0, types=0, fresh=false, retreats=0, health=0;
-  let landed=0, failed=0, defended=0, taken=0;
+  let landed=0, failed=0, defended=0, taken=0, lower=0, upper=0;
   for (const [key,profile] of Object.entries(db.profiles)) {
     const row=levelEncounter(profile,level);
     if (!(row && row.enemy>=.8*level && row.enemy<=1.2*level &&
@@ -39,6 +39,14 @@ function peerStep(m,now,mode,level,base) {
       measured+=row.paidMeasured;
       types++;
       if (id===peer.id && row.at>=peer.at) fresh=true;
+      // A recently paid peer on either side supplies a scale for the
+      // spacing of levels seen in play. An interrupted lock cannot
+      // supply either endpoint, even when the pooled record is good.
+      if (r.paid>=3 && r.paid===r.bouts && r.wins===r.bouts && r.health<=150*r.paid &&
+          r.effectiveContact>=.7 && Number.isSafeInteger(row.enemy)) {
+        if (row.enemy<level) lower=Math.max(lower,row.enemy);
+        else upper=Math.max(upper,row.enemy);
+      }
     }
     health+=r.health;
     retreats+=r.retreats;
@@ -54,7 +62,29 @@ function peerStep(m,now,mode,level,base) {
   const defence=posterior(defended,defended+taken)?.lower;
   if (!(resolved>=.7 && contact>=.75 && defence>=.6)) return;
   const reserve=Math.min(resolved,contact,defence,1-health/(200*paid));
-  return Math.max(1,Math.round(.2*level*reserve));
+  const extra=Math.max(1,Math.round(.2*level*reserve));
+  return {extra,lower,upper};
+}
+
+// The ordinary step can fall entirely between personally observed
+// levels. Only compare the next measured level, at most one successful
+// spacing away. Finding any nearer option closes the gap immediately.
+function observedStep(m,now,start,step,base) {
+  const {extra,lower,upper}=step;
+  if (!lower || !upper || upper+extra<start || base.danger || base.retreats ||
+      base.wins<.9*base.bouts || !m.types) return;
+  const ceiling=Math.min(upper+(upper-lower),Math.floor(1.6*m.level));
+  if (ceiling<=start+extra) return;
+  let next=Infinity,count=0;
+  for (const key in m.types) {
+    const r=m.types[key];
+    if (!r || r.variable || !Number.isSafeInteger(r.level) || r.level<=start ||
+        r.level>ceiling || !(r.at>0 && r.at<=now && now-r.at<3600000)) continue;
+    if (r.level<=start+extra) return;
+    if (r.level<next) {next=r.level;count=0;}
+    if (r.level===next) count++;
+  }
+  if (count>=2) return next;
 }
 
 export function challengeRange(m,now) {
@@ -63,9 +93,10 @@ export function challengeRange(m,now) {
       !currentEncounter(db?.baselines?.[db.mode],now,level)) return;
   const mode=db.mode, base=encounterTotals(db.baselines[mode]);
   const peerTrial=!roomToExplore(db,now,level);
-  const extra=peerTrial && peerStep(m,now,mode,level,base);
-  if (peerTrial && !extra) return;
+  const peers=peerTrial && peerStep(m,now,mode,level,base);
+  if (peerTrial && !peers) return;
   const start=Math.max(level+1,Math.floor(1.2*level));
+  const observed=peers && observedStep(m,now,start,peers,base);
   const reserve=clamp(1-base.health/(40*base.bouts));
   const step=Math.max(1,Math.round(level*.2*reserve*base.effectiveContact));
   const run=m.discovery?.smaller;
@@ -77,6 +108,10 @@ export function challengeRange(m,now) {
   const proven=new Set(), avoid=new Set(), paid=new Map(), wins=[];
   for (const [key,row] of Object.entries(db.profiles)) {
     const [id,style]=key.split("/").map(Number);
+    if (observed && row.enemy===observed && currentEncounter(row,now,level,observed,6*3600000)) {
+      const r=encounterTotals(row);
+      if (r.deaths || r.danger || r.retreats || r.lost || r.health>150*r.bouts) avoid.add(id);
+    }
     if (!currentEncounter(row,now,level) || m.types?.[id]?.variable) continue;
     const r=encounterTotals(row);
     if (r.retreats || r.deaths || r.danger || r.health>150*r.bouts) avoid.add(id);
@@ -94,9 +129,10 @@ export function challengeRange(m,now) {
     proven.add(id);
     highest=Math.max(highest,enemy);
   }
-  const limit=Math.min(trialCeiling(level),peerTrial ? start+extra :
+  const limit=Math.min(trialCeiling(level),peerTrial ? start+peers.extra :
     Math.max(highest+step,start+step*(looking?2:1)));
-  return {mode,start,limit,proven,avoid,paid,cooling:m.cooldown?.challenge>now,peerTrial};
+  return {mode,start,limit,proven,avoid,paid,cooling:m.cooldown?.challenge>now,peerTrial,
+    ...(observed && {observed})};
 }
 
 // A win ends a streak against smaller opponents. Its own type remains
@@ -104,14 +140,16 @@ export function challengeRange(m,now) {
 // limit for unrelated foes, and unproven trials are still paced.
 export function canAssess(range,id,level) {
   return !!range && !range.avoid.has(id) && (!range.cooling || range.proven.has(id)) &&
-    level>range.start && (level<=range.limit || level===range.paid.get(id));
+    level>range.start && (level<=range.limit || level===range.paid.get(id) || level===range.observed);
 }
 
 export function challengeFor(range,p,m) {
   if (!range || !p.wcid || !p.guid || p.avoid || m.types?.[p.wcid]?.variable ||
       !Number.isInteger(p.level) || !canAssess(range,p.wcid,p.level)) return;
+  const observed=range.peerTrial && range.observed===p.level;
+  if (observed && m.types?.[p.wcid]?.level!==p.level) return;
   return {level:p.level,mode:range.mode,limit:Math.max(p.level,range.limit),proven:range.proven.has(p.wcid),
-    ...(range.peerTrial && {peerTrial:true})};
+    ...(range.peerTrial && {peerTrial:true}),...(observed && {observedStep:true})};
 }
 
 // A penalty can leave almost no opponents between the recovery limit

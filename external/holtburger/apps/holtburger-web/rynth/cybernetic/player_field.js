@@ -1148,8 +1148,8 @@ function retraced(track,now,start,x,y,u,v) {
 // Only compare the clearance of bearings through a previous stall.
 // A step must still pass the present walk's safety and progress tests.
 function pastStop(lead,x,y) {
-  const p=lead?.detour;
-  if (!p || !lead.repeat || !lead.key || lead.transfer || lead.allowance || lead.continuing ||
+  const p=lead?.repeat ? lead.detour : lead?.approachStop;
+  if (!p || !lead.key || lead.transfer || lead.allowance || lead.continuing || lead.inspect || lead.similar ||
       !(lead.d>144 && p.weight>0 && p.weight<=1 && Math.hypot(p.x-x,p.y-y)<=192)) return;
   function clearance(a,b) {
     const dx=lead.x-a, dy=lead.y-b;
