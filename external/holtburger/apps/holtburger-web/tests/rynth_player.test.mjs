@@ -27033,6 +27033,61 @@ test("the five minute opportunity price ages payments separately within a burst"
   }
 });
 
+test("a missed room and a later stalled walk limit the same old lead after ordinary history is evicted",()=>{
+  for (const mode of ["far","near","local","other crossing","other room","other marker","other flags",
+      "new appraisal","new sight","already walking","no delay","short delay","bad delay","near stall",
+      "future","older stall","stale","new outcome","wrong clock","no miss","changed receipt","wrong cell"]) {
+    const d=mode==="near"?1050:mode==="local"?104:1650;
+    const {c,h,step,now,record,memory:m,events,calls}=searchField(0,d);
+    const model=c.interactions.model;
+    h.TryGetObjectPosition=()=>undefined;
+    const room=(record.objCellId>>>16)*65536+0x103;
+    const p={...record,objCellId:room,x:record.x+15,viewpoint:{...record},roomSeen:record.at};
+    const key="portal:371:"+tile(p);
+    const facts={wcid:371,flags:1,advertised:227,at:now-910000};
+    m.discovery.openings={[key]:p};
+    m.portalFacts={[key]:facts};
+    if(mode==="already walking") {
+      step(now);
+      assert.ok(events.some(e=>e.type==="entrance-search"));
+    }
+    const miss={...facts,cell:room,at:now-905000};
+    const delay=p.delay={at:now-240000,appraised:facts.at,near:d+200,ms:32000};
+    if(mode==="local") delay.near=1450;
+    if(mode==="short delay") delay.ms=1300;
+    if(mode==="bad delay") delay.ms=90001;
+    if(mode==="no delay") delete p.delay;
+    if(mode==="near stall") delay.near=99;
+    if(mode==="future") delay.at=now+1;
+    if(mode==="older stall") delay.at=miss.at-1;
+    if(mode==="new appraisal") facts.at=now-1000;
+    if(mode==="new sight") p.roomSeen=p.at=now-120000;
+    if(mode==="other marker") facts.advertised++;
+    if(mode==="other flags") facts.flags+=16;
+    if(mode==="wrong clock") delay.appraised++;
+    if(mode==="changed receipt") miss.wcid++;
+    if(mode==="wrong cell") miss.cell++;
+    if(mode==="new outcome") m.places[key]={outcome:"success",success:1,at:now-20000};
+    if(mode==="other crossing") m.portals["portal:371:"+(room+4)]={wcid:371,cell:room+5,at:now,from:p};
+    m.discovery.streetMiss=mode==="no miss"?{}:{[mode==="other room"?key+"0":key]:miss};
+    if(mode==="stale") c.now=now+4*REVIEW_MS;
+    const limited=["far","near","local","other crossing","already walking"].includes(mode);
+    assert.equal(model.roomConfidence(key,p),limited ? .5 : 1,mode);
+    assert.equal(model.roomConfidence(key,{...p,guid:81}),1,mode);
+    assert.equal(model.roomConfidence(key,{...p}),1,mode);
+    assert.equal(model.eligibleOpening(key,p),true,mode);
+    if(mode==="already walking"){
+      assert.equal(c.voyages.direction(h.snap.pose,[],model.eligibleOpening,true)?.key,key);
+    } else if(!["stale","new outcome"].includes(mode)) {
+      step(now);
+      assert.equal(events.some(e=>e.type==="entrance-search"),!["far","other crossing"].includes(mode),mode);
+    }
+    assert.ok(!m.portalDenials?.[key] && !m.portals[key]);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
 test("repeated failures to reach matching rooms shorten only new speculative walks across areas",()=>{
   for (const mode of ["distant","closer","local","one area","two rooms","different marker","missing marker",
       "expired","denied","changed","no evidence","old outcome","crossed","other failure","other type",
@@ -29291,6 +29346,61 @@ test("a travel warning from attributed hits on unmeasured opponents leaves defen
     assert.equal(study.retreatCost(opponent,false,REVIEW_MS),undefined);
     assert.equal(m.encounters.profiles["811/2"].enemy,0);
     c.detach();
+  }
+});
+
+test("two separate shortfalls at one unchanged rank can support a single higher quote",async()=>{
+  const {delayLesson,studyWaits}=await import("../rynth/cybernetic/player_book.js");
+  for(const mode of ["repeat","first","next rank","other item","other spell","other training",
+      "old","cheap","changed","missing","late","not held","short return","constrained","unfunded",
+      "reserve","older","different skill","other base","other bonus","cap","one over","reloaded"]) {
+    const {c,stats,memory:m,skills,policy,attach,calls}=student();
+    c.lastPenalty=m.vitae=0;
+    m.level=stats.level;m.lastXp=600000;
+    const old={from:13,to:14,ms:3200,paid:40,xp:116000,linkedXp:100000};
+    m.encounters.levelPace={start:{level:14,at:5000,xp:500000,paid:185,linkedXp:235000},recent:[old]};
+    const rate={training:2,n:5,gain:5};
+    m.training={productivity:{},returns:{"skills:901":rate},
+      schoolFunds:{trial:{from:12000,spent:mode==="unfunded"?3400:0,initial:12}}};
+    stats.unspentXp=mode==="constrained"?2150:18000;
+    const skill=skills[901]={training:2,nextCost:mode==="one over"?4251:mode==="cap"?4250:
+      mode==="cheap"?2125:2200,ranks:5,base:10,current:15};
+    const p={kind:"study",key:"study:508",guid:1234,wcid:199,id:508,sent:1000,
+      studySkill:901,useDone:true,studyNotice:true,mentionsSkill:true,retained:true};
+    const waits=studyWaits(c);
+    c.now=10500;
+    if(mode!=="first")delayLesson(m.cooldown,p,c.now,waits);
+    c.now+=mode==="old"?9200000:7300000;
+    p.sent=c.now-9500;
+    m.magic.spells[50].at=c.now-1000;
+    if(mode==="other item") p.guid++;
+    if(mode==="other spell"){p.id++;p.key="study:"+p.id;}
+    if(mode==="next rank")skill.ranks++;
+    if(mode==="other training")skill.training=3;
+    if(mode==="short return")rate.gain=2;
+    if(mode==="late")old.paid=23;
+    delayLesson(m.cooldown,p,c.now,waits);
+    policy.result(p,false);
+    const receipt=m.training.proficiency.at(-1);
+    if(mode==="changed")skill.nextCost++;
+    if(mode==="other base")receipt.base++;
+    if(mode==="other bonus")skill.current--;
+    if(mode==="different skill")receipt.skill++;
+    if(mode==="missing")delete m.training.proficiency;
+    if(mode==="older")m.training.reading.remaining=2125;
+    if(mode==="reloaded")m.training=structuredClone(m.training);
+    const t=mode==="reloaded"?attach():policy,key="skills:901",waiting=()=>mode!=="not held";
+    const offer=t.needs(mode==="reserve"?{[key]:1}:null,null,waiting);
+    const expected=["repeat","cheap","reloaded","cap"].includes(mode);
+    assert.equal(!!offer?.[key],expected,mode);
+    assert.deepEqual(calls,[]);
+    if(!expected)continue;
+    const order={key,basis:"practice",cost:skill.nextCost};
+    t.beforeRaise(order);
+    assert.ok(order.studyPractice,mode);
+    assert.equal(m.training.reading.remaining,0);
+    assert.equal(m.training.schoolFunds.trial.spent,order.cost);
+    assert.equal(attach().needs(null,null,waiting)?.[key],undefined,mode);
   }
 });
 
@@ -38221,6 +38331,74 @@ test("a stalled courtyard corner checks both commanded paths before rejoining th
       }
       x=u;y=v;
     }
+  }
+});
+
+test("two aligned timeouts can price the walk toward another nearby unknown block",async()=>{
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  for (const mode of ["turn","small","same side only","threat","unsafe","different","remote","same",
+      "short","break","jump","sparse","net","recent","credit","combat","home","death","study",
+      "missing","new","marked","blocked","early","changed","old","water","unresolved","supplies","hunt","return","lead"]) {
+    const {m,pose,north,south,now}=openMargins();
+    pose.cellResolved=mode!=="unresolved";
+    m.bearing=Math.PI/2;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const here=pose.objCellId>>>16, direct=here+1, side=here-513;
+    const first=here+(mode==="different"?-2:mode==="remote"?5:mode==="same"?258:2);
+    const second=here+258;
+    const unseen=new Set([first,second,direct]);
+    if (mode!=="same side only") unseen.add(side);
+    for(let i=-3;i<=3;i++) for(let j=-3;j<=3;j++) {
+      const block=here+256*i+j;
+      if (!unseen.has(block)) occupyLandblock(m,{objCellId:block*65536+1},now-120000);
+    }
+    const map=m.discovery.blocks;
+    map.last=now-120000;
+    const then=now-80000;
+    const f=m.discovery.frontier={block:second,x:x+192,y:y+384,best:Math.hypot(192,384),at:then,
+      start:then,misses:[{block:first,at:then}]};
+    const ctx={intent:{mode:"explore"},quietSince:then-10000,
+      track:Array.from({length:51},(_,i)=>{
+        const k=i%10,d=(mode==="short"?2:mode==="small"?4:10)*Math.min(k,10-k);
+        return {at:then+1600*i,xy:[x+d,y+(mode==="net"?(50-i)*2:0)]};
+      })};
+    if(mode==="sparse") ctx.track.splice(0,6);
+    if(mode==="break") ctx.track.splice(14,10);
+    if(mode==="jump") ctx.track[12].xy[1]+=32;
+    if(mode==="recent") ctx.quietSince=then+1000;
+    if(mode==="credit") m.economy={productive:then+1000};
+    if(mode==="combat") m.strategy={lastPaid:then+1000};
+    if(mode==="home") m.sanctuary={at:then+1000};
+    if(mode==="death") m.recentDeaths=[then+1000];
+    if(mode==="study") m.metrics.lastXpMs=then+1000;
+    if(mode==="missing") delete ctx.quietSince;
+    if(mode==="new") map.last=then+1000;
+    if(mode==="marked") occupyLandblock(m,{objCellId:first*65536+1},now-100000);
+    if(mode==="blocked") f.misses[0].blocked=true;
+    if(mode==="early") f.at=now-10000;
+    if(mode==="changed") f.misses[0].at-=12000;
+    if(mode==="old") {
+      f.start=f.misses[0].at=now-160000;
+      ctx.quietSince=now-180000;
+      map.last=now-180000;
+      ctx.track.forEach((p,i)=>p.at=now-(50-i)*3200);
+    }
+    if(mode==="water") rememberSeaBlock(ctx.session={},side*65536,new Uint8Array(81).fill(16));
+    if(mode==="supplies") ctx.intent.mode="supply";
+    if(mode==="hunt") ctx.intent.mode="hunt";
+    if(mode==="return") ctx.intent.returning=true;
+    const count=map.count, lead=mode==="lead"?{key:"seen",x,y:y+480,d:480}:undefined;
+    const threats=mode==="threat"?[{...north,y:pose.y+75}]:[];
+    const west={...south,x:pose.x-44,y:pose.y-22};
+    if(mode==="unsafe") west.hazard=true;
+    const g=frontierChoice(north,[north,south,west],m,pose,now,()=>true,lead,undefined,threats,ctx);
+    const turn=mode==="turn" || mode==="unsafe";
+    const cost=turn || mode==="same side only" || mode==="water"?384:mode==="small"?200:undefined;
+    assert.equal(f.block,turn?side:lead || mode==="early"?second:direct,mode);
+    assert.equal(f.turnCost,cost,mode);
+    assert.equal(map.count,count,mode);
+    if(mode==="turn") assert.equal(g.x,west.x);
+    if(mode==="unsafe") assert.notEqual(g.x,west.x);
   }
 });
 

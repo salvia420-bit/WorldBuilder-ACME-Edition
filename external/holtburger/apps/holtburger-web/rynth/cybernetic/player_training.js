@@ -64,7 +64,7 @@ const whole=n=>Number.isSafeInteger(n) && n>=0;
 // many levels. Reprice one acknowledged lesson only when both the
 // completed level and the new level support it. Each estimate keeps
 // 24 fights at the long-run average. The XP account stays unchanged.
-function readingPrice(c,key,skill,since=c.now) {
+function readingPrice(c,key,skill,since,reading) {
   const {memory:m,stats,now}=c, db=m.encounters, mean=db.xp/db.paid;
   const {start,recent:levels}=db.levelPace || {}, last=Array.isArray(levels) && levels.at(-1);
   const ret=m.training?.returns?.[key];
@@ -81,7 +81,17 @@ function readingPrice(c,key,skill,since=c.now) {
         db.xp-start.linkedXp<=m.lastXp-start.xp)) return Math.floor(mean);
   const price=(xp,n)=>(xp+24*mean)/(n+24);
   const recent=price(db.xp-start.linkedXp,db.paid-start.paid);
-  return Math.floor(Math.max(mean,Math.min(recent,price(last.linkedXp,last.paid))));
+  const unit=Math.floor(Math.max(mean,Math.min(recent,price(last.linkedXp,last.paid))));
+  // The same scroll gave the same answer after its full wait at
+  // unchanged proficiency. Let the two observations justify one
+  // indivisible rank, without increasing the shared allowance.
+  if (!(skill.nextCost>unit && skill.nextCost<=2*unit && reading &&
+      Array.isArray(m.training.proficiency))) return unit;
+  const repeated=m.training.proficiency.some(r=>r?.id===reading.lesson && r.at===reading.at &&
+    (r.repeat===1 || r.repeat===2) && !r.improved && r.skill===reading.id &&
+    r.training===skill.training && r.ranks===skill.ranks && r.base===skill.base &&
+    whole(r.current) && r.current===skill.current);
+  return repeated ? skill.nextCost : unit;
 }
 function practiceFunds(kind,db,stats,previous,price=db.xp/db.paid) {
   const active=kind==="active", entry=previous ?? {from:db.xp,spent:0,
@@ -180,7 +190,7 @@ function schoolOffers(c,roles,owned,reserved,offers,firstLesson,waiting) {
     if (returns?.training===skill.training && returns.n>=3 && !(returns.gain>=.5*returns.n)) continue;
     const kind=practiced?"active":"trial";
     const funds=practiceFunds(kind,db,stats,training.schoolFunds?.[kind],
-      studying ? readingPrice(c,key,skill) : undefined);
+      studying ? readingPrice(c,key,skill,now,reading) : undefined);
     if (funds && studying) {
       funds.limit=Math.min(funds.limit,reading.remaining);
       funds.reading=reading;
@@ -294,9 +304,10 @@ export function skillTraining(c,issue,owned) {
           skill?.training>=2 && whole(skill.ranks) && whole(skill.base) && valid(skill.nextCost) &&
           valid(c.stats.level) && whole(db?.xp) && whole(db.paid) && db.paid>=24 && db.xp>=db.paid &&
           usage(m,c.now).paid>=8) {
-        (m.training ??= {}).reading={id:p.studySkill,lesson:p.id,at:c.now,level:c.stats.level,
-          training:skill.training,rank:skill.ranks,base:skill.base,
-          remaining:readingPrice(c,"skills:"+p.studySkill,skill,p.sent)};
+        const reading={id:p.studySkill,lesson:p.id,at:c.now,level:c.stats.level,
+          training:skill.training,rank:skill.ranks,base:skill.base};
+        reading.remaining=readingPrice(c,"skills:"+p.studySkill,skill,p.sent,reading);
+        (m.training ??= {}).reading=reading;
       }
       return;
     }

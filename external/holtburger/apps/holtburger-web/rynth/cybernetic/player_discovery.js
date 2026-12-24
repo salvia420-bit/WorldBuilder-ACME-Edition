@@ -741,14 +741,26 @@ export function discovery(c) {
   }
   // Only shorten speculative walks. Three distinct rooms in at least
   // two blocks are needed to generalize beyond a single bad approach.
-  // Give access two optimistic observations. Any confirmed crossing
-  // of the same type restores the full scouting range.
+  // A crossing cancels the inference from OTHER rooms. A street
+  // failure here plus a later stalled approach to this exact room
+  // remain two observations even if scouting evicted the place row.
   function roomConfidence(key,p) {
     if (!db.streetMiss || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId) ||
         !portalView(p) || m.portals[key]) return 1;
     const a=m.portalFacts?.[key];
     if (!a?.wcid || a.requiresQuest || !a.advertised || a.flags==null ||
         key!=="portal:"+a.wcid+":"+tile(p)) return 1;
+    const miss=db.streetMiss[key], delay=p.delay;
+    const same=p===db.openings?.[key] && !m.places[key] && !m.portalDenials?.[key] &&
+      miss?.cell===p.objCellId && sameRoomFacts(a,miss) &&
+      a.at>=0 && c.now-a.at<86400000 && a.at<=miss.at && miss.at<delay?.at &&
+      p.roomSeen===p.at && p.at>=0 && p.at<=delay.at && delay.appraised===a.at &&
+      delay.at<=c.now && c.now-delay.at<4*REVIEW_MS &&
+      Number.isSafeInteger(delay.ms) && delay.ms>=15000 && delay.ms<=90000 &&
+      Number.isFinite(delay.near) && delay.near>144;
+    // Start with two optimistic observations. Never shorten the
+    // range twice when the same walk also meets the wider test.
+    const range=same ? .5 : 1;
     let count=0, block, distinct=false;
     for (const k in db.streetMiss) {
       const r=db.streetMiss[k], place=m.places[k], fresh=m.portalFacts[k];
@@ -761,9 +773,9 @@ export function discovery(c) {
       if (block!==(r.cell>>>16)) distinct=true;
       count++;
     }
-    if (!distinct || count<3) return 1;
-    for (const k in m.portals) if (m.portals[k]?.wcid===a.wcid) return 1;
-    return 2/(2+count);
+    if (!distinct || count<3) return range;
+    for (const k in m.portals) if (m.portals[k]?.wcid===a.wcid) return range;
+    return Math.min(range,2/(2+count));
   }
   function repeatedRoom(key,p) {
     if (streetStops.size<2 || !p?.viewpoint || p.guid || !isEnvCellId(p.objCellId)) return false;

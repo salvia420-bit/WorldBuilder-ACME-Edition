@@ -866,6 +866,37 @@ export function deferFrontier(m,pose,g,now) {
   return {interruptions:r.n,ms:now-r.start};
 }
 
+// A second timeout in the same direction can end a long walk near
+// its starting point even when every individual step succeeded.
+// Price only this next choice, using the observed excess distance.
+function repeatedBearing(m,f,x,y,now,track,quietSince) {
+  const prior=f.misses.at(-1), start=f.start;
+  if (!prior || prior.blocked || !validBlock(prior.block) || prior.block===f.block ||
+      prior.at!==start || now-start>150000 || !track?.length ||
+      !(Number.isFinite(quietSince) && quietSince>=0 && start>=Math.max(quietSince,
+        m.discovery.blocks.last ?? 0,m.metrics?.lastXpMs ?? 0,m.strategy?.lastPaid ?? 0,
+        m.economy?.productive ?? 0,m.recentDeaths?.at(-1) ?? 0,m.sanctuary?.at ?? 0))) return;
+  const facing=block=>{
+    const u=(block>>>8)*192+96-x,v=(block&255)*192+96-y,d=Math.hypot(u,v);
+    if (d>0 && d<=4*192) return [u/d,v/d];
+  };
+  const a=facing(prior.block),b=facing(f.block);
+  if (!a || !b || a[0]*b[0]+a[1]*b[1]<.5) return;
+  let px=x,py=y,time=now,walk=0;
+  for (let i=track.length-1;i>=0;i--) {
+    const {at,xy:[u,v]}=track[i];
+    if (at<start) break;
+    const step=Math.hypot(px-u,py-v);
+    if (!(at<=time && time-at<=12000 && step<=20 && Math.hypot(x-u,y-v)<=192)) return;
+    walk+=step;
+    px=u;py=v;time=at;
+  }
+  const net=Math.hypot(x-px,y-py);
+  if (time-start>4000 || walk<192 || net>96) return;
+  const u=a[0]+b[0],v=a[1]+b[1],len=Math.hypot(u,v);
+  return {x:u/len,y:v/len,cost:Math.min(384,walk-net)};
+}
+
 function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,quietSince) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
@@ -877,6 +908,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,qui
   const walk=!recent && intent?.mode==="explore" && !intent.returning && intent.widenMs>0 &&
     track?.length && walkingCost(track,now);
   const review=walk>0 ? m.economy?.last?.closed : undefined;
+  let timeout;
   if (f.wideAt===review && f.detourAt===recent?.at && (f.pressureShift==null || mismatched) &&
       (!f.earlyBlocks || mismatched && !intent.widenMs && now-f.start<75000 &&
         m.strategy?.lastPaid<f.start && f.start>=(m.sanctuary?.at ?? 0) &&
@@ -897,7 +929,12 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,qui
       Number.isFinite(quietSince) && quietSince>=0 && now-f.at<75000 &&
       walkedCircuit(track,now,Math.max(quietSince,f.at,map.last ?? 0,
         m.metrics?.lastXpMs ?? 0,m.economy?.productive ?? 0),x,y,2);
-    if (circling || now-f.at>=(trial?15000:75000)) setAside(f,now,trial || circling);
+    if (circling || now-f.at>=(trial?15000:75000)) {
+      if (!trial && !circling && !recent && intent?.mode==="explore" && !intent.returning &&
+          f.margin==null && f.pressureShift==null && f.detourAt==null)
+        timeout=repeatedBearing(m,f,x,y,now,track,quietSince);
+      setAside(f,now,trial || circling);
+    }
     else if (!trial || now-f.start<intent?.widenMs) return f;
   }
   delete f.retries;
@@ -914,6 +951,7 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,qui
   delete f.skirtSea;
   delete f.detourAt;
   delete f.backCost;
+  delete f.turnCost;
   delete f.wideAt;
   delete f.earningShift;
   delete f.earningBlocks;
@@ -925,6 +963,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,qui
   const rates=!margin && !sidePay && mismatched && !recent && !intent.widenMs &&
     earningRegion(m,x,y,now,avoid,intent,undefined,siteLevel);
   const regional=wider || sidePay || rates;
+  const turn=!regional && !margin && timeout;
+  if (turn) f.turnCost=Math.round(turn.cost);
   const back=recent && !regional && !margin && gap(recent.x,recent.y);
   const reach=intent?.mode==="explore" && intent.reference>0 ? 48+48*unit(intent.expansion) : 0;
   const away=!regional && !margin && intent?.mode!=="hunt" && !intent?.returning &&
@@ -953,7 +993,8 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,qui
     // the excess distance we actually walked there. A crosswise or
     // outward bearing costs nothing. All destinations remain eligible.
     const costBack=back && d>0 ? recent.cost*unit(((recent.x-x)*(u-x)+(recent.y-y)*(v-y))/(back*d)) : 0;
-    const rank=d-bias-shift-course+costBack;
+    const along=turn && d>0 ? turn.cost*unit((turn.x*(u-x)+turn.y*(v-y))/d) : 0;
+    const rank=d-bias-shift-course+costBack+along;
     if (rank>=best) return;
     // An unknown block beyond an observed stretch of open sea is
     // a poor straight bearing. Allow the same twelve-block search
@@ -1349,6 +1390,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(goal.earlierBlocks && {earlierBlocks:goal.earlierBlocks}),
       ...(goal.earningShift!=null && {earningShift:goal.earningShift,earningBlocks:goal.earningBlocks}),
       ...(goal.outward!=null && {outward:goal.outward}),
+      ...(goal.turnCost && {turnCost:goal.turnCost}),
       ...(harvest && {harvest:true}),
       ...(lead?.continuing && {continuing:true}),
       ...(lead?.inspect && {reinspect:true}),
