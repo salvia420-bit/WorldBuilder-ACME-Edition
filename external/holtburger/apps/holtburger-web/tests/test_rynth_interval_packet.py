@@ -15,6 +15,11 @@ def totals(**extra):
 
 
 class ClosedEvidence(unittest.TestCase):
+    def test_reasoning_review_keeps_the_comparison_and_control_offline(self):
+        for requirement in ("paid per active hour", "directXp per payment", "rival explanation",
+                            "unresolved", "paired control", "No game strategies"):
+            self.assertIn(requirement, report.PROMPT)
+
     def test_clearance_counts_one_walk_and_keeps_details_local(self):
         secret=dict(wcid=78674411,name='PRIVATE',level=77663333,metres=74115999,margin=48)
         w=dict(secret,count=1,recovery=True)

@@ -226,7 +226,37 @@ export function merchantSearch(c) {
     const p=target.view,[x,y]=worldXY(p.objCellId,p.x,p.y);
     return {x,y,d,supplier:true,materials:true};
   }
-  return {sight,direction,cancel,observe,searching:()=>!!target,
+  // For an unpriced search only, compare the observed walk per untried
+  // counter. Two different live sellers have to justify stopping short.
+  // Grant one inspection on the original clock, with no stock credit.
+  function nearer(pose,live,demand,eligible) {
+    if (!validTime() || target.pause!=null || target.hits || target.shelf ||
+        !isOutdoorCell(pose.objCellId) || pose.cellResolved!==true ||
+        live.some(p=>p.kind==="attune" || p.kind==="portal" && p.distance<60)) return;
+    const remaining=Math.min(target.best,distance(pose,target.view));
+    if (!(remaining>60 && remaining<=target.initial-12)) return;
+    let first,distinct=false;
+    const price=d=>d*target.walk+12000;
+    const until=target.start+target.budget;
+    for (const p of live) {
+      if (p.kind!=="shop" || p.at!==c.now || !p.guid || !validSeller(p) ||
+          p.cellResolved===false || p.uncertainPosition || !isOutdoorCell(p.objCellId)) continue;
+      const k="shop:"+p.wcid+":"+tile(p), d=distance(pose,p);
+      if (k===target.key) return;
+      if (m.vendors[k] || m.places?.[k] || blocked(m,tile(p),c.now) || blocked(m,k,c.now) ||
+          !(d<=60 && d<=remaining-54 && c.now+price(d)<=until &&
+            price(d)*(target.choices || 1)<2*price(remaining)) || !eligible(p,k)) continue;
+      if (first && first.wcid!==p.wcid) distinct=true;
+      if (!first || d<first.d) first={wcid:p.wcid,d,guid:p.guid};
+    }
+    if (!distinct) return;
+    const need=demand();
+    if (need?.repeated && need.refused && need.parts?.size && matches(need))
+      return {guid:first.guid,until,clock:m.cooldown.materialWalk,
+        saved:(price(remaining)/(target.choices || 1)-price(first.d)/2)/target.walk};
+  }
+
+  return {sight,direction,cancel,observe,nearer,searching:()=>!!target,
     active:key=>validTime() && target.pause==null && key===target.key};
 }
 

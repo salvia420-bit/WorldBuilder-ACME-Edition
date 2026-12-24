@@ -195,6 +195,7 @@ class Stage(unittest.TestCase):
         self.assertEqual(json.loads(self.call(self.bin / "wb-bot","skills")), {"available":False})
         budget = json.loads(self.call(self.bin / "wb-pi-tick", "--budget"))
         self.assertEqual(budget["total24h"], "0")
+        self.assertEqual(budget["model"], "meta/muse-ember")
         (self.state / "players/jev-usage.sqlite").unlink()
         self.assertIn(b"Unable to verify", self.call(self.bin / "wb-pi-tick", "--budget", expect=1))
 

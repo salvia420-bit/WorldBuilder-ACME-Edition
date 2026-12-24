@@ -260,7 +260,9 @@ QUESTIONS = {
 }
 
 PROMPT = (
-    "Software test review of an autonomous controller. Analyze the last completed window independently. "
+    "Independent developer reasoning review of the latest completed window. Compare with the previous window when available. "
+    "Separate paid per active hour from directXp per payment. Identify the larger relative change and a rival explanation. "
+    "If a denominator is zero or missing, mark the comparison unresolved. Give conclusions only. "
     "Use only these aggregate counters. In at most 85 words give one falsifiable, specific synthetic event replay "
     "with a numeric observation from the last window, a minimal counterexample "
     "or paired control, and an exact pass/fail assertion. "

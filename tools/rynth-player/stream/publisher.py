@@ -167,7 +167,7 @@ def encode(cam,preview=None):
                 status(('sending' if game else 'reconnecting') if live else 'preview',
                        frames=frames,seconds=round(now-start,1),cameraFrames=cam.count-first,
                        cameraAge=round(now-last,2),rssMiB=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss//1024,
-                       deepseek=cards[1] is not None,jev=len(cards[2]))
+                       piReview=cards[1] is not None,jev=len(cards[2]))
                 publish=now+5
             if now-start-frames/FPS>12: raise TimeoutError()
             STOP.wait(max(0,start+frames/FPS-CLOCK()))

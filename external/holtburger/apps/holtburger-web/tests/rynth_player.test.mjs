@@ -31519,6 +31519,89 @@ test("an appraised reading backlog justifies exact stack transfers up to its ord
   }
 });
 
+async function untestedMarket(t,mode) {
+  const f=await spellStall(t,"unknown");
+  const {c,h,m,events,step,pose,rows,id}=f;
+  delete rows[81];
+  pose.cellResolved=true;
+  const start=30001000,view={...pose,objCellId:0x32140011,x:31,y:112};
+  m.sites={};
+  m.discovery ??= {};
+  const sellers=m.discovery.sellers={};
+  for(let i=0;i<4;i++) {
+    const at=start-7200000+i*500;
+    const seller={objCellId:0x32140101+i,x:42+i*2,y:112,z:1,wcid:801+i,view,at,distance:12+i*2};
+    sellers["shop:"+seller.wcid+":"+tile(seller)]=seller;
+  }
+  const shortage={at:start-1000,n:2,until:start+1600000};
+  m.magic.spells[id]={attempts:0,success:0,forms:{},blocked:{},shortage,next:shortage.until};
+  if(mode==="recovering") {
+    h.TryGetVitae=()=>.95;
+    m.vitae=5;
+  }
+  m.metrics.lastXpMs=start-240000;
+  for(let n=0;n<=4;n++) {
+    pose.y=55+n*22;
+    if(c.goal) c.finish("success");
+    step(start+4000*n);
+  }
+  const deadline=m.cooldown.materialWalk;
+  assert.ok(c.goal?.frontier?.materials && c.goal.moving,mode+JSON.stringify([c.goal,events.slice(-3)]));
+  assert.equal(events.find(e=>e.type==="material-search").choices,4);
+  return {...f,start,deadline};
+}
+
+test("an unpriced material trip can finish at closer untested shops within its original allowance",async t=>{
+  for(const mode of ["live","recovering","reverse","stone","portal","start","one","twins","expired","blocked","unresolved","tired","empty","danger",
+      "short","distant","room","satisfied","changed","first","tried","failed","deadline","missing","changed stock"]) {
+    const {c,h,m,events,step,pose,rows,start,deadline,held,r,id,calls}=await untestedMarket(t,mode);
+    const positions={};
+    for(let i=0;i<(mode==="one"?1:2);i++) {
+      const d=mode==="recovering"?53+3*i:mode==="distant"?68:mode==="reverse"?46-i*4:42+i*4;
+      rows[91+i]={flags:516,wcid:mode==="twins"?790:790+i,itemType:16,distance:d};
+      positions[91+i]={...pose,objCellId:0x32120017,x:pose.x+d,cellResolved:true};
+    }
+    const get=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=g=>positions[g]||get(g);
+    const k="shop:790:"+tile(positions[91]);
+    if(mode==="blocked")m.cooldown[k]=deadline;
+    if(mode==="unresolved")pose.cellResolved=false;
+    if(mode==="tired")c.stats.vitals[3].current=72;
+    if(mode==="empty")delete h.BuyFromVendor;
+    if(mode==="danger")rows[93]={flags:20,wcid:824,distance:42,level:35};
+    if(mode==="short")pose.objCellId=0x32140001;
+    if(mode==="room")positions[92].objCellId=0x32120103;
+    if(mode==="satisfied")for(const n of new Set(r.components))
+      held.push({guid:500+n,wcid:900+n,stackSize:2,name:"Part "+n,itemType:4096});
+    if(mode==="changed")m.cooldown.materialWalk++;
+    if(mode==="first")m.magic.spells[id].shortage.n=1;
+    if(mode==="tried")m.vendors[k]={...positions[91]};
+    if(mode==="failed")m.places[k]={at:start,outcome:"blocked",streak:1};
+    if(mode==="stone")rows[96]={wcid:411,distance:32,flags:0x4000,itemType:0x10000000};
+    if(mode==="portal")rows[96]={wcid:907,distance:30,flags:0x40000,itemType:65536};
+    if(mode!=="start")pose.y+=16;
+    const now=start+(mode==="expired"?185000:18000);
+    step(now);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+600);
+    const ok=["live","recovering","reverse","deadline","missing","changed stock"].includes(mode);
+    assert.equal(!!c.goal?.nearbyMarket,ok,mode+JSON.stringify([c.goal,events.slice(-3)]));
+    assert.equal(events.filter(e=>e.type==="material-search").length,1,mode);
+    assert.equal(events.filter(e=>e.kind==="shop" && e.passing && e.ingredients).length,+ok,mode);
+    assert.equal(m.cooldown.materialWalk,deadline+(mode==="changed"?1:0));
+    assert.deepEqual(calls,[]);
+    if(!ok)continue;
+    assert.equal(c.goal.guid,mode==="reverse"?92:91);
+    assert.equal(c.goal.nearbyMarket.until,start+16000+events.find(e=>e.type==="material-search").budget);
+    if(mode==="live" || mode==="recovering" || mode==="reverse")continue;
+    if(mode==="missing")delete rows[91];
+    if(mode==="changed stock")m.vendors[k]={...positions[91]};
+    step(mode==="deadline"?c.goal.nearbyMarket.until:now+1200);
+    assert.ok(!c.goal?.nearbyMarket,mode);
+    assert.deepEqual(calls,[]);
+  }
+});
+
 test("a player following an ingredient lead recognizes that same live seller in mid stride",async t=>{
   for (const mode of ["met","other seller","no buyer","untrained","unavailable","danger","late","refilled",
       "low health","no room","changed clock","interrupted","new contact","diverted"]) {

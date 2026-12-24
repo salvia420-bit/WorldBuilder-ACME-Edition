@@ -5,7 +5,7 @@
 | Program | Local input | What a paid run sends | Output |
 | --- | --- | --- | --- |
 | [Jev](../../external/holtburger/apps/holtburger-web/rynth/cybernetic/jev_field.py) | A read-only campaign journal | Selected numeric features, categories and fixed questions via OpenRouter | Forecasts, fixed answer labels, scoring and reservations in the private study database |
-| [Pi](launchers/wb-pi-tick) | A numeric snapshot, handoff and private copies of five source files | Instructions and selected review content via OpenRouter to the configured DeepSeek model | A private handoff and at most one validated numeric proposal in a scratch copy |
+| [Pi](launchers/wb-pi-tick) | A numeric snapshot, handoff and private copies of five source files | Instructions and selected review content via OpenRouter to the configured Muse Ember model | A private handoff and at most one validated numeric proposal in a scratch copy |
 
 Both are for separate developer experiments. Neither gets a game command channel. Pi has read, write and edit tools over named review files. The [tool guard](pi/rynth-budget.js) blocks shell commands, other paths and linked files. The [validator](runtime/reviewer.py) checks the baseline, bounds and one-change rule. It never applies a proposal, runs the full suite or alters campaign memory. Tool filtering alone cannot sandbox an untrusted CLI. Inspect the package, extension and prompts before using them.
 
@@ -19,7 +19,9 @@ from interval_packet import packet, window
 evidence = packet([window(db, earlier, middle), window(db, middle, latest)])
 ~~~
 
-The operator keeps journal sequence numbers, raw observations and identity on the local machine. The module contains no network client and makes no purchases. It provides fixed-choice diagnostic questions for Jev and a separate synthetic test prompt for DeepSeek. A direct review uses the same anonymous packet for both. Each reviewer works independently, with no tools. Keep this separate from the Pi workflow below.
+The operator keeps journal sequence numbers, raw observations and identity on the local machine. The module contains no network client and makes no purchases. It provides fixed-choice diagnostic questions for Jev and an independent reasoning prompt for [Muse Ember](https://openrouter.ai/meta/muse-ember). Each receives only the anonymous counters needed for its own task. Each reviewer works independently, with no tools. Keep this separate from the Pi workflow below.
+
+Ask Muse Ember to distinguish changes in payments per active hour from changes in reward per payment. Check the larger relative change and one competing explanation against the original observations. With zero payments or missing exposure, leave the comparison unresolved. Test a synthetic case and control independently. Keep interval requests tool-free, require zero data retention, deny collection and fallbacks, and check model identity, prices and budget before accepting a receipt. Preserve earlier receipts under the original model.
 
 Only `losses` counts new deaths. `deathSec` can include recovery from an earlier interval, and `combatSec` can include time under attack or in flight. For travel delays, compare `blockedSec` and `timeoutSec` separately. Both overlap time already counted in the activity totals. A planned close approach, a rejected jump and a jump request are observations at different stages. None confirms the player moved.
 
@@ -107,7 +109,7 @@ PI_CODING_AGENT_DIR="$state/pi-agent" "$HOME/.local/share/pi/node_modules/.bin/p
   --no-context-files --no-skills --no-mcp --no-extensions
 ~~~
 
-The following command requests **one paid review** using `deepseek/deepseek-v4.1-flash`. Leave it off for independent play.
+The following command requests **one paid review** using `meta/muse-ember`. Leave it off for independent play.
 
 ~~~bash
 wb-pi-tick --live

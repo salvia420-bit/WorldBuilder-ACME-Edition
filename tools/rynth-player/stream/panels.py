@@ -114,7 +114,7 @@ def board(active,pi,jev,standby):
         text(983,130,'Awaiting a review',23)
     d.rectangle((0,540,959,719),fill='#0a1d28')
     d.rectangle((0,540,959,543),fill=BLUE)
-    text(23,576,'DEEPSEEK',22,BLUE)
+    text(23,576,'PI REVIEW',22,BLUE)
     text(183,576,'FIELD REVIEW',14,MUTED)
     if active: text(406,576,'Review in progress',16,ICE)
     if pi:

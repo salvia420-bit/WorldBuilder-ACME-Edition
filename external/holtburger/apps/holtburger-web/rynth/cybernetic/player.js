@@ -3937,7 +3937,7 @@ export function drivePlayer(c) {
     if (!choices.some(p=>p.wcid!==choices[0].wcid && p.advertised!==choices[0].advertised)) return;
     for (const p of choices) add(p,32);
   }
-  function choose(pose,redirect=false) {
+  function choose(pose,redirect=false,nearbyMarket) {
     const indoor=isEnvCellId(pose.objCellId);
     const rooms=indoor && graph?.has(pose.objCellId) ? passage.view(graph,passage.observe(live)) : null;
     const reachable=rooms && reachableRooms(rooms,pose.objCellId);
@@ -4143,16 +4143,21 @@ export function drivePlayer(c) {
           // travel. Permit one different unopened stall on the same clock.
           const second=blocked("market") && otherShop?.material ? otherShop.until : undefined;
           const ingredients=!resupply && (!indoor || street) && (!redirect || redirect==="ingredients") && !returning &&
-            (!blocked("materialWalk") || merchants.active(key) || second) &&
+            (!blocked("materialWalk") || merchants.active(key) || second || nearbyMarket?.guid===p.guid) &&
             (!v ? field || p.distance>=30 || redirect==="ingredients" || merchants.active(key) || second :
               v.objCellId===p.objCellId && distance(p,v)<2 && seenIngredients(v)) &&
             ingredientStop(p,pose,false,second);
           if (ingredients || !blocked("market") && (browse || p.distance<3) || resupply && !second) {
             const qualityShop=resupply && m.vendors[key]?.offers?.length ?
               care.preference(m.vendors[key],r=>needSupply(stock,r),balance(h,items,0),depleted()):0;
+            // The shorter stop can recover its walking cost, never
+            // gain more priority than a new shop already in reach.
+            const saved=ingredients && nearbyMarket?.guid===p.guid ?
+              Math.min(p.distance,nearbyMarket.saved)*priorities.distanceCost : 0;
             add({...p,key,...(ingredients && {ingredients:true}),...(second && {secondMaterial:second}),
+              ...(ingredients && nearbyMarket?.guid===p.guid && {nearbyMarket}),
               ...(resupply && {resupply:true}),...(qualityShop && {qualityShop})},
-              resupply?priorities.peer+qualityShop:ingredients && v?priorities.newShop+12:v?20:priorities.newShop);
+              resupply?priorities.peer+qualityShop:ingredients && v?priorities.newShop+12:v?20:priorities.newShop+saved);
           }
         }
         const paidSight=p.kind==="portal" && !indoor && visits.paidSight(key,p);
@@ -5445,6 +5450,8 @@ export function drivePlayer(c) {
         !(distance(target,g)<.25) || live.some(p=>p.kind==="creature" && p.distance<=48)))
       return c.finish("interrupted","counter");
     if (g.ingredients && !g.issued && (target?.wcid!==g.wcid || objectKey(target)!==g.key ||
+        g.nearbyMarket && (m.cooldown.materialWalk!==g.nearbyMarket.clock ||
+          !(c.now<g.nearbyMarket.until) || c.lastPenalty>5 || m.vendors[g.key]) ||
         distance(target,g)>=2 || !ingredientStop(target,pose,target.distance>2.3,g.secondMaterial)))
       return c.finish("interrupted","ingredients");
     if (g.resupply && !safeShop(target)) return c.finish("unsafe","supplies");
@@ -6143,15 +6150,18 @@ export function drivePlayer(c) {
     } else if (freeWalk && g.kind==="scout" && isFreeWalk(g) && !g.checkedIngredients &&
         !g.issued && !g.outing && !g.relief && !g.departure && !g.forSupplies && !g.frontier?.entrance &&
         !g.frontier?.fieldReturn && !m.discovery.outing && !loading && !preparing &&
-        !blocked("market") && !blocked("marketMaterials") &&
-        live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) &&
-          (g.frontier?.materials ? merchants.active(objectKey(p)):!blocked("materialWalk")) &&
-          ingredientStop(p,pose))) {
-      // A card or the first inventory appraisal may arrive after the
-      // walk starts. During a search only its own seller can do this
-      // on the original clock. Reconsider once and rank normally.
-      g.checkedIngredients=true;
-      choose(pose,"ingredients");
+        !blocked("market") && !blocked("marketMaterials")) {
+      const direct=live.some(p=>p.kind==="shop" && availableShop(p,objectKey(p)) &&
+        (g.frontier?.materials ? merchants.active(objectKey(p)):!blocked("materialWalk")) &&
+        ingredientStop(p,pose));
+      const closer=!direct && g.frontier?.materials && c.lastPenalty<=5 && !suppliesLow() &&
+        merchants.nearer(pose,live,shoppingList,(p,k)=>availableShop(p,k) && ingredientStop(p,pose,true));
+      // Reconsider once on this step. Keep the search clock and
+      // prefer the original seller if it has come into view.
+      if (direct || closer) {
+        g.checkedIngredients=true;
+        choose(pose,"ingredients",closer);
+      }
     }
     if (c.now>=nextRaise && router.state!=="WALK") {
       nextRaise=c.now+5000;
