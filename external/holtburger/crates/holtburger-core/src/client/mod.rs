@@ -10,6 +10,7 @@ mod builder;
 mod character_selection;
 mod commands;
 mod messages;
+pub mod progression;
 mod movement;
 pub mod movement_types;
 mod runtime;
@@ -127,6 +128,7 @@ pub struct ClientRuntime {
     /// entirely") and transmits every cast unconditionally via
     /// `session.send_action`, so the web UI has no busy-drop desync.
     cast_wire_dropped: u64,
+    progression: progression::ProgressionState,
 }
 
 impl ClientRuntime {
@@ -322,6 +324,7 @@ impl ClientRuntime {
         self.emit_vendor_state_updated();
         self.emit_trade_state_updated();
         self.emit_runtime_body_snapshot();
+        self.emit_progression_rows();
     }
 
     pub fn subscribe_client_view_events(&self) -> broadcast::Receiver<ClientViewEvent> {
@@ -332,12 +335,16 @@ impl ClientRuntime {
         self.command_rx = Some(rx);
     }
 
-    fn send_status_event(&self) {
+    fn send_status_event(&mut self) {
+        if self.state != ClientState::InWorld {
+            self.progression.clear();
+        }
         let _ = self
             .client_view_event_tx
             .send(ClientViewEvent::StatusUpdate {
                 state: self.state.clone(),
             });
+        self.emit_progression_rows();
     }
 
     pub fn handle_world_event(&self, event: &WorldEvent) {

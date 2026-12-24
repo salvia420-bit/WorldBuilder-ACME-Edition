@@ -19,6 +19,8 @@ pub(super) fn reduce_view_event(state: &mut GameState, event: &ClientViewEvent) 
                     .runtime
                     .inventory_notifications
                     .begin_quiet_period(Instant::now());
+            } else {
+                state.data.progression = Default::default();
             }
         }
         ClientViewEvent::BootAccount(..) => {}

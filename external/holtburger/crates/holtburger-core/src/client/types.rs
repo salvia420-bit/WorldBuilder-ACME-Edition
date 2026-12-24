@@ -258,6 +258,10 @@ pub enum BusyOperationResult {
 
 #[derive(Debug, Clone)]
 pub enum ClientViewEvent {
+    PlayerProgressionUpdated {
+        rows: std::sync::Arc<super::progression::ProgressionRows>,
+    },
+    ProgressionFeedback(super::progression::ClientProgressionFeedback),
     StatusUpdate {
         state: ClientState,
     },
@@ -461,6 +465,7 @@ pub enum RestPosture {
 
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
+    SubmitProgression(super::progression::ClientProgressionQuote),
     Rest(RestPosture),
     Login(String),
     SelectCharacter(Guid),

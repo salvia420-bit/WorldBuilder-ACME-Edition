@@ -1,5 +1,17 @@
 # Holtburger and RynthSuite web port checklist
 
+## Selective sync through [0.29.1](https://github.com/merklejerk/holtburger/commit/6165c8178b6c4b1e33ee64dfd7f37b44898c273d)
+
+### Native character sheet
+
+The [upstream advancement change](https://github.com/merklejerk/holtburger/commit/ea25bb644b6d6de0b5d29dcae151dbb4c12e654d) supplies the world price calculation and character entry guards. This port adapts them to the fork's client event stream, cumulative XP tables and existing enchantment view. The original export pin in `VENDORED.md` remains the provenance of the fork.
+
+On the native TUI character tab, select an attribute, vital or trained skill and press `l` to buy one rank. Press `t` on a trainable skill to spend the displayed credits. Green means affordable. Yellow shows the full cost when short. A character, balance, price or selected row change requires a refreshed display. The client validates the exact quote before sending the existing wire action. `Awaiting server` blocks repeats on that target until its training, ranks or invested XP changes, or the character session ends. Regeneration, equipment bonuses and spending on other rows do not release it. A dispatch message only confirms the local send.
+
+Before building this fork from a fresh checkout, supply [the pinned Chorizite protocol definition](https://github.com/Chorizite/Chorizite.ACProtocol/blob/ff7dffd6afa53c4e2b2ba14bd89962258ebd4371/Chorizite.ACProtocol/protocol.xml). The Rust protocol generator reads `external/chorizite/Chorizite.ACProtocol/Chorizite.ACProtocol/protocol.xml` relative to WorldBuilder. The sibling checkout is ignored by the parent repository. Reuse a matching local copy when available. See [the Chorizite manifest](../../chorizite/VENDORED.md) for its layout.
+
+The shared calculation also supports exact rank counts and the maximum affordable raise. Use `cargo test --locked -p holtburger-world -p holtburger-core -p holtburger-cli --lib progression` to exercise synthetic world, mock transport and terminal cases without a game login.
+
 ## Baselines checked on 2026-12-15
 
 * [Holtburger](https://github.com/merklejerk/holtburger) was copied here on May 3 in WorldBuilder `4987c591` from [629695a](https://github.com/merklejerk/holtburger/commit/629695a2e526cd8be3d022f02791b5085f9ed86a), dated April 23. The clean export has no merge base with today's main. The April 23 development commit `b233c33c4` matches the export under apps and all eight shared crates. Use it for history and the export for tree diffs. Through [0.27.2](https://github.com/merklejerk/holtburger/commit/c31a08cc9f1eba010eda6e8f2a5150bfabbd9bf6) there are 127 commits touching apps/holtburger-cli (122 excluding merges).

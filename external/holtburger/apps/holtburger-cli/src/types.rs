@@ -8,7 +8,7 @@ use holtburger_common::Guid;
 use holtburger_core::client::types::TargetSlot;
 use holtburger_core::{ClientCommand, ClientViewEvent};
 use holtburger_protocol::messages::magic::Enchantment;
-use holtburger_world::stats::{AttributeType, SkillType, VitalType};
+pub use holtburger_world::progression::StatTarget as StatType;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use std::borrow::Cow;
@@ -243,13 +243,6 @@ impl Verb {
             format!("[{}] {}", shortcut_upper, label)
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum StatType {
-    Attribute(AttributeType),
-    Vital(VitalType),
-    Skill(SkillType),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,14 +678,7 @@ pub enum AppAction {
     SetCombatMode {
         on: bool,
     },
-    LevelUpStat {
-        stat: StatType,
-        amount: u32,
-    },
-    TrainSkill {
-        skill: SkillType,
-        amount: u32,
-    },
+    SubmitProgression(holtburger_core::client::progression::ClientProgressionQuote),
     // TODO: Move to AppUiAction if purely client-side.
     ViewDetails {
         view: ContextView,

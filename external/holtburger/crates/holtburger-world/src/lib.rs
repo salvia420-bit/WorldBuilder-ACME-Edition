@@ -10,7 +10,7 @@
 pub mod entity_facts;
 pub mod inspection;
 pub mod item_progression;
-mod progression;
+pub mod progression;
 pub mod assessment;
 pub mod book;
 pub mod bootstrap;

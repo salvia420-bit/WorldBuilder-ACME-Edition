@@ -265,6 +265,7 @@ pub struct GameData {
     pub player_guid: Option<Guid>,
     /// Info about level, luminance, and XP.
     pub level_info: Option<CharacterLevelInfo>,
+    pub progression: Arc<holtburger_core::client::progression::ProgressionRows>,
     pub character_info: Option<Arc<holtburger_world::player::character_info::CharacterInfo>>,
     pub enchantment_rules: Arc<holtburger_world::enchantments::EnchantmentRules>,
     /// Base and current values for Strength, Endurance, etc.
@@ -329,6 +330,7 @@ impl Default for GameData {
             account_name: String::new(),
             player_guid: None,
             level_info: None,
+            progression: Arc::default(),
             character_info: None,
             enchantment_rules: Arc::default(),
             attributes: HashMap::new(),

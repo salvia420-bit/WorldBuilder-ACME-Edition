@@ -40,6 +40,35 @@ pub(super) fn reduce_view_event(state: &mut GameState, event: &ClientViewEvent) 
     let mut handled = false;
 
     match event {
+        ClientViewEvent::PlayerProgressionUpdated { rows } => {
+            state.data.progression = rows.clone();
+            handled = true;
+        }
+        ClientViewEvent::ProgressionFeedback(feedback) => {
+            use holtburger_core::client::progression::ClientProgressionFeedback as Feedback;
+            let (tags, message) = match feedback {
+                Feedback::Submitted { target } => (
+                    ChatMessageTags::info(),
+                    format!("{target:?} submitted. Waiting for the server."),
+                ),
+                Feedback::Rejected { intent, reason } => (
+                    ChatMessageTags::warning(),
+                    format!(
+                        "{:?} was not sent ({reason:?}). Check the refreshed sheet.",
+                        intent.target()
+                    ),
+                ),
+                Feedback::DispatchFailed { intent, .. } => (
+                    ChatMessageTags::error(),
+                    format!(
+                        "{:?} delivery uncertain. Waiting for the server.",
+                        intent.target()
+                    ),
+                ),
+            };
+            state.chat.log(tags, message);
+            handled = true;
+        }
         ClientViewEvent::BusyStateUpdated { busy } => {
             state.view.active_busy_operation = *busy;
             handled = true;

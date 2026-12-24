@@ -45,9 +45,17 @@ impl ClientRuntime {
 
     async fn handle_world_events(&mut self, initial_events: Vec<WorldEvent>) -> Result<()> {
         let mut pending_events = initial_events;
+        let mut refresh_progression = false;
 
         while !pending_events.is_empty() {
             for event in &pending_events {
+                refresh_progression |= match event {
+                    WorldEvent::PlayerInfo(_)
+                    | WorldEvent::DerivedStatsUpdated(_)
+                    | WorldEvent::LevelInfoUpdated(_) => true,
+                    WorldEvent::VitalUpdated { vital, .. } => self.progression.vital_changed(vital),
+                    _ => false,
+                };
                 self.handle_runtime_world_event(event);
             }
 
@@ -110,7 +118,9 @@ impl ClientRuntime {
 
             pending_events = follow_up_events;
         }
-
+        if refresh_progression {
+            self.emit_progression_rows();
+        }
         Ok(())
     }
 

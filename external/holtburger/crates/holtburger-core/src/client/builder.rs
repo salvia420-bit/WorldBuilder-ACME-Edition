@@ -164,6 +164,7 @@ impl ClientRuntimeBuilder {
             turbine_chat: TurbineChatState::default(),
             pending_post_teleport_login_complete: false,
             cast_wire_dropped: 0,
+            progression: Default::default(),
         })
     }
 }
@@ -188,6 +189,7 @@ pub(crate) fn build_test_client(initial_state: ClientState) -> ClientRuntime {
         turbine_chat: TurbineChatState::default(),
         pending_post_teleport_login_complete: false,
         cast_wire_dropped: 0,
+        progression: Default::default(),
     };
     client.state = initial_state;
     client

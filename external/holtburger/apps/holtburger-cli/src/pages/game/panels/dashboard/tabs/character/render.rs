@@ -16,16 +16,92 @@ use crate::theme;
 use crate::types::StatType;
 use crate::utils::{format_character_age, format_cost};
 
+/// A single row owns both its displayed cost and its command. Never derive a
+/// spend from a formatted price or from partial stat updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purchase {
+    Ready(holtburger_core::client::progression::ClientProgressionQuote),
+    ShortXp(u32),
+    ShortCredits(u32),
+    Pending,
+    Capped,
+    None,
+}
+
+impl Purchase {
+    fn for_row(
+        data: &GameData,
+        target: StatType,
+        ranks: u32,
+        spent_xp: u32,
+        training: Option<TrainingLevel>,
+    ) -> Self {
+        use holtburger_core::client::progression::ClientProgressionUnavailable as Reason;
+        use holtburger_world::progression::{
+            ProgressionTargetState, ProgressionUnavailable as World,
+        };
+        let Some(row) = data.progression.get(&target) else {
+            return Self::None;
+        };
+        match row.result {
+            Ok(submitted) => {
+                let q = submitted.quote;
+                let Some(info) = &data.level_info else {
+                    return Self::None;
+                };
+                let current = ProgressionTargetState {
+                    ranks,
+                    spent_xp,
+                    training,
+                };
+                if Some(q.character) == data.player_guid
+                    && q.intent.target() == target
+                    && q.target_state == current
+                    && q.available_xp == info.unspent_xp
+                    && q.available_credits == info.unspent_skill_points
+                {
+                    Self::Ready(submitted)
+                } else {
+                    Self::None
+                }
+            }
+            Err(Reason::AwaitingTargetUpdate) => Self::Pending,
+            Err(Reason::World(World::InsufficientXp { required, .. })) => Self::ShortXp(required),
+            Err(Reason::World(World::InsufficientCredits { required, .. })) => {
+                Self::ShortCredits(required)
+            }
+            Err(Reason::World(World::RankCap)) => Self::Capped,
+            _ => Self::None,
+        }
+    }
+
+    fn label(self) -> Option<(String, Color)> {
+        match self {
+            Self::Ready(q)
+                if matches!(
+                    q.quote.intent,
+                    holtburger_world::progression::ProgressionIntent::Train { .. }
+                ) =>
+            {
+                Some((format!("{} SP", q.quote.credits_spent), Color::Green))
+            }
+            Self::Ready(q) => Some((format!("{} XP", q.quote.xp_spent), Color::Green)),
+            Self::ShortXp(xp) => Some((format!("{} XP", xp), Color::Yellow)),
+            Self::ShortCredits(cost) => Some((format!("{cost} SP"), Color::Yellow)),
+            Self::Pending => Some(("Awaiting server".into(), Color::Cyan)),
+            Self::Capped => Some(("Max".into(), Color::DarkGray)),
+            Self::None => None,
+        }
+    }
+}
+
 pub enum CharTabLine {
     Header(&'static str),
     Stat {
         label: String,
         value: String,
         formula: Option<String>,
-        xp_cost: Option<u64>,
-        sp_cost: Option<u32>,
-        has_xp: bool,
-        has_sp: bool,
+        purchase: Purchase,
         stat_type: Option<StatType>,
         training: Option<TrainingLevel>,
     },
@@ -82,7 +158,15 @@ pub fn render_character_tab(
     }
 
     let selected_index = tab.selected_index;
-    let items = get_stats_list_items(selected_index, data);
+    let lines = get_char_tab_lines(data);
+    tab.shown = match lines.get(selected_index) {
+        Some(CharTabLine::Stat {
+            purchase: Purchase::Ready(quote),
+            ..
+        }) if bottom_area.height > 0 && bottom_area.width > 0 => Some((selected_index, *quote)),
+        _ => None,
+    };
+    let items = get_stats_list_items(selected_index, data, &lines);
     let content_len = items.len();
 
     let dashboard_list = List::new(items)
@@ -121,8 +205,11 @@ fn get_character_summary_text(info: &holtburger_world::stats::CharacterLevelInfo
     parts.join(" | ")
 }
 
-fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<'static>> {
-    let items = get_char_tab_lines(data);
+fn get_stats_list_items(
+    selected_index: usize,
+    data: &GameData,
+    items: &[CharTabLine],
+) -> Vec<ListItem<'static>> {
     let mut list_items = Vec::new();
 
     let header_style = Style::default()
@@ -155,10 +242,7 @@ fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<
                 label,
                 value,
                 formula,
-                xp_cost,
-                sp_cost,
-                has_xp,
-                has_sp,
+                purchase,
                 stat_type: _,
                 training,
             } => {
@@ -194,20 +278,11 @@ fn get_stats_list_items(selected_index: usize, data: &GameData) -> Vec<ListItem<
                     ),
                 ];
 
-                if let Some(c) = xp_cost {
-                    spans.push(Span::raw(" ("));
+                if let Some((cost, color)) = purchase.label() {
                     spans.push(Span::styled(
-                        format_cost(*c),
-                        Style::default().fg(if *has_xp { Color::Green } else { Color::Yellow }),
+                        format!(" ({cost})"),
+                        Style::default().fg(color),
                     ));
-                    spans.push(Span::raw(" XP)"));
-                } else if let Some(c) = sp_cost {
-                    spans.push(Span::raw(" ("));
-                    spans.push(Span::styled(
-                        c.to_string(),
-                        Style::default().fg(if *has_sp { Color::Green } else { Color::Yellow }),
-                    ));
-                    spans.push(Span::raw(" SP)"));
                 }
 
                 if let Some(formula) = formula {
@@ -368,10 +443,7 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             label: "Vitae Penalty".to_string(),
             value: format!("{:.0}%", penalty_pct),
             formula: None,
-            xp_cost: None,
-            sp_cost: None,
-            has_xp: false,
-            has_sp: false,
+            purchase: Purchase::None,
             stat_type: None,
             training: None,
         });
@@ -384,25 +456,14 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
     vitals.sort_by_key(|a| a.vital_type.to_string());
     for v in vitals {
         let val = format!("{} / {}", v.current, v.buffed_max);
-        let xp_cost = v
-            .next_rank_xp
-            .map(|next| next.saturating_sub(v.spent_xp) as u64);
-
-        let has_xp = if let (Some(info), Some(cost)) = (&data.level_info, xp_cost) {
-            info.unspent_xp >= cost
-        } else {
-            false
-        };
-
+        let target = StatType::Vital(v.vital_type);
+        let purchase = Purchase::for_row(data, target, v.ranks, v.spent_xp, None);
         lines.push(CharTabLine::Stat {
             label: v.vital_type.to_string(),
             value: val,
             formula: None,
-            xp_cost,
-            sp_cost: None,
-            has_xp,
-            has_sp: false,
-            stat_type: Some(StatType::Vital(v.vital_type)),
+            purchase,
+            stat_type: Some(target),
             training: None,
         });
         append_stat_enchantments(
@@ -423,25 +484,14 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
         } else {
             a.base.to_string()
         };
-        let xp_cost = a
-            .next_rank_xp
-            .map(|next| next.saturating_sub(a.spent_xp) as u64);
-
-        let has_xp = if let (Some(info), Some(cost)) = (&data.level_info, xp_cost) {
-            info.unspent_xp >= cost
-        } else {
-            false
-        };
-
+        let target = StatType::Attribute(a.attr_type);
+        let purchase = Purchase::for_row(data, target, a.ranks, a.spent_xp, None);
         lines.push(CharTabLine::Stat {
             label: a.attr_type.to_string(),
             value: val,
             formula: None,
-            xp_cost,
-            sp_cost: None,
-            has_xp,
-            has_sp: false,
-            stat_type: Some(StatType::Attribute(a.attr_type)),
+            purchase,
+            stat_type: Some(target),
             training: None,
         });
         append_stat_enchantments(
@@ -484,42 +534,14 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             s.current.to_string()
         };
 
-        let mut xp_cost = None;
-        let mut sp_cost = None;
-
-        if s.training as u32 >= TrainingLevel::Trained as u32 {
-            xp_cost = s
-                .next_rank_xp
-                .map(|next| next.saturating_sub(s.spent_xp) as u64);
-        } else if s.training == TrainingLevel::Untrained {
-            // Check if we can train it
-            let cost = s.trained_cost;
-            if cost > 0 {
-                sp_cost = Some(cost);
-            }
-        }
-
-        let has_xp = if let (Some(info), Some(cost)) = (&data.level_info, xp_cost) {
-            info.unspent_xp >= cost
-        } else {
-            false
-        };
-
-        let has_sp = if let (Some(info), Some(cost)) = (&data.level_info, sp_cost) {
-            info.unspent_skill_points >= cost
-        } else {
-            false
-        };
-
+        let target = StatType::Skill(s.skill_type);
+        let purchase = Purchase::for_row(data, target, s.ranks, s.spent_xp, Some(s.training));
         lines.push(CharTabLine::Stat {
             label: s.skill_type.to_string(),
             value: val,
             formula: skill_formula_text(skill_table.as_deref(), s.skill_type),
-            xp_cost,
-            sp_cost,
-            has_xp,
-            has_sp,
-            stat_type: Some(StatType::Skill(s.skill_type)),
+            purchase,
+            stat_type: Some(target),
             training: Some(s.training),
         });
         append_stat_enchantments(
@@ -538,10 +560,7 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
             label: "Innate Armor".to_string(),
             value: data.armor.to_string(),
             formula: None,
-            xp_cost: None,
-            sp_cost: None,
-            has_xp: false,
-            has_sp: false,
+            purchase: Purchase::None,
             stat_type: None,
             training: None,
         });
@@ -564,10 +583,7 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
                 label: format!("{:?}", resistance.float_property()),
                 value: format!("{:.2}", val),
                 formula: None,
-                xp_cost: None,
-                sp_cost: None,
-                has_xp: false,
-                has_sp: false,
+                purchase: Purchase::None,
                 stat_type: None,
                 training: None,
             });
@@ -589,10 +605,7 @@ pub fn get_char_tab_lines(data: &GameData) -> Vec<CharTabLine> {
                 label: section.name,
                 value: String::new(),
                 formula: None,
-                xp_cost: None,
-                sp_cost: None,
-                has_xp: false,
-                has_sp: false,
+                purchase: Purchase::None,
                 stat_type: None,
                 training: None,
             });
@@ -616,10 +629,7 @@ fn push_info_row(lines: &mut Vec<CharTabLine>, label: impl Into<String>, value: 
         label: label.into(),
         value: value.into(),
         formula: None,
-        xp_cost: None,
-        sp_cost: None,
-        has_xp: false,
-        has_sp: false,
+        purchase: Purchase::None,
         stat_type: None,
         training: None,
     });

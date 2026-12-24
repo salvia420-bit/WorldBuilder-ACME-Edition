@@ -198,6 +198,7 @@ impl ClientRuntime {
 
             ClientCommand::DriveSelf(_) => self.handle_movement_command(cmd).await,
 
+            ClientCommand::SubmitProgression(quote) => self.submit_progression(quote).await,
             ClientCommand::RaiseAttribute { .. }
             | ClientCommand::RaiseVital { .. }
             | ClientCommand::RaiseSkill { .. }
@@ -882,6 +883,60 @@ impl ClientRuntime {
             }
             _ => unreachable!(),
         }
+    }
+
+    async fn submit_progression(
+        &mut self,
+        submitted: super::progression::ClientProgressionQuote,
+    ) -> Result<()> {
+        use super::progression::{
+            ClientProgressionFeedback as Feedback, ClientProgressionRejection,
+        };
+        use holtburger_world::progression::{ProgressionIntent, StatTarget};
+        let intent = submitted.quote.intent;
+        let validated = if self.state == ClientState::InWorld {
+            self.progression.validate(&self.world, submitted)
+        } else {
+            Err(ClientProgressionRejection::CharacterNotReady)
+        };
+        let feedback = match validated {
+            Err(reason) => Feedback::Rejected { intent, reason },
+            Ok(quote) => {
+                let xp_spent = quote.xp_spent;
+                let command = match intent {
+                    ProgressionIntent::Train { skill } => ClientCommand::TrainSkill {
+                        skill,
+                        credits: quote.credits_spent,
+                    },
+                    ProgressionIntent::Raise { target, .. }
+                    | ProgressionIntent::RaiseMax { target } => match target {
+                        StatTarget::Attribute(attribute) => ClientCommand::RaiseAttribute {
+                            attribute,
+                            xp_spent,
+                        },
+                        StatTarget::Vital(vital) => ClientCommand::RaiseVital { vital, xp_spent },
+                        StatTarget::Skill(skill) => ClientCommand::RaiseSkill { skill, xp_spent },
+                    },
+                };
+                // Claim before the write. Even a transport error can mean the
+                // packet already reached the server. Do not retry automatically.
+                self.progression.guard(quote);
+                match self.handle_progression_command(command).await {
+                    Ok(()) => Feedback::Submitted {
+                        target: intent.target(),
+                    },
+                    Err(error) => Feedback::DispatchFailed {
+                        intent,
+                        message: error.to_string(),
+                    },
+                }
+            }
+        };
+        self.emit_progression_rows();
+        let _ = self
+            .client_view_event_tx
+            .send(super::ClientViewEvent::ProgressionFeedback(feedback));
+        Ok(())
     }
 
     async fn handle_progression_command(&mut self, cmd: ClientCommand) -> Result<()> {
