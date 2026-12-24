@@ -2,6 +2,7 @@
 // Template numbers, names, prices and level bands are observations.
 import { meets, wieldRequirements } from "./armor.js";
 import { priceRanks } from "./player_growth.js";
+import { addsCoverage, meanDamage, lightEnough } from "./player_weapons.js";
 import { vendorPurchasePrice, vendorSaleCredit } from "../../plugins/commerce_logic.js";
 
 export function fraction(vital) {
@@ -244,20 +245,18 @@ function itemProperties(h,item,a) {
     ...(Number.isFinite(conversion) && {conversion}),
     ...(lesson && {lesson,studyOnly:!restricted && !!a.spellBook?.length}),
     skill:weapon?.weapon_skill || prop(48,"WeaponSkill") || item.weaponSkill,
+    ...(weapon && {damageType:weapon.damage_type || prop(45,"DamageType")}),
+    ...([1,2,4,128,512].includes(item.itemType) && {weight:prop(5,"EncumbranceVal")}),
     damage:weapon?.damage, variance:weapon?.damage_variance };
 }
 
 const wearMask=row=>row.itemType===1 ? 0x100000 : row.validLocations;
 
-export function upgrade(items, known, stats, blocked) {
+export function upgrade(items, known, stats, blocked, holdHand=false) {
   const choices = [];
   const score = item => {
     if (!item) return 0;
-    if (item.itemType === 1) {
-      if (!(item.validLocations & 0x100000) || !(stats.skills?.[item.skill]?.training >= 2) ||
-          !(item.damage > 0 && item.variance >= 0 && item.variance <= 1)) return 0;
-      return item.damage * (1-item.variance/2);
-    }
+    if (item.itemType===1) return holdHand ? 0 : meanDamage(item,stats);
     return [2,4].includes(item.itemType) && item.armor > 0 ? item.armor : 0;
   };
   for (const item of items) {
@@ -334,6 +333,8 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSuppl
   const row=inspectItem(h,{guid,wcid,itemType:type,equipMask:0});
   if (!row) return "pending";
   if (gear) {
+    if (type===1 && free>16 && lightEnough(h,row.weight) && addsCoverage(row,items,known,stats))
+      return "pickup";
     const candidates=new Map(known);
     candidates.set(guid,row);
     // Compare this find only with spares for the same location. A large
@@ -379,7 +380,8 @@ export function spareItems(items,known,loot) {
         i.value===item.value && i.name && i.name===item.name && row.flags===other.flags &&
         row.inert && other.inert && (!loot.has(i.guid) || i.guid<item.guid);
       if (!i.equipMask) return false;
-      if (item.itemType===1) return row.damage>0 && other.damage>=row.damage && other.skill===row.skill &&
+      if (item.itemType===1) return row.damageType===other.damageType &&
+        row.damage>0 && other.damage>=row.damage && other.skill===row.skill &&
         row.variance>=0 && other.variance<=row.variance;
       return row.armor>0 && other.armor>=row.armor;
     });

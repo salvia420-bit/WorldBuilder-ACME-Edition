@@ -302,6 +302,24 @@ An optional test also needs an appraisal request that the client accepted for th
 
 Outdoors, seeing an opponent above the ordinary engagement limit within 96 metres makes the player give unidentified creatures more room. A direct reading or a stable estimate from his own earlier appraisals can trigger this caution. It lasts up to one minute within 96 metres of where he stood. It can interrupt an optional walk toward an unreadable foe and defer an initial attack. A close attacker can still be defended against, and an observed level restores the usual comparison. The number of unreadable nearby creatures during this caution appears as `unreadableNearDanger` in sampled field observations.
 
+### Comparing melee damage
+
+For a solitary encounter, compare ordinary damage per landed hit with the appraised mean damage of the weapon. Attribute the hit only when the combat message supplies an unambiguous damage type consistent with the held item. Ignore critical hits. Discard mixed observations, including weapon changes, a second wielded melee weapon, changes of target and a crowd. A miss gives no information about damage on contact.
+
+Keep one bounded ratio per encounter in the recent history of that opponent type and attack mode. Compare it with the same character's recent results in a similar skill range. Older evidence loses weight or expires. A bad bout might reflect temporary protection. Two poor bouts or repeated explicit zeroes can justify trying another damage type. Neither establishes immunity.
+
+When there is ample room and burden to spare, an appraised usable weapon with a different damage option can justify keeping a spare. A comparison is for one already selected hunt with a quiet approach and time to change equipment. Check the inventory receipt before continuing. If the first item was stowed and the replacement failed, allow one short opportunity to restore the original item to an empty hand. Never displace a weapon that has since appeared.
+
+### Detecting failed walks
+
+Four failed outdoor walks at the same spot produce one diagnostic with the horizontal and vertical separation of the closest reliably observed creature, when available. This measures proximity. It cannot establish collision. Track actual health loss and successful treatment across brief pauses in attacks. Repeated damage while stationary can qualify an earlier escape jump under the existing clearance checks. If two treatments and multiple directions have failed to free a stationary player for at least 75 seconds, a healthy, grounded player with no locked opponent can try the normal recall to a previously confirmed safe binding. Movement, discontinuities, combat locks and transfers reset the observation.
+
+### Passing a stronger creature on the way to an entrance
+
+When healthy and well supplied, a scout already walking towards a remembered entrance can continue past a stationary sighting on a wide line. Check both the current leg and its forward extension. Recheck movement every survey and keep extra space when relying on a level observed on a different individual. A close second creature, another obstruction, extreme level difference, pressure, recent death or unreliable position blocks this exception.
+
+Measure actual approach and separation. Only count a completed pass with continuous movement past the same stationary creature, followed by separation without pressure. Two successes can justify testing a little closer, by at most one stride inside the wider of the last two observed distances. The margin has a lower bound. A warning or health loss during the observation resets the evidence and suspends further trials for that type. Track up to 32 types, with level and age limits. A successful pass never grants permission to fight.
+
 ### Testing a higher level
 
 The usual level limit is the larger of one level above the character and 120 percent of the character’s level. A run of at least twelve paid wins, reliable hits and low health costs in the current combat style can justify testing a harder opponent. The size of the step depends on the player’s level, recent contact rate and health loss. Repeated low-level wins or a low-cost scouting trip allow a second step. An estimate can prompt an appraisal. Only the measured level of one visible individual can authorize an attempt. For outdoor samples within 48 metres, `above120` counts measured opponents over 120 percent. The optional `aboveEstimate` records the lowest unverified level estimate over that threshold separately.

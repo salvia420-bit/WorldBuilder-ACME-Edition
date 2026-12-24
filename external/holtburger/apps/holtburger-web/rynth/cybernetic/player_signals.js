@@ -1,6 +1,7 @@
 import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { classifyStance } from "../../plugins/stance-toggle.js";
 import { recentStance } from "./player_motion.js";
+import { hitType } from "./player_weapons.js";
 
 // The same physical hit is printed to chat and delivered as a combat
 // record. Only read physical hits from the latter. AttackDone can end a
@@ -34,8 +35,11 @@ export function combatSignal(e,mode) {
     const [dir,outcome]=pair;
     const incoming=dir==="in";
     if (outcome==="hit" && !Number.isSafeInteger(d.damage)) return;
-    return event(dir,outcome,incoming?"physical":physicalMode(mode),
+    const result=event(dir,outcome,incoming?"physical":physicalMode(mode),
       incoming?d.attackerName:d.defenderName,outcome==="hit"?d.damage:0,d.criticalHit===true);
+    if (result && !incoming && outcome==="hit" && mode===2 && d.criticalHit===false &&
+        d.attackConditions===0 && hitType(d.damageType)) result.element=hitType(d.damageType);
+    return result;
   }
 
   // Only game combat/magic messages. Never inspect tells, speech or NPC

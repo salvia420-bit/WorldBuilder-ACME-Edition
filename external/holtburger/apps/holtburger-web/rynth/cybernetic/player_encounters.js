@@ -563,6 +563,7 @@ export function encounters(c,onAttack) {
       else if (a.outcome==="resist") v[index.blockedMagic]++;
       else if (a.outcome==="miss") v[index.missesAgainst]++;
     } else if (a.outcome==="hit") {
+      c.weapons?.hit(fight,a);
       v[index.landed]++; v[index.damage]+=a.damage;
       if (a.damage>0) fight.lastDamage=c.now;
       if (a.critical) v[index.critical]++;
@@ -607,6 +608,7 @@ export function encounters(c,onAttack) {
     }
     const row=update(db.profiles,key,c.now,f.level,f.enemy,f);
     const base=update(db.baselines,f.mode,c.now,f.level,0,f);
+    c.weapons?.finish(f,result,row,base);
     // Keep just one extra vector when the broader record predates
     // this level. It shares neither totals nor risk estimates.
     const local=row.level===f.level ? row : update(row,"current",c.now,f.level,f.enemy,f,true);
@@ -766,6 +768,7 @@ export function encounters(c,onAttack) {
     if (actor.level) fight.enemy=actor.level;
     if (mode) {
       if (fight.mode && fight.mode!==mode) fight.switched=true;
+      if (!fight.weapon && !fight.switched && mode===2) fight.weapon=c.weapons?.start(actor,mode);
       fight.mode=db.mode=mode;
     }
   }

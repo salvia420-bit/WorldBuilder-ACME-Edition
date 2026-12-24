@@ -18686,7 +18686,8 @@ test("the last part of an unhurt finish can spend stamina only against a falling
 
 test("an ordinary scout pinned by a pursuer can use one checked hop without renewing a danger warning",()=>{
   for (const mode of ["clear","refused","first leg","motion","unresolved","gap","no threat","not attacked",
-      "no sweeps","overhead","lock","wrong feet","cooldown","wounded","exhausted","portal","rotating","preempted"]) {
+      "no sweeps","overhead","lock","wrong feet","cooldown","wounded","exhausted","portal","rotating","preempted",
+      "two hits","one hit","two hits moving","two hits overhead"]) {
     const rows={7:{name:"7",flags:20,wcid:540,distance:7,level:15}};
     const {c,h,combat,events,memory:m,step}=scene(rows),{pose}=h.snap;
     const {s,hit,hits}=flightFixture(),jumps=[];
@@ -18694,7 +18695,8 @@ test("an ordinary scout pinned by a pursuer can use one checked hop without rene
     s.terrainHeightAt=()=>pose.z;
     s.canJumpNow=()=>true;
     if (mode==="no sweeps") delete s.sweepSphereAgainstEntities;
-    if (mode==="overhead") s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>pose.z+1.7?hit():undefined;
+    if (mode==="overhead" || mode==="two hits overhead")
+      s.sweepSphereAgainstBuildingMesh=(x,y,z)=>z>pose.z+1.7?hit():undefined;
     const warning=90000;
     m.cooldown["risk:540"]=warning;
     combat.attacker=mode==="not attacked"?0:7;
@@ -18715,16 +18717,18 @@ test("an ordinary scout pinned by a pursuer can use one checked hop without rene
       if (mode==="motion" && ms%5000===0) pose.y+=.62;
       if (mode==="gap" && ms%8000<3000) continue;
       if (mode==="lock" && ms>12000) combat.locked=7;
-      if (mode==="preempted" && ms%4000<1000) combat.attacker=0;
-      else if (mode==="preempted") combat.attacker=7;
+      if (mode==="preempted" || mode.includes("hit")) combat.attacker=ms%4000<1000?0:7;
+      if (mode.includes("hit") && (ms===17000 || mode!=="one hit" && ms===25000))
+        c.stats.vitals[1].current--;
+      if (mode==="two hits moving" && ms===20000) pose.y+=1;
       step(ms);
     }
     const tries=events.filter(e=>e.type==="pressure-hop" && e.clear);
-    const expect=mode==="clear" || mode==="refused";
+    const expect=mode==="clear" || mode==="refused" || mode==="two hits";
     assert.equal(tries.length,+expect,mode);
     assert.deepEqual(jumps,expect?[.01]:[],mode);
     if (expect) {
-      assert.equal(tries[0].sent,mode==="clear");
+      assert.equal(tries[0].sent,mode!=="refused");
       assert.ok(events.filter(e=>e.type==="pressure-turn" && e.found).length>=2);
       assert.equal(events.some(e=>e.type==="retreat"),false);
       assert.equal(m.cooldown["risk:540"],warning);
@@ -33855,6 +33859,367 @@ test("two complete circuits can earn one clear turn on a paid return before its 
       assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
     }
     assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+function trialMelee(type,damage=20,guid=101,skill=92) {
+  return {guid,wcid:900+guid,itemType:1,skill,damageType:type,damage,variance:0,requirements:[],
+    equipMask:guid===101?0x100000:0,validLocations:0x100000,value:1200,flags:0,stackSize:1};
+}
+
+test("a weapon trial compares independent bouts and does not turn a protection into a permanent ban",async()=>{
+  const {weaponStudy}=await import("../rynth/cybernetic/player_weapons.js");
+  const {encounters}=await import("../rynth/cybernetic/player_encounters.js");
+  const {combatSignal}=await import("../rynth/cybernetic/player_signals.js");
+  const worn=trialMelee(16), side=trialMelee(8,16,102), third=trialMelee(4,17,103);
+  const kit=[worn,side,third], known=new Map(kit.map(w=>[w.guid,w]));
+  const c={memory:{cooldown:{},types:{}},now:100000,stats:{level:7,skills:{92:{training:2,current:121}},
+    vitals:{1:{current:100,max:100},3:{current:100,max:100}}},bot:{host:{snap:{},GetCurrentCombatMode:()=>2},combat:{}}};
+  let held=worn, guid=500;
+  const study=encounters(c), tools=c.weapons=weaponStudy(c,()=>held);
+  const enemy={guid,wcid:983,kind:"creature",level:9};
+  const signal=(n,label="fire",other={})=>({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageDealt",
+    defenderName:"Stranger",damage:n,damageType:label,criticalHit:false,attackConditions:0,...other})});
+  for (const arg of [signal(8,"fire/cold"),signal(8,"unknown"),signal(8,"fire",{criticalHit:true}),
+    signal(8,"fire",{attackConditions:1}),signal(8,"__proto__"),signal(8,null)])
+    assert.equal(combatSignal(arg,2).element,undefined);
+  assert.equal(combatSignal(signal(0),2).element,16);
+  assert.equal(combatSignal(signal(0),4).element,undefined);
+  assert.equal(combatSignal(signal(0),8).element,undefined);
+  function bout(signals,{same=false,crowd=false,ambiguous=false,swap=false,result="wins",wrong=false}={}) {
+    c.now+=2000;
+    const q={...enemy,guid:same?guid:++guid,at:c.now};
+    study.begin();
+    study.see(q,"stranger");
+    if (ambiguous) study.see({...q,guid:57},"stranger");
+    c.bot.combat.locked=wrong?77:q.guid;
+    study.track(q,crowd?2:1);
+    for (const e of signals) study.event(e);
+    if (swap) held=side;
+    study.finish(result);
+    held=worn;
+  }
+  const pick=(p=enemy,blocked=()=>false)=>tools.choice(p,kit,known,blocked);
+  const count=()=>c.memory.encounters.profiles["983/2"]?.strikes?.[16]?.n;
+  for (const o of [{ambiguous:true},{crowd:true},{swap:true},{wrong:true},{result:"lost"}])
+    bout([signal(0),signal(0)],o);
+  bout([signal(0,"acid")]);
+  bout([signal(0,"fire",{criticalHit:true})]);
+  bout([signal(0,"fire",{defenderName:"Different"})]);
+  assert.equal(count(),undefined);
+  bout([signal(1),signal(1),signal(2)]);
+  assert.equal(count(),1);
+  assert.equal(pick(),undefined);
+  bout([signal(0),signal(0)],{same:true});
+  assert.equal(count(),1);
+  bout([signal(0),signal(0)],{result:"retreats"});
+  assert.equal(count(),2);
+  assert.equal(pick().guid,third.guid);
+  assert.equal(pick().comparison,"trial");
+  assert.equal(pick({...enemy,wcid:500}),undefined);
+  assert.equal(pick({...enemy,level:10}),undefined);
+  assert.equal(pick(enemy,k=>k.startsWith("wear:")),undefined);
+  assert.equal(pick(enemy,k=>k==="equip:103").guid,side.guid);
+  c.memory.types[983]={variable:true};
+  assert.equal(pick(),undefined);
+  delete c.memory.types[983];
+  held=side;side.equipMask=0x100000;
+  bout([signal(16,"cold"),signal(16,"cold")]);
+  held=side;
+  bout([signal(15,"cold")]);
+  side.equipMask=0;
+  assert.equal(pick().guid,side.guid);
+  assert.equal(pick().comparison,"measured");
+  c.stats.skills[92].current=200;
+  assert.equal(pick(),undefined);
+  c.stats.skills[92].current=121;
+  const order=pick();
+  tools.sent(order);held=side;
+  assert.ok(tools.holdUpgrade());
+  c.now+=46000;held=worn;
+  assert.ok(!tools.holdUpgrade());
+  for(let i=0;i<25;i++) bout([signal(23),signal(19)]);
+  assert.ok(count()<=6);
+  assert.equal(pick(),undefined);
+  c.now+=7*3600000;
+  assert.equal(pick(),undefined);
+  assert.ok(!JSON.stringify(c.memory).includes("stranger"));
+});
+
+test("a weapon trial collects a usable sidegrade and preserves its element at a vendor",async()=>{
+  const {ordinaryDrop,spareItems}=await import("../rynth/cybernetic/player_policy.js");
+  const {addsCoverage}=await import("../rynth/cybernetic/player_weapons.js");
+  for(const skill of [8,92,100]) {
+    const worn=trialMelee(16,25,101,skill), offer={...trialMelee(8,16,102,skill),wcid:worn.wcid};
+    const items=[worn], known=new Map([[worn.guid,worn]]),stats={level:7,skills:{[skill]:{current:99,training:2}}};
+    let weight=200, burden=24, type=8;
+    const h={TryGetObjectWcid:()=>worn.wcid,TryGetObjectDescFlags:()=>0,TryGetObjectIntProperty:(g,k)=>k===1?1:undefined,
+      TryGetBurden:()=>burden,TryGetEncumbrance:()=>4250,TryGetObjectAppraisal:guid=>({identifySuccess:true,guid,
+        properties:{ints:{ValidLocations:worn.validLocations,EncumbranceVal:weight}},
+        weaponProfile:{weapon_skill:skill,damage_type:type,damage:offer.damage,damage_variance:0}})};
+    const take=(free=35)=>ordinaryDrop(h,102,items,known,stats,free);
+    assert.equal(take(),"pickup");
+    assert.equal(take(14),"skip");
+    assert.equal(take(9),"skip");
+    type=16;
+    assert.equal(take(),"skip");
+    type=8; burden=84;
+    assert.equal(take(),"skip");
+    burden=25; weight=undefined;
+    assert.equal(take(),"skip");
+    weight=200; stats.skills[skill].training=1;
+    assert.equal(take(),"skip");
+    stats.skills[skill].training=2;
+    for(const o of [{damage:2},{protectedItem:true},{requirements:[[7,0,8]]},{damageType:0x10000000}])
+      assert.equal(addsCoverage({...offer,...o},items,known,stats),false);
+    items.push(offer); known.set(offer.guid,offer);
+    assert.deepEqual(spareItems(items,known,new Set([102])),[]);
+    offer.damageType=16;
+    assert.deepEqual(spareItems(items,known,new Set([102])),[offer]);
+    offer.equipMask=0x100000;worn.equipMask=0;
+    assert.equal(upgrade(items,known,stats,()=>false,true),undefined);
+    assert.equal(upgrade(items,known,stats,()=>false).guid,worn.guid);
+  }
+});
+
+test("a stationary walker can recall after repeated damage and care across lulls only at the same feet",()=>{
+  for(const mode of ["immobile","one heal","step","gap","danger","no home","no ground","burdened","cooldown","no loss"]) {
+    const f=trappedOutdoor(), {c,h,step,pose,combat,requests,rows,memory:m,events,inventory}=f;
+    const hp=c.stats.vitals[1], kit={guid:77,wcid:78,itemType:128,flags:0x10000,stackSize:1,equipMask:0};
+    inventory.push(kit);
+    rows[1].distance=7;rows[1].level=41;rows[1].name="1";
+    let charges=12;
+    h.GetPlayerId=()=>91;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===77?128:16):g===77 && k===92?charges:undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{ints:{Structure:charges},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=()=>true;
+    m.sanctuary={...outdoorLanding(0x33130004),z:39,wcid:668,at:100};
+    if(mode==="no home") delete m.sanctuary;
+    if(mode==="danger") m.danger[tile(m.sanctuary)]=160000;
+    if(mode==="no ground") h.TryGetPlayerPoseLive=()=>({...pose,isOnGround:false,landblockId:pose.objCellId});
+    if(mode==="cooldown") m.cooldown.recall=180000;
+    for(let t=500;t<=125000;t+=500) {
+      if(t===70000 && mode==="step") pose.x+=1;
+      if(t>=69000 && t<=72000 && mode==="gap") continue;
+      if(t>=74000 && mode==="burdened") c.stats.vitals[3].current=38;
+      combat.attacker=t%20000<4500?1:0;
+      if((t===40500 || t===60500 && mode!=="one heal") && mode!=="no loss") hp.current=58;
+      if(m.pending?.kind==="heal" && t-m.pending.sent>=1000) {
+        hp.current=98;
+        charges--;
+      }
+      m.progress=m.metrics.lastXpMs=t;
+      step(t);
+      if(requests.length) break;
+    }
+    const active=mode==="immobile";
+    assert.equal(requests.length,active?1:0,mode+" "+JSON.stringify({charges,detours:events.filter(e=>e.type==="detour").length,
+      retreats:events.filter(e=>e.type==="retreat").length,reason:m.pending?.reason}));
+    if(active) {
+      assert.ok(requests[0]>=75000);
+      assert.equal(m.pending.reason,"stationary care");
+      const stalls=events.filter(e=>e.type==="walk-stall");
+      assert.equal(stalls.length,1);
+      assert.equal(stalls[0].grounded,true);
+      assert.ok(stalls[0].horizontal>=0 && stalls[0].vertical>=0,JSON.stringify(stalls[0]));
+      assert.ok(!("wcid" in stalls[0]) && !("guid" in stalls[0]));
+      assert.equal(m.pending.losses,2);
+      assert.equal(m.pending.heals,2);
+      assert.ok(m.pending.attempts>=4);
+      assert.equal(c.goal,undefined);
+      step(c.now+1500);
+      assert.equal(requests.length,1);
+    }
+    c.detach();
+  }
+});
+
+test("a selected solitary hunt can try one other damage type before moving and wait for a wear receipt",()=>{
+  for(const mode of ["clear","charged","close","peer","new","risk","busy","short","cast","protect","conflict","locked","moved","repeat","missing","dual"]) {
+    const held=trialMelee(16), spare=trialMelee(8,16,102);
+    const rows={11:{wcid:927,flags:20,itemType:16,distance:mode==="close"?20:38,name:"Single",level:23}};
+    if(mode==="peer") rows[12]={...rows[11],name:"Second",distance:40};
+    const f=scene(rows,[held,spare]),{c,h,step,combat,memory:m,events}=f;
+    if (mode==="dual") f.inventory.push({...trialMelee(16,19,103),equipMask:0x200000});
+    c.stats.skills={92:{training:2,current:121}};
+    h.TryGetPackRoom=()=>({freeItemSlots:22,main:{free:mode==="short"?0:6}});
+    h.TryGetObjectAppraisal=guid=>{
+      const item=f.inventory.find(i=>i.guid===guid);
+      if(!item || mode==="missing" && item.guid===102) return null;
+      return {guid,identifySuccess:true,properties:{ints:{ValidLocations:0x100000}},
+        ...(mode==="protect" && {spellBook:[12]}),weaponProfile:{damage:item.damage,
+          damage_type:item.damageType,weapon_skill:92,damage_variance:0}};
+    };
+    const changes=[];
+    h.SetWielded=(id,mask)=>!!changes.push([id,mask]);
+    if(mode==="busy") h.GetBusyState=()=>true;
+    if(mode==="cast") h.snap.castBusy=true;
+    if(mode==="charged") combat.attacker=11;
+    if(mode==="locked") combat.locked=11;
+    if(mode==="conflict") m.cooldown["wear:1048576"]=120000;
+    if(mode==="risk") m.cooldown["risk:927"]=120000;
+    if(mode!=="new") {
+      const r={skill:92,value:121,n:2,total:0,hits:3,last:0,at:59500};
+      m.encounters.profiles["927/2"]={at:59500,level:26,enemy:23,strikes:{16:r},v:Array(48).fill(0)};
+    }
+    const pose=h.snap.pose;
+    c.goal={...pose,x:pose.x+rows[11].distance,kind:"hunt",key:"creature:927",guid:11,wcid:927,level:23,
+      moving:mode==="moved",triedWeapon:mode==="repeat",start:59600,xp:0};
+    step(60000);
+    const ok=mode==="clear";
+    assert.equal(changes.length,ok?1:0,mode+" "+JSON.stringify(events.slice(-2)));
+    if (mode==="dual") assert.equal(c.weapons.start({level:23,wcid:927},2),undefined);
+    if(ok) {
+      assert.deepEqual(changes,[[spare.guid,0x100000]]);
+      assert.equal(m.pending?.comparison,"trial");
+      step(60500);
+      assert.equal(m.pending.kind,"equip");
+      held.equipMask=0;spare.equipMask=0x100000;
+      step(61000);
+      assert.equal(m.pending,null);
+      assert.ok(events.some(e=>e.type==="confirmed" && e.comparison==="trial"));
+      step(67000);
+      assert.equal(changes.length,1);
+    }
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+    c.detach();
+  }
+});
+
+test("a missing replacement receipt can only restore the same appraised weapon to an empty hand",async()=>{
+  const {weaponStudy}=await import("../rynth/cybernetic/player_weapons.js");
+  for(const mode of ["gap","other","late","gone","swap","interrupted","ok","shield","protected","wait"]) {
+    const w=trialMelee(32), cand=trialMelee(2,17,102);
+    const known=new Map([[w.guid,w],[cand.guid,cand]]), items=[w,cand];
+    const c={stats:{skills:{92:{training:3,current:120}}},memory:{cooldown:{}},now:1000};
+    const ops=weaponStudy(c,()=>w);
+    assert.deepEqual(ops.summary(items,known),{carried:2,usable:2,kinds:34,type:32,skill:92,
+      ready:true,mean:20,bouts:0,contacts:0,zeros:0});
+    assert.equal(ops.summary(items,known),undefined);
+    const order={guid:cand.guid,comparison:"trial",interrupted:mode==="interrupted"};
+    ops.sent(order);
+    w.equipMask=0;
+    ops.result(order,mode==="ok");
+    c.now+=mode==="late"?16000:500;
+    if(mode==="other") items.push(trialMelee(4,25));
+    if(mode==="shield") items.push({guid:199,itemType:2,equipMask:0x200000});
+    if(mode==="gone") items.shift();
+    if(mode==="swap") w.wcid++;
+    if(mode==="protected") w.protectedItem=true;
+    if(mode==="wait") {
+      known.delete(w.guid);
+      assert.equal(ops.recover(items,known),undefined);
+      known.set(w.guid,w);
+    }
+    const restore=ops.recover(items,known);
+    if(["gap","shield","wait"].includes(mode)) {
+      assert.equal(restore?.guid,w.guid,mode);
+      assert.equal(restore?.change,"restore");
+    } else assert.equal(restore,undefined,mode);
+    assert.equal(ops.recover(items,known),undefined);
+  }
+});
+
+function wideWalk(mode,side=43) {
+  const f=searchField(0,400),{c,h,step,tick,pose,memory:m,rows,now,events,key}=f;
+  tick(now-15000);
+  step(now);
+  const g=c.goal;
+  assert.equal(g.frontier.entrance,key);
+  const a=g.bearing, ox=pose.x,oy=pose.y;
+  const pos=(along,across=0)=>({...pose,x:ox+along*Math.cos(a)-across*Math.sin(a),
+    y:oy+along*Math.sin(a)+across*Math.cos(a)});
+  const level=mode==="huge"?3*m.level:Math.round(1.5*m.level);
+  rows[7]={flags:20,wcid:816,level:mode==="estimated"?undefined:level};
+  if(mode==="estimated")m.types[816]={at:now-50000,level};
+  if(mode==="variable")m.types[816]={at:now-50000,level,variable:true};
+  if(["prior","learned","late","cooling","wider","mature"].includes(mode)) {
+    m.discovery.passes={816:{at:mode==="late"?now-7*3600000:now-200000,level:m.level,enemy:level,
+      last:mode==="mature"?36:40,before:mode==="wider"?47:mode==="mature"?36:40,
+      clean:mode==="prior"?1:mode==="mature"?4:2,pressed:mode==="cooling"}};
+  }
+  if(mode==="back")rows[8]={flags:20,wcid:915,level:2};
+  if(mode==="two")rows[8]={flags:20,wcid:915,level:2};
+  if(mode==="ordinary")g.frontier={block:57};
+  if(mode==="worse")m.recentDeaths=[now-300000];
+  if(mode==="low")c.pack=()=>({kitUses:5});
+  if(mode==="spent")c.stats.vitals[3].current=75;
+  if(mode==="injured")c.stats.vitals[1].current=93;
+  if(mode==="missing")h.TryGetVitae=()=>undefined;
+  if(mode==="risk")m.cooldown["risk:816"]=now+1000;
+  if(mode==="route")g.frontier.continuing=true;
+  const point=pos(mode==="short"?60:mode==="near"?24:mode==="mature"?45:38,side);
+  if(mode==="unresolved")point.cellResolved=false;
+  h.TryGetObjectPosition=id=>id===7?point:pos(mode==="back"?-60:-28,5);
+  const warning=()=>events.find(e=>e.type==="outcome" && e.reason==="hazard");
+  step(now+500);
+  const first=warning();
+  if(mode==="move")Object.assign(point,pos(35,side));
+  if(mode==="swap") {rows[9]=rows[7];delete rows[7];h.TryGetObjectPosition=()=>point;}
+  if(!first)step(now+1000);
+  return {...f,point,pos,warning,first,g};
+}
+
+test("an unhurt entrance walker can keep a wide line past a stationary high sighting",()=>{
+  for(const [mode,d,expected] of [
+    ["steady",43,40],["back",43,40],["move",43],["move",39],["estimated",46,44],["estimated",42],
+    ["steady",39],["huge",45],["near",43],["two",43],["worse",43],["low",43],["spent",43],
+    ["route",43],["injured",43],["missing",43],["short",20],["unresolved",43],["risk",43],
+    ["variable",44],["swap",43],["ordinary",43],["learned",39,36],["prior",39],["late",39],["cooling",45],
+    ["wider",39],["mature",33,32],["mature",31]
+  ]) {
+    const {c,g,warning,first,calls,combat}=wideWalk(mode,d);
+    assert.equal(g.walkMargin?.margin,expected,mode+" "+d+" "+JSON.stringify(warning()));
+    assert.equal(!!warning(),!expected,mode+" "+d);
+    if (expected) {
+      assert.equal(g.walkMargin.wide,true);
+      assert.equal(c.goal,g);
+    }
+    if (mode==="move" && d===43) assert.equal(first,undefined);
+    assert.ok(!combat.locked);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a wide pass earns evidence only through continuous actual separation and pressure resets it",()=>{
+  for(const mode of ["clear","attacked","lost","gap","stopped","other","duplicate","held","moved",
+      "crowd","reward","lock","changed","transfer","drift","variable","reverse"]) {
+    const {tick,c,combat,rows,events,now,point,pos,pose,memory:m}=wideWalk("steady");
+    if(mode==="duplicate" || mode==="attacked")
+      m.discovery.passes={816:{at:now-9000,enemy:rows[7].level,level:m.level,clean:2}};
+    for(let i=1; i<=21; i++) {
+      const ms=now+1000+i*500;
+      if(mode==="gap" && i>=4 && i<=7)continue;
+      if(mode!=="stopped")Object.assign(pose,pos((mode==="reverse" && i>8?16-i:i)*3));
+      if(i===5) {
+        if(mode==="attacked")combat.attacker=7;
+        if(mode==="lost")c.stats.vitals[1].current-=3;
+        if(mode==="other")rows[7].wcid++;
+        if(mode==="held")delete rows[7];
+        if(mode==="moved")Object.assign(point,pos(37,43));
+        if(mode==="crowd")rows[11]={flags:20,wcid:902,level:2};
+        if(mode==="lock")combat.locked=7;
+        if(mode==="reward")c.award({wcid:5,creatureLevel:12,gain:81,pose});
+        if(mode==="changed")rows[7].level++;
+        if(mode==="transfer")c.arrived(pose.objCellId);
+        if(mode==="variable")m.types[816].variable=true;
+      }
+      if(mode==="drift")point.x+=.13;
+      tick(ms);
+    }
+    const entries=events.filter(e=>e.type==="walk-pass");
+    const pressed=mode==="attacked" || mode==="lost";
+    if(mode==="clear" || pressed) {
+      assert.equal(entries.length,1,mode+" "+JSON.stringify(m.discovery.passes));
+      assert.equal(entries[0].pressed,pressed);
+      assert.equal(m.discovery.passes[816].clean,pressed?0:1);
+      assert.equal(m.discovery.passes[816].pressed,pressed);
+      assert.equal(m.discovery.passes[816].last,pressed?undefined:44);
+      assert.equal(entries[0].min,pressed?49:43);
+      if(!pressed)assert.ok(entries[0].ms>=9000);
+    } else assert.equal(entries.length,0,mode);
     c.detach();
   }
 });
