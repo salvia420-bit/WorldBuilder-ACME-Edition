@@ -1654,6 +1654,17 @@ export function portalVisits(c) {
       // distant untried approach. Preserve the original stall clock,
       // inspection, price and budget even if the new leg goes nowhere.
       const sample=lead.reading;
+      // The search itself must have made progress. Brief local
+      // screening around recent obstructions never adds time to it.
+      if (lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] &&
+          !lead.repeat && !lead.transfer && !lead.similar && !lead.inspect && !lead.checks &&
+          !lead.sighted && !r.allowance && lead.closest>216 && lead.initial-lead.closest>=144 &&
+          lead.appraised===m.portalFacts[r.key].at && sample?.at===c.now && sample.quiet &&
+          sample.hp>=.95 && sample.stamina>=.8 && !m.pending &&
+          c.lastPenalty<=5 && c.lastPenalty===m.vitae &&
+          c.now-lead.at-lead.defending<=85000 && c.now-lead.start+5000<lead.budget)
+        r.skirtSince=lead.start;
+
       const stop=earlierOpeningStop(pose,sample);
       if (stop) r.approachStop=stop;
       const scouting=lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] && !r.allowance &&

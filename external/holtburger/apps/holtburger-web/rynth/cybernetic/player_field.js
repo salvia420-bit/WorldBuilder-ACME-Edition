@@ -442,6 +442,36 @@ export function interruptedApproaches() {
         pose.cellResolved===false || isEnvCellId(pose.objCellId)) return;
     return shortSteps(now,pose,first,refine,36);
   }
+  // A distant approach can repeatedly bounce off a group that has
+  // just left view. Two different interrupted steps on this search
+  // may justify looking for a way around the observed positions.
+  function skirt(now,pose,lead,since) {
+    if (!lead?.key || !(lead.skirtSince>=0 && since>=lead.skirtSince && since<=now) ||
+        !pose?.objCellId || pose.cellResolved!==true || isEnvCellId(pose.objCellId)) return;
+    const {x:u,y:v,key}=lead,[x,y]=position(pose);
+    const d=Math.hypot(u-x,v-y);
+    if (!(d>216 && Number.isFinite(d))) return;
+    const points=[];
+    let first=now,last=-Infinity;
+    for(const r of recent.values()) {
+      if (r.entrance!==key || r.at<since || !(now>r.seen && now-r.at<30000) ||
+          Math.hypot(x-r.x,y-r.y)>108) continue;
+      first=Math.min(first,r.at);
+      last=Math.max(last,r.at);
+      points.push([r.x,r.y]);
+    }
+    const blocked=(a,b,i,j)=>points.some(([p,q])=>closesOn(i-a,j-b,p-a,q-b,48));
+    // A small reduction in remaining range is not enough. Require a
+    // clear next stride as well, and do not claim the landing.
+    const remaining=(a,b)=>Math.max(0,Math.hypot(u-a,v-b)-(d-72));
+    const past=(a,b)=>{
+      const gap=Math.hypot(u-a,v-b);
+      return gap<=d-36 && gap>=54 && !blocked(a,b,a+54*(u-a)/gap,b+54*(v-b)/gap);
+    };
+    return {key,blocked,remaining,past,ready:last-first>=5000 && now-last<=12000 &&
+      blocked(x,y,x+72*(u-x)/d,y+72*(v-y)/d)};
+  }
+
   // An interrupted paid return can run out of ordinary forward
   // choices. Offer only shorter forward steps for normal screening.
   // Share the same work limit with a free scout and never renew time.
@@ -624,7 +654,7 @@ export function interruptedApproaches() {
       ...(exhausted && {stalls:nearby.length,span:now-nearby[0].at}),
       interrupted:blocked.length,changed:first!==best}};
   }
-  return {mark,observe,crosses,alternative,departure,returnSteps,offsetSteps,retryCost,leftBehind,clear:clearAll};
+  return {mark,observe,crosses,alternative,departure,returnSteps,skirt,offsetSteps,retryCost,leftBehind,clear:clearAll};
 }
 
 // Only a confirmed binding can provide an alternative to an exhausted
@@ -1428,6 +1458,23 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer-cost;
   }
+  // Only a lost bearing or a short turn back onto the recent trail
+  // can start this detour. Every step still has to pass normal checks.
+  if (context.skirt && !bend && !line && lead?.skirtSince>=0 && !detail?.crossing &&
+      first.kind==="scout" && !first.relief && !first.emptySearch && !first.departure &&
+      !first.streetStep && !threats.length && pose.cellResolved===true) {
+    const stalled=!choice || detail.gain<=0 || detail.gain<12 && onTrail(...position(choice));
+    const route=context.skirt(avoid,stalled);
+    const step=route?.step;
+    const point=step && !step.relief && !step.emptySearch &&
+      !step.departure && !step.streetStep && !step.frontier && permitted(step);
+    if (point && Math.hypot(point[0]-x,point[1]-y)<=48.01) {
+      step.frontier={entrance:lead.key,skirtLeft:route.left,changed:true,
+        gain:Math.round(before-gap(...point))};
+      return step;
+    }
+  }
+
   // A string of missed bearings may reflect one long ridge. Before
   // another ordinary walk, check for a way to a nearby unvisited block
   // on the visible floor. Keep crossings and directed searches first.

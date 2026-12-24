@@ -140,7 +140,7 @@ export function drivePlayer(c) {
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
   const interruptedWalks=interruptedApproaches();
-  const surveyRidge=ridgeSurvey();
+  const surveyRidge=ridgeSurvey(), surveySkirt=ridgeSurvey();
   let quietSince, stableSince, lastHealth, quietRest, hopLanding, incoming;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
@@ -4604,17 +4604,6 @@ export function drivePlayer(c) {
       const provisioned=(!c.lastPenalty || intent?.overmatched && c.lastPenalty<15) &&
         hp()>=.95 && supplied;
       if (stam()>=.65 || entrance) {
-        // A momentary loss of sight should not invite a walk straight
-        // back through the last interruption. Rank only the remaining
-        // clear steps against the original bearing and the same clock.
-        let screened=0;
-        const clear=p=>{
-          if (short && !(p.distance<=limit) || crossings(pose,p,avoid,short?(restoring?48:24):18) ||
-              crossesOpening(pose,p,openings)) return false;
-          if (!entrance || !interruptedWalks.crosses(c.now,pose,p)) return true;
-          screened++;
-          return false;
-        };
         // No GUID, level, route or target permission follows a blip.
         // One ordinary scout can give the next survey a better view.
         const glance=compassPeer?.at===c.now && !lead && !short && freeChoice && provisioned &&
@@ -4625,6 +4614,22 @@ export function drivePlayer(c) {
         const retry=!lead && !glance && freeChoice && !short && hp()>=.95 && supplied &&
           !loading && !preparing && !provision.seeking() && !interested() && !returns.length &&
           c.lastPenalty<=5 && m.vitae===c.lastPenalty && interruptedWalks.retryCost(c.now,pose,m);
+        // Price the remaining clear bearings together. After repeated
+        // interruptions, replacing the winning step later can lose all
+        // information about the direction of unexplored ground.
+        const screenRetry=retry && intent?.mode==="explore" && !intent.returning &&
+          !m.discovery.outing && !openings.length && pose.cellResolved===true &&
+          g.kind==="scout" && fieldWalk(g) && !g.relief && !g.emptySearch &&
+          !g.departure && !g.streetStep && !live.some(p=>p.kind==="creature") &&
+          readPenalty()===c.lastPenalty;
+        let screened=0;
+        const clear=p=>{
+          if (short && !(p.distance<=limit) || crossings(pose,p,avoid,short?(restoring?48:24):18) ||
+              crossesOpening(pose,p,openings)) return false;
+          if (!(entrance || screenRetry) || !interruptedWalks.crosses(c.now,pose,p)) return true;
+          screened++;
+          return false;
+        };
         const offsetSteps=freeChoice && entrance && !short &&
           (provisioned && c.lastPenalty===0 && m.vitae===0 || entrance.advanceTurn || entrance.loopStart>=0) &&
           !loading && !preparing && !provision.seeking() && pose.cellResolved!==false ?
@@ -4662,8 +4667,25 @@ export function drivePlayer(c) {
             if (fieldWalk(step) && !crossings(pose,step,live,48) && !interruptedWalks.crosses(c.now,pose,step))
               return {step,block:route.block,left:route.left};
           } : undefined;
+        const skirt=freeChoice && !short && entrance?.skirtSince>=0 && fieldWalk(g) &&
+          supplied && c.now-stableSince>=12000 && quietSince!=null &&
+          !loading && !preparing && !provision.seeking() && !openings.length &&
+          !interested() && !companyRisk.length && readPenalty()===c.lastPenalty &&
+          !live.some(p=>p.kind==="creature" || p.kind==="portal" && p.distance<60) ?
+          (avoid,stalled)=>{
+            const since=Math.max(stableSince,entrance.skirtSince,m.metrics.lastXpMs || 0);
+            const view=interruptedWalks.skirt(c.now,pose,entrance,since);
+            if (!view) return;
+            const route=surveySkirt(pose,c.now,Math.max(since,quietSince),h.s,walls,null,
+              avoid,stalled && view.ready,view);
+            if (!route) return;
+            const [step]=refine([route.point]);
+            if (fieldWalk(step) && !interruptedWalks.crosses(c.now,pose,step))
+              return {step,left:route.left};
+          } : undefined;
+
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,survey,
+          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,survey,skirt,
             recoverySurvey:clearRecovery ? quietSince : undefined,
             quietSince:!lead && freeChoice && !short && provisioned && !c.lastPenalty && !m.vitae &&
               !loading && !preparing && !provision.seeking() && !openings.length &&
@@ -4678,7 +4700,8 @@ export function drivePlayer(c) {
             if (g.frontier?.entrance) g.frontier.short=true;
           }
         }
-        if (screened && g.frontier?.entrance) g.frontier.screened=screened;
+        if (screened && (g.frontier?.entrance || screenRetry && g.frontier?.block!=null))
+          g.frontier.screened=screened;
       }
       if (recovering && g.frontier) g.frontier.recovering=true;
     } else if (freeChoice && c.lastPenalty>=20 && m.vitae===c.lastPenalty &&

@@ -412,58 +412,75 @@ function terrainGrade(height,steep,margin=0) {
 // sectors from the centre to the edges. A sector lies on one floor
 // plane in either split. Its neighbours are the two sides and the
 // matching sector across its edge. No corner contacts are needed.
-function ridgePath(x,y,session,steep,unseen,avoid) {
+function ridgePath(x,y,session,steep,unseen,avoid,skirt) {
   const i=Math.floor(x/192),j=Math.floor(y/192),targets=[];
-  for(let a=i-1;a<=i+1;a++) for(let b=j-1;b<=j+1;b++) {
+  if (!skirt) for(let a=i-1;a<=i+1;a++) for(let b=j-1;b<=j+1;b++) {
     if (a>=0 && a<255 && b>=0 && b<255 && unseen(a*256+b) &&
         !openSea(session,a*192+96,b*192+96)) targets.push([a*192+96,b*192+96]);
   }
-  if (!targets.length || unseen(i*256+j)) return;
-  // A* to any new block within this patch. At most 9 * 8 * 8 * 4
-  // sectors. The distance to the closest face is a lower bound.
+  if (!skirt && (!targets.length || unseen(i*256+j))) return;
+  // A* to unseen ground or a clearer approach. At most 9 * 8 * 8 * 4
+  // sectors. Both distance estimates are lower bounds.
   const dx=[1,0,-1,0],dy=[0,1,0,-1],costs=new Map(),queue=new MinHeap();
   function add(u,v,k,prev) {
     const a=Math.floor(u/192),b=Math.floor(v/192);
     if (a<0 || b<0 || a>=255 || b>=255 || Math.abs(i-a)>1 || Math.abs(j-b)>1) return;
     const tx=u+8*dx[k],ty=v+8*dy[k],key=(49152*u+v)*4+k;
     const cost=prev ? prev.cost+Math.hypot(tx-prev.x,ty-prev.y) : Math.hypot(tx-x,ty-y);
-    if (cost>768 || cost>=(costs.get(key) ?? Infinity)) return;
+    if (cost>(skirt?240:768) || cost>=(costs.get(key) ?? Infinity)) return;
+    if (skirt && skirt.blocked(prev?.x ?? x,prev?.y ?? y,tx,ty)) return;
     if (openSea(session,tx,ty) || steep(tx,ty) ||
         avoid.some(([p,q])=>(tx-p)**2+(ty-q)**2<48**2)) {costs.set(key,-1);return;}
-    let gap=Infinity;
+    let gap=skirt ? skirt.remaining(tx,ty) : Infinity;
     for (const [p,q] of targets)
       gap=Math.min(gap,Math.max(0,Math.abs(tx-p)-96,Math.abs(ty-q)-96));
     costs.set(key,cost);
     queue.push({x:tx,y:ty,key,u,v,k,cost,prev},cost+gap);
   }
   const a=24*Math.floor(x/24)+12,b=24*Math.floor(y/24)+12;
-  add(a,b,Math.abs(x-a)>Math.abs(y-b) ? (x>a?0:2) : (y>b?1:3));
+  if (skirt) {
+    // The centroid on our own side of a cell can lie inside a
+    // warning radius. Compare short, reachable starts on either side.
+    for (let u=a-24;u<=a+24;u+=24) for (let v=b-24;v<=b+24;v+=24)
+      for (let k=0;k<4;k++) if (Math.hypot(u+8*dx[k]-x,v+8*dy[k]-y)<=18) add(u,v,k);
+  } else add(a,b,Math.abs(x-a)>Math.abs(y-b) ? (x>a?0:2) : (y>b?1:3));
+  const route=(p,block)=>{
+    const path=[];
+    for (let r=p;r;r=r.prev) path.push([r.x,r.y]);
+    return {path:path.reverse(),block};
+  };
+  let alternate;
   while (queue.size) {
     const p=queue.pop();
     if (costs.get(p.key)!==p.cost) continue;
     const {u,v,k}=p,block=Math.floor(u/192)*256+Math.floor(v/192);
-    if (unseen(block)) {
-      const path=[];
-      for (let r=p;r;r=r.prev) path.push([r.x,r.y]);
-      return {path:path.reverse(),block};
+    if (!skirt && unseen(block)) return route(p,block);
+    if (skirt && skirt.past(p.x,p.y)) {
+      const gap=skirt.remaining(p.x,p.y);
+      if (!gap) return route(p,block);
+      // Keep one clear landing within a short stride of the goal.
+      // Do not enlarge the search or spend another turn looking.
+      if (!alternate || gap<alternate.gap) alternate={p,block,gap};
     }
     add(u,v,(k+1)%4,p);
     add(u,v,(k+3)%4,p);
     add(u+24*dx[k],v+24*dy[k],(k+2)%4,p);
   }
+  if (alternate) return route(alternate.p,alternate.block);
 }
 
 // A local route only proposes one scout step at a time. Each proposal
 // needs fresh terrain, current wall clearance and the caller's checks.
 export function ridgeSurvey() {
   let trial,next=0;
-  return (pose,now,since,session,walls,unseen,avoid,stuck)=>{
+  return (pose,now,since,session,walls,unseen,avoid,stuck,skirt)=>{
     if (pose?.cellResolved!==true || !pose.objCellId || isEnvCellId(pose.objCellId) ||
         typeof session?.terrainHeightAt!=="function" || !(since>=0 && since<=now)) return;
     const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
     if (!(x>=0 && y>=0 && x<255*192 && y<255*192)) return;
     if (trial && (trial.start<since || trial.at>now || now-trial.at>15000 ||
-        now-trial.start>=120000 || !unseen(trial.block))) trial=undefined;
+        now-trial.start>=(skirt?30000:120000) || trial.skirt?.key!==skirt?.key ||
+        !skirt && !unseen(trial.block))) trial=undefined;
     if (!trial && (now<next || !stuck || avoid.length>16)) return;
     const height=(u,v)=>{
       const z=session.terrainHeightAt(u,v);
@@ -473,9 +490,9 @@ export function ridgeSurvey() {
     if (!(Math.abs(height(x,y)-pose.z)<=1) || steep(x,y)) return;
     if (!trial) {
       next=now+60000;
-      const route=ridgePath(x,y,session,steep,unseen,avoid);
+      const route=ridgePath(x,y,session,steep,unseen,avoid,skirt);
       if (!route) return;
-      trial={...route,start:now,at:now};
+      trial={...route,start:now,at:now,skirt};
     }
     const {path,block}=trial;
     const grade=terrainGrade(height,steep,.75);
@@ -485,7 +502,7 @@ export function ridgeSurvey() {
     if (trial.aim && gap(trial.aim)>4) {trial=undefined;return;}
     for(let i=Math.min(10,path.length-1);i>=0;i--) {
       const [u,v]=path[i],d=gap(path[i]);
-      if (!(d>=6 && d<=48) || crossesSea(session,x,y,u,v) ||
+      if (!(d>=6 && d<=48) || trial.skirt?.blocked(x,y,u,v) || crossesSea(session,x,y,u,v) ||
           !grade(x,y,u,v) || crossesWall(x,y,u-x,v-y,walls)) continue;
       const {lb:objCellId,...point}=worldToOutdoorCell(u,v,height(u,v));
       trial.at=now;

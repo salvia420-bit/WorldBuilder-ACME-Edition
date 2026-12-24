@@ -13867,6 +13867,83 @@ test("only the obstruction that stopped a walk influences a later step beyond si
   }
 });
 
+test("repeated interruptions of free scouting preserve a clear bearing to unexplored ground",async()=>{
+  const {closesOn}=await import("../rynth/cybernetic/player_field.js");
+  for(const mode of ["ahead","left","right","creature","hunt","one","stale","death","unresolved",
+    "penalty","pressure","health","kits","ground","earned","portal","stamina"]) {
+    const rows={},f=freeExplorer(0,rows),{h,step,now,c,pose,memory:m,combat}=f;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const at=(a,b)=>{
+      const {lb:objCellId,...q}=worldToOutdoorCell(x+a,y+b,1);
+      return {...q,objCellId,cellResolved:true};
+    };
+    Object.assign(pose,at(0,0));
+    const where={};
+    h.TryGetObjectPosition=i=>where[i];
+    m.strategy.plan={mode:mode==="hunt"?"hunt":"explore",start:now-80000,
+      estimate:18000,bonus:2400,risk:0,reference:42000};
+    step(now);
+    const goal=m.discovery.frontier.block,before=m.discovery.blocks.count;
+    const warn=(id,ms,turn=0)=>{
+      assert.equal(c.goal?.kind,"scout");
+      const a=c.goal.bearing+turn;
+      where[id]=at(55*Math.cos(a),55*Math.sin(a));
+      rows[id]={flags:20,wcid:810+id,level:54};
+      step(now+ms);
+      delete rows[id];
+    };
+    warn(7,800,mode==="left" ? .26 : mode==="right" ? -.26 : 0);
+    step(now+1800);
+    if(mode!=="one"){
+      warn(8,7400);
+      if(mode==="creature"){rows[70]={flags:20,wcid:810,level:75};where[70]=at(-40,35);}
+      if(mode==="unresolved")pose.cellResolved=false;
+      if(mode==="penalty")h.TryGetVitae=()=>.93;
+      if(mode==="pressure")combat.attacker=7;
+      if(mode==="health")c.stats.vitals[1].current=92;
+      if(mode==="kits")c.pack=()=>({free:16,kitUses:1});
+      if(mode==="ground")m.discovery.blocks.last=now+4500;
+      if(mode==="earned")m.economy.productive=now+4200;
+      if(mode==="portal"){rows[90]={flags:0x40000,itemType:65536,wcid:259};where[90]=at(-39,5);}
+      if(mode==="death")c.died();
+      if(mode==="stamina")c.stats.vitals[3].current=70;
+      step(now+(mode==="stale"?102400:8400));
+    }
+    assert.equal(f.events.some(e=>e.type==="error"),false,mode);
+    if(!["ahead","left","right"].includes(mode)){
+      assert.equal(c.goal?.frontier?.screened,undefined,mode);
+      if(mode==="one")assert.ok(c.goal.avoidedRecent);
+      c.detach();
+      continue;
+    }
+    assert.equal(m.discovery.blocks.count,before);
+    assert.equal(c.goal.frontier?.block,goal);
+    assert.ok(c.goal.frontier.screened>0 && c.goal.frontier.gain>=12);
+    let t=8400;
+    for(let i=0;i<3 && m.discovery.blocks.count===before;i++){
+      const g=c.goal;
+      assert.equal(g.kind,"scout");
+      assert.equal(g.guid,undefined);
+      const [a,b]=worldXY(pose.objCellId,pose.x,pose.y),[u,v]=worldXY(g.objCellId,g.x,g.y);
+      for(const r of Object.values(where)){
+        const [ox,oy]=worldXY(r.objCellId,r.x,r.y);
+        assert.equal(closesOn(u-a,v-b,ox-a,oy-b,48),false);
+      }
+      const dt=Math.round(120*Math.hypot(u-a,v-b))+600;
+      for(let j=1000;j<dt;j+=1000){
+        Object.assign(pose,at(a-x+(u-a)*j/dt,b-y+(v-b)*j/dt));
+        f.tick(now+t+j);
+      }
+      Object.assign(pose,at(u-x,v-y));
+      if(c.goal)c.finish("success");
+      step(now+(t+=dt));
+    }
+    assert.equal(pose.objCellId>>>16,goal);
+    assert.equal(m.discovery.blocks.count,before+1);
+    c.detach();
+  }
+});
+
 test("an interrupted frontier walk can steer round a lost sighting without creating a danger or target",()=>{
   for (const mode of ["absent","moved","expired","death","fighting"]) {
     const rows={},f=freeExplorer(0,rows),{h,step,now,c,pose,memory:m,combat}=f;
@@ -39100,6 +39177,193 @@ test("a quiet free scout can follow a screened ridge turn without claiming unocc
     assert.equal(g.frontier?.ridgeSearch,["turn","cleared"].includes(mode)?15:undefined,mode);
     if (mode==="crossing") assert.ok(g.frontier.crossing);
     assert.equal(map.count,count,mode);
+  }
+});
+
+test("a distant entrance can earn one short way around repeated interruptions while the walk stays clear",async()=>{
+  const {ridgeSurvey}=await import("../rynth/cybernetic/streets.js");
+  const {interruptedApproaches,closesOn}=await import("../rynth/cybernetic/player_field.js");
+  const pose={objCellId:0x33330023,x:96,y:96,z:5,cellResolved:true};
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const at=(u,v)=>{
+    const {lb:objCellId,...q}=worldToOutdoorCell(x+u,y+v,5);
+    return {...q,objCellId,cellResolved:true};
+  };
+  const xy=p=>worldXY(p.objCellId,p.x,p.y);
+  for(const mode of ["pair","one","same","old","elsewhere","single stop","wrong cell","off course",
+    "stale","reward","near","early","missing","gap","interrupted","unresolved","progress","disabled"]) {
+    const lead={x:x+380,y,key:"link",skirtSince:10000};
+    const avoid=interruptedApproaches(),survey=ridgeSurvey();
+    const add=(id,v,when,k)=>{
+      const actor={...at(51,v),guid:id,wcid:31,kind:"creature"};
+      assert.equal(avoid.mark(when,pose,at(54,0),[actor],null,k),1);
+    };
+    add(1,24,mode==="old"?12000:47000,"link");
+    if(mode!=="one")add(mode==="same"?1:2,-26,mode==="single stop"?47000:55000,mode==="elsewhere"?"different":"link");
+    const now=56000;
+    let p=pose,t=now;
+    if(mode==="near")lead.x=x+175;
+    if(mode==="early")lead.skirtSince=57000;
+    if(mode==="disabled")delete lead.skirtSince;
+    if(mode==="reward")lead.skirtSince=48000;
+    if(mode==="stale")t=75000;
+    if(mode==="unresolved")p={...pose,cellResolved:false};
+    if(mode==="off course"){lead.x=x-380;lead.y=y-20;}
+    if(mode==="wrong cell")p={...pose,objCellId:0x33330100};
+    let calls=0;
+    const session={terrainHeightAt:()=>{calls++;return mode==="missing"?undefined:5;}};
+    const turn=first=>{
+      const q=avoid.skirt(t,p,lead,lead.skirtSince);
+      return q && survey(p,t,lead.skirtSince,session,[],null,[],mode!=="progress" && first && q.ready,q);
+    };
+    let r=turn(true);
+    const works=["pair","gap","interrupted"].includes(mode);
+    assert.equal(!!r,works,mode);
+    if(!works)continue;
+    for(let n=0;n<16&&r;n++){
+      const [a,b]=xy(p),[u,v]=xy(r.point);
+      assert.ok(Math.hypot(a-u,b-v)<=48.01);
+      for(const z of [24,-26])assert.equal(closesOn(u-a,v-b,x+51-a,y+z-b,48),false);
+      p={...r.point,cellResolved:true};
+      t+=mode==="gap"?16000:Math.ceil(130*Math.hypot(a-u,b-v))+400;
+      if(mode==="interrupted")p=at(-65,5);
+      r=turn(false);
+    }
+    const [a,b]=xy(p);
+    if(mode==="pair")assert.ok(Math.hypot(lead.x-a,lead.y-b)<=308,JSON.stringify({d:a-x,z:b-y,t,calls}));
+    else assert.ok(a-x<72,mode);
+    assert.ok(calls<14000);
+  }
+});
+
+test("a shorter clear landing can fit when a longer bend would exceed the local budget",async()=>{
+  const {ridgeSurvey}=await import("../rynth/cybernetic/streets.js");
+  const {interruptedApproaches,closesOn}=await import("../rynth/cybernetic/player_field.js");
+  const pose={objCellId:0x31310023,x:96,y:96,z:1,cellResolved:true};
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  const at=(a,b)=>{
+    const {lb:objCellId,...q}=worldToOutdoorCell(x+a,y+b,1);
+    return {...q,objCellId,cellResolved:true};
+  };
+  for(const mode of ["short","blocked","full","wall"]){
+    const spots=[[0,-60],[30,mode==="blocked"?48:42],[48,mode==="full"?36:-36]];
+    const walls=mode==="wall"?[[[x-1,y-1],[x-1,y+1]],[[x+1,y-1],[x+1,y+1]],
+      [[x-1,y-1],[x+1,y-1]],[[x-1,y+1],[x+1,y+1]]]:[];
+    const avoid=interruptedApproaches(),survey=ridgeSurvey();
+    const lead={key:"door",x:x+400,y,skirtSince:0};
+    let now=10000;
+    for (const [i,[a,b]] of spots.entries()){
+      const actor={...at(a,b),kind:"creature",guid:i+1,wcid:304};
+      const d=Math.hypot(a,b);
+      const base=at(a-54*a/d,b-54*b/d);
+      assert.equal(avoid.mark(now,base,at(a-18*a/d,b-18*b/d),[actor],null,lead.key),1);
+      now+=4000;
+    }
+    let p=pose,len=0;
+    const session={terrainHeightAt:()=>1};
+    for(let j=0;j<10;j++){
+      const view=avoid.skirt(now,p,lead,0);
+      const step=view&&survey(p,now,0,session,walls,null,[],j===0&&view.ready,view);
+      if(!step)break;
+      const [a,b]=worldXY(p.objCellId,p.x,p.y);
+      p={...step.point,cellResolved:true};
+      const [u,v]=worldXY(p.objCellId,p.x,p.y);
+      const d=Math.hypot(u-a,v-b);
+      for(const [r,s] of spots)assert.ok(!closesOn(u-a,v-b,x+r-a,y+s-b,48));
+      now+=Math.ceil(130*d)+600;len+=d;
+    }
+    const [a,b]=worldXY(p.objCellId,p.x,p.y);
+    const gain=400-Math.hypot(lead.x-a,lead.y-b);
+    if(mode==="full")assert.ok(gain>=72);
+    else if(mode==="short")assert.ok(gain>=36 && gain<72);
+    else assert.equal(len,0);
+    assert.ok(len<=240);
+    if(len>0){
+      const gap=400-gain;
+      for(const [r,s] of spots)
+        assert.ok(!closesOn(54*(lead.x-a)/gap,54*(lead.y-b)/gap,x+r-a,y+s-b,48));
+    }
+  }
+});
+
+test("two late warnings can lead a traveller around the gap without restarting the entrance search",async()=>{
+  const {closesOn}=await import("../rynth/cybernetic/player_field.js");
+  for(const mode of ["pair","high","wound","tired","depleted","threat","fight","earning","shift","portal","stale"]) {
+    const {c,h,step,rows,events,tick,pose,now,memory:m,key,combat}=searchField(mode==="high"?6:2,1200);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const pos=(dx,dy)=>{
+      const {lb:objCellId,...rest}=worldToOutdoorCell(x+dx,y+dy,1);
+      return {...rest,objCellId,cellResolved:true};
+    };
+    const where={};
+    Object.assign(pose,pos(0,0));
+    // The north slope climbs 48 metres in one 24 metre cell.
+    // Install terrain before the driver takes its first reading.
+    c.detach();
+    h.s={...h.s,terrainHeightAt:(u,v)=>1+Math.min(48,2*Math.max(0,v-y-48))};
+    drivePlayer(c);
+    c.pack=()=>({free:16,kitUses:12});
+    h.TryGetObjectPosition=id=>where[id];
+    function act(ms,dx,dy=0,finish=false) {
+      Object.assign(pose,pos(dx,dy));
+      if (finish && c.goal)c.finish("success");
+      step(now+ms);
+    }
+    act(0,0);
+    for(let j=1;j<=5;j++) act(j*6000,-j*36,0,true);
+    c.pack=()=>({kitUses:12,kits:5,staminaDoses:5});
+    rows[7]={flags:20,level:54,wcid:810};
+    where[7]=pos(-231,24);
+    act(30800,-180);
+    delete rows[7];
+    act(31800,-180);
+    rows[8]={flags:20,level:55,wcid:820};
+    where[8]=pos(-231,-26);
+    act(36200,-180);
+    delete rows[8];
+    if(mode==="wound")c.stats.vitals[1].current=88;
+    if(mode==="tired")c.stats.vitals[3].current=55;
+    if(mode==="depleted")c.pack=()=>({free:12});
+    if(mode==="threat"){rows[27]={flags:20,level:63,wcid:505};where[27]=pos(-201,16);}
+    if(mode==="fight")combat.attacker=91;
+    if(mode==="earning")m.metrics.lastXpMs=now+36300;
+    if(mode==="shift")h.TryGetVitae=()=>.99;
+    if(mode==="portal"){rows[91]={flags:0x40000,itemType:65536,wcid:2666};where[91]=pos(-149,0);}
+    if(mode==="stale")pose.cellResolved=false;
+    if(mode==="stale")step(now+37200);else act(37200,-180);
+    assert.equal(events.some(e=>e.type==="error"),false,mode);
+    if(mode!=="pair"){
+      assert.equal(c.goal?.frontier?.skirtLeft,undefined,mode);
+      c.detach();
+      continue;
+    }
+
+    let s=37200,px=-180,py=0,walk=0;
+    for(let i=0;i<6;i++) {
+      const g=c.goal;
+      if(!g?.objCellId)break;
+      const [u,v]=worldXY(g.objCellId,g.x,g.y);
+      const dt=Math.round(120*Math.hypot(u-x-px,v-y-py))+700;
+      assert.equal(g.kind,"scout");
+      assert.equal(g.frontier?.entrance,key);
+      walk+=Math.hypot(u-x-px,v-y-py);
+      assert.ok(v-y<=48);
+      for(const z of [24,-26])assert.equal(closesOn(u-x-px,v-y-py,-231-px,z-py,48),false);
+      for (let j=1;j*1000<dt;j++) {
+        Object.assign(pose,pos(px+(u-x-px)*j*1000/dt,py+(v-y-py)*j*1000/dt));
+        tick(now+s+j*1000);
+      }
+      px=u-x;py=v-y;
+      act(s+=dt,px,py,true);
+      if(Math.hypot(px+1200,py)<=948)break;
+    }
+    assert.ok(Math.hypot(px+1200,py)<=948);
+    assert.ok(walk<=180,`walked ${walk}m before regaining 72m of range`);
+    assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+    assert.equal(events.filter(e=>e.type==="outcome" && e.reason==="hazard").length,2);
+    assert.equal(events.filter(e=>e.type==="entrance-search-end").length,0);
+    assert.equal(Object.keys(m.portals).length,0);
+    c.detach();
   }
 });
 
