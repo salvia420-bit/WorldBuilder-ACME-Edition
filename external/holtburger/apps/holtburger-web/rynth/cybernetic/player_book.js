@@ -576,6 +576,21 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
       schools:new Set(Number.isSafeInteger(space) && space>0 ? rows.filter(wantsFocus).map(x=>x.school) : []),
       refused:rows.some(x=>x.at!=null)};
   }
+  // A complete order must leave space in the main pack. Compare
+  // the smallest practical shortfall on the current cards, counting
+  // repeated ingredients separately just as a live quote would.
+  function needsMainSlot(now,items,pack) {
+    if (!h.BuyFromVendor || h.has?.("BuyFromVendor")===false || !cards.size || !(pack.kitUses>=12) ||
+        !Number.isSafeInteger(pack.main) || pack.main<0 || pack.main>8 ||
+        !Number.isSafeInteger(pack.free) || pack.free<=12) return false;
+    let least=Infinity;
+    for (const x of read(now,items) || []) {
+      if (!x.usable || !x.missing.length) continue;
+      const units=x.missing.reduce((n,p)=>n+p.count-p.held,0);
+      if (units>0) least=Math.min(least,units);
+    }
+    return least<=8 && least<=pack.free-8 && least>=pack.main;
+  }
   const interested=(now,items,pack)=>!!need(now,items,pack);
   // Inspect a few actual backpack-slot listings when a trained school
   // is missing several ingredients. Never build a hypothetical pack.
@@ -703,7 +718,7 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
     if (!ready) return {waiting:true};
     return {order:{kind:"buy",currency:0,money,cost,materialSpell:id,parts,units}};
   }
-  return {observe,read,drop,offer,interested,listings,need,acquired};
+  return {observe,read,drop,offer,interested,listings,need,acquired,needsMainSlot};
 }
 
 // Match a complete missing list against public stock. A name by itself

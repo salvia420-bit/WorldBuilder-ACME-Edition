@@ -4758,7 +4758,7 @@ test("repeated silent losses can defer selection but never drop a lock or stand 
   }
 });
 
-import { fieldPressure, longerTrail, occupyLandblock, onwardChoice, openHeading } from "../rynth/cybernetic/player_field.js";
+import { fieldPressure, longerTrail, occupyLandblock, onwardChoice, openHeading, projectedGap, closesOn } from "../rynth/cybernetic/player_field.js";
 
 // A short, cheap run built through the ordinary fight and reward observers.
 // Each victory is on the same side of the current position.
@@ -35739,5 +35739,141 @@ test("a short observed portal walk may leave quiet weaker neighbours behind at t
     assert.deepEqual(calls,[],mode);
     assert.ok(!m.portals[key],mode);
     c.detach();
+  }
+});
+
+test("a shop in another building cannot spend the market wait while a local one is reachable",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if (before===undefined) delete globalThis.__hbSceneWasm; else globalThis.__hbSceneWasm=before;});
+  for (const mode of ["separate","connected","in reach","no alternative"]) {
+    const rows={}, {h,memory,step,calls,events}=scene(rows);
+    const here=0x32120100, next=here+1, pose=h.snap.pose;
+    pose.objCellId=here;
+    const connected=mode==="connected";
+    const cell=(id,to,x)=>({cellId:id,cellOriginX:x,cellOriginY:3466,cellOriginZ:1,
+      takePortalCellIds:()=>connected?[to]:[],takePortalDoorways:()=>[]});
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[cell(here,next,9610),cell(next,here,9618)]};
+    step(1000000);
+    await new Promise(resolve=>setImmediate(resolve));
+    rows[81]={flags:516,wcid:901,itemType:16,distance:mode==="in reach"?2:8};
+    if (mode!=="no alternative") rows[82]={flags:516,wcid:902,itemType:16,distance:12};
+    h.TryGetObjectPosition=g=>({...pose,x:pose.x+rows[g].distance,objCellId:g===81?next:here});
+    step(1001000);
+    const choice=events.find(e=>e.guid && e.kind==="shop");
+    assert.equal(choice?.guid,mode==="no alternative"?undefined:mode==="separate"?82:81,mode);
+    assert.deepEqual(calls,mode==="in reach"?[["use",81]]:[],mode);
+    assert.ok(!events.some(e=>e.type==="outcome" && e.kind==="shop" && e.outcome==="blocked"),mode);
+    assert.equal(memory.cooldown.market,undefined,mode);
+  }
+});
+
+test("the nearest point on a walk preserves exact clearance at oblique bearings",()=>{
+  for (const [dx,dy,rx,ry,c] of [[5,12,-8,12,12],[5,12,-42,24,48],
+      [9,40,-13,6,14],[5,12,17,17,13],[4,0,7,4,5]]) {
+    for (const sign of [-1,1]) {
+      const args=[dx,sign*dy,rx,sign*ry];
+      assert.equal(projectedGap(...args),c);
+      assert.equal(closesOn(...args,c),false);
+      assert.equal(closesOn(...args,c-.0001),false);
+      assert.equal(closesOn(...args,c+.0001),true);
+    }
+  }
+  assert.equal(projectedGap(3,4,1,1),.2);
+  assert.equal(projectedGap(6,8,3,4),0);
+  assert.equal(projectedGap(5,12,12,-5),Infinity);
+  assert.equal(projectedGap(3,4,-1,-1),Infinity);
+  assert.equal(projectedGap(0,0,3,4),Infinity);
+});
+
+test("a witnessed emergency return can help at a second distant obstruction once",()=>{
+  for (const mode of ["returned","late","elsewhere","refused","nearby","rebound","transfer","moved",
+      "danger","later wait","died","not trapped","aborted","stale","unresolved","creature","unavailable"]) {
+    const {c,h,hp,combat,memory:m,rows,step,requests}=blockedRetreats("ready");
+    const home=m.sanctuary, pose=h.snap.pose, first=m.pending, sent=first.sent;
+    assert.ok(first.trapped,mode);
+    if (mode==="late") {
+      step(sent+1500);
+      c.encounters.event({kind:K.COMBAT_EVENT,text:JSON.stringify({type:"damageTaken",attackerName:"1",damage:30})});
+      hp.current=59;
+      step(sent+2500);
+      assert.equal(m.pending?.kind,"heal",mode);
+    }
+    if (mode==="not trapped") delete first.trapped;
+    if (mode==="refused") first.refused=true;
+    if (mode==="aborted") first.interrupted=true;
+    const target=home.objCellId+(mode==="elsewhere"?1:0);
+    c.now=sent+(mode==="stale"?30001:15000);
+    if (first===m.pending) first.destination=target;
+    c.arrived(target);
+    if (mode==="died") c.died();
+    if (mode==="transfer") c.arrived(0x4413000a);
+    if (mode==="later wait") m.cooldown.recall+=1000;
+    if (mode==="unavailable") h.has=k=>k!=="RecallToLifestone";
+    if (mode==="rebound") home.at=c.now;
+    if (mode==="danger") m.danger[tile(home)]=sent+900000;
+    hp.current=hp.max;
+    combat.attacker=0;
+    if (mode==="creature") {
+      rows[1].distance=42;
+      m.cooldown["risk:433"]=sent+900000;
+    } else delete rows[1];
+    Object.assign(pose,{objCellId:home.objCellId,x:home.x,y:home.y,z:home.z,cellResolved:true});
+    step(c.now+500);
+    if (mode!=="nearby") Object.assign(pose,{objCellId:0x34150025,x:96,y:96,z:1,cellResolved:mode!=="unresolved"});
+    const now=c.now+60000;
+    for (let ms=now;ms<=now+175000;ms+=500) {
+      if (mode==="moved" && ms%30000===0) pose.x++;
+      m.progress=m.metrics.lastXpMs=ms;
+      step(ms);
+      if (requests.length===2) break;
+    }
+    const eligible=mode==="returned" || mode==="late";
+    assert.equal(requests.length,eligible?2:1,mode);
+    if (eligible) {
+      assert.equal(m.pending?.reason,"no displacement");
+      assert.ok(c.now-now>=120000 && c.now<sent+900000);
+      assert.equal(m.cooldown.recall,c.now+900000);
+      const retry=m.pending;
+      c.now+=15000;
+      retry.destination=home.objCellId;
+      c.arrived(home.objCellId);
+      pose.x+=2;
+      const start=c.now+500;
+      for (let ms=start;ms<=start+175000;ms+=500) step(ms);
+      assert.equal(requests.length,2,mode);
+    }
+    c.detach();
+  }
+});
+
+test("a live ingredient shortfall can free a main slot by merging without spending money",async t=>{
+  for (const mode of ["short","exact","enough","part held","all held","untrained","no skill","no spell",
+      "ambiguous","side only","threat","no capacity","no vendor support","unsupported","unclear main","empty purse"]) {
+    const {r,held,rows,h,m,step,calls}=await spellStall(t,mode==="untrained"?"no training":"unknown");
+    delete rows[81];
+    if (mode==="threat") rows[2]={flags:20,wcid:701,distance:23,name:"2",level:12};
+    if (mode==="empty purse") held.splice(held.findIndex(i=>i.guid===88),1);
+    if (mode==="no spell") h.TryGetKnownSpells=()=>[];
+    if (mode==="no skill") r.school=0;
+    if (mode==="no vendor support") delete h.BuyFromVendor;
+    if (mode==="unsupported") h.has=k=>k!=="BuyFromVendor";
+    const main=mode==="unclear main"?undefined:mode==="enough"?6:mode==="short"?2:5;
+    h.TryGetPackRoom=()=>({freeItemSlots:18,main:{free:main}});
+    const add=(n,j)=>held.push({guid:400+j,wcid:600+n,name:"Part "+n,itemType:0x1000,stackSize:2,equipMask:0});
+    if (mode==="part held" || mode==="ambiguous") add(211,0);
+    if (mode==="all held") [...new Set(r.components)].forEach(add);
+    if (mode==="ambiguous") {add(211,1);held.at(-1).wcid++;}
+    const stack=(guid,containerId)=>({guid,wcid:997,itemType:32,name:"Test",stackSize:3,
+      equipMask:0,flags:2,containerId,maxStackSize:mode==="no capacity"?5:20});
+    held.push(stack(300,mode==="side only"?7:0),stack(301,8));
+    h.MergeStacks=(src,dst,n)=>!!calls.push(["merge",src,dst,n]);
+    step(30001000);
+    const expect=mode==="short" || mode==="exact";
+    assert.deepEqual(calls.filter(a=>a[0]==="merge"),expect?[["merge",300,301,3]]:[],mode);
+    if (expect) {
+      assert.equal(m.pending?.kind,"merge",mode);
+      assert.equal(m.pending.forMaterials,true,mode);
+      assert.equal(calls.length,1,mode);
+    }
   }
 });

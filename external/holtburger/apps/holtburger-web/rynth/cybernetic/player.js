@@ -44,6 +44,7 @@ import { advance, balance, countSupply, engage, engagementRange, extraStorage, f
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
 const questBackoff=900000;
+const recallBackoff=900000;
 const point = (p,kind)=>({...coord(p),kind,key:kind+":"+tile(p)});
 const cap = (rows,max,retain) => {
   let keys = Object.keys(rows);
@@ -387,7 +388,7 @@ export function drivePlayer(c) {
   c.died=()=>{
     losses.died(items,known,!!shop);
     closeGroup=undefined;
-    releasedRecall=undefined;
+    releasedRecall=lastRescue=undefined;
     rates.died();
     fieldPlan.loss(true);
     provision.finish("death");
@@ -438,13 +439,16 @@ export function drivePlayer(c) {
       else spentReserve=undefined;
     }
     const released=releasedRecall;
-    releasedRecall=undefined;
+    releasedRecall=lastRescue=undefined;
     if (released && c.now>=released.released && c.now-released.sent<=30000 &&
         !m.pending?.travel && !m.pending?.interrupted && (!m.pending || m.pending.kind==="heal") &&
         m.lossAt==null && m.recoveringSince==null && cell===released.cell &&
-        m.sanctuary?.at===released.bound && cell===m.sanctuary.objCellId)
+        m.sanctuary?.at===released.bound && cell===m.sanctuary.objCellId) {
+      rememberRescue(released,cell);
       emit("recall-arrival",{sent:released.sent,duration:c.now-released.sent,
         released:released.released,trapped:true});
+    } else if (m.pending?.kind==="recall" && m.pending.trapped && m.pending.destination===cell)
+      rememberRescue(m.pending,cell);
     rates.end();
     fieldPlan.transfer();
     if (!m.pending?.provision) provision.finish("transfer");
@@ -2065,6 +2069,7 @@ export function drivePlayer(c) {
     spentKit=undefined;
     const p=m.pending;
     if (p.kind==="recall" && p.provision) provision.landed(p,ok);
+
     if (p.kind==="heal") care.finish(p,ok,items,known,study.hitAfter(p.sent,12000));
     if (anchor) anchor.at+=healingDelay(p);
     if (p.kind==="merge") {
@@ -2112,7 +2117,7 @@ export function drivePlayer(c) {
           study.hitAfter(p.sent-4000,8000);
         recovery={...coord(h.snap.pose),at:c.now,hp:hp(),max,underFire};
       }
-      if (p.travel==="recall") m.cooldown.recall=c.now+900000;
+      if (p.travel==="recall") m.cooldown.recall=c.now+recallBackoff;
       if (p.kind==="heal" && p.retry && p.retryUntil===m.cooldown[p.key]) delete m.cooldown[p.key];
       const key={raise:"raises",buy:"purchases",sell:"sales",heal:"recoveries"}[p.kind];
       if (key) m.metrics[key]++;
@@ -2182,7 +2187,14 @@ export function drivePlayer(c) {
   }
   // Releasing the receipt permits urgent care. A later exact return
   // can still be observed without settling anything a second time.
-  let releasedRecall;
+  let releasedRecall,lastRescue;
+  function rememberRescue(p,cell) {
+    if (!cell || !Number.isFinite(p.bound) || p.bound<0 || p.refused || p.interrupted || p.errorCode || m.lossAt!=null ||
+        m.recoveringSince!=null || !(m.sanctuary?.wcid && m.sanctuary.at===p.bound) ||
+        !(c.now>=p.sent && c.now-p.sent<=30000) || m.cooldown.recall!==p.sent+recallBackoff ||
+        cell!==m.sanctuary.objCellId) return;
+    lastRescue={cell,bound:p.bound,at:c.now,until:m.cooldown.recall};
+  }
   function reconcile() {
     if (releasedRecall && (c.now<releasedRecall.released || c.now-releasedRecall.sent>30000))
       releasedRecall=undefined;
@@ -2533,10 +2545,21 @@ export function drivePlayer(c) {
         (c.now-r.cleared.at<12000 || r.turns-r.cleared.turns<2)) return false;
     if (!r?.different || r.turns<4 || c.now-r.at<75000 || c.now-r.healthy<15000 ||
         c.now!==r.last || c.goal && !fieldWalk(c.goal) || !ready() || !h.RecallToLifestone ||
-        blocked("recall") || escape || rest || shop || m.pending || practice.busy() || armor.busy() ||
+        escape || rest || shop || m.pending || practice.busy() || armor.busy() ||
         combat.locked || busyLoot() || returns.length || social.seeking() || social.lootTask() ||
         social.interested(committed) || m.discovery.outing || m.lossAt!=null || hp()<.92 || stam()<.75 ||
         study.hitAfter(c.now-15000,15000)) return false;
+    // A completed emergency return can be followed by a different
+    // obstruction far from home. Use that receipt once for a prolonged
+    // quiet stop. A refusal or an unrelated wait grants nothing.
+    if (blocked("recall")) {
+      const home=m.sanctuary, last=lastRescue;
+      if (!last || last.until!==m.cooldown.recall || last.at>r.at || c.now-r.at<120000 ||
+          typeof h.RecallToLifestone!=="function" || h.has?.("RecallToLifestone")===false ||
+          home?.at!==last.bound || home.objCellId!==last.cell || !isOutdoorCell(last.cell) ||
+          !(distance(home,pose)>144) || m.danger[tile(home)]>c.now ||
+          combat.underAttack() || live.some(p=>p.kind==="creature")) return false;
+    }
     // A lone distant opponent can keep missing for minutes. Demand a
     // known manageable level, no close threat and a live ground check.
     let foes=0;
@@ -2601,7 +2624,7 @@ export function drivePlayer(c) {
       emit("retreat-end",{...(pursuit && {pursuit}),...(stalled && {blocked:true}),recalling:true});
     }
     trap=undefined;
-    m.cooldown.recall=c.now+900000;
+    m.cooldown.recall=c.now+recallBackoff;
     return issue(order,()=>h.RecallToLifestone());
   }
   let surveyedAt;
@@ -3675,7 +3698,12 @@ export function drivePlayer(c) {
         if (!risk) priority-=56;
         g.closeGroup=true;
       }
-      if (reachable && isEnvCellId(g.objCellId) && !reachable.has(g.objCellId) && g.kind!=="shop") return;
+      // Another building can stream within sight. Beyond use range a
+      // failed indoor route would spend the shared market wait before
+      // we even start walking. Reconsider from the street or a new room.
+      if (reachable && isEnvCellId(g.objCellId) &&
+          (g.kind==="shop" ? d>2.3 && !(open || reachable).has(g.objCellId) :
+            !reachable.has(g.objCellId))) return;
       if (open && optionalWalk(g) && !open.has(g.objCellId)) return;
       // An exterior object cannot be reached by an indoor room search.
       // Walk out first and let the next survey acquire the target afresh.
@@ -4326,7 +4354,7 @@ export function drivePlayer(c) {
         !live.some(p=>p.distance<=60 && ["creature","shop","attune","portal"].includes(p.kind))) {
       const order=detourRecall(m,pose,g,c.now);
       if (order) {
-        m.cooldown.recall=c.now+900000;
+        m.cooldown.recall=c.now+recallBackoff;
         m.cooldown.detourRecall=c.now+3*REVIEW_MS;
         return issue(order,()=>h.RecallToLifestone());
       }
@@ -4458,7 +4486,7 @@ export function drivePlayer(c) {
       return;
     }
     if (typeof h.RecallToLifestone!=="function") return;
-    m.cooldown.recall=c.now+900000;
+    m.cooldown.recall=c.now+recallBackoff;
     return issue({kind:"recall",key:"recall",reason},()=>h.RecallToLifestone());
   }
   // Keep the selected merchant, the final approach and the live
@@ -5366,15 +5394,18 @@ export function drivePlayer(c) {
     // require extra clearance and a full main pack at the loot reserve.
     const recovering=hp()<.95;
     if (!quietForItems(recovering ? 48 : 30) || social.lootTask()) return false;
-    const {main,free}=c.pack();
+    const pack=c.pack(), {main,free}=pack;
     if (recovering && (main!==0 || !Number.isSafeInteger(free) || roomForDrops(free))) return false;
     stackAfter=c.now+15000;
     const reserve=lessonReserve(h,items,known,free,blocked,scrolls);
-    inspectStacksUntil=reserve>12 ? stackAfter:0;
+    const forMaterials=free>reserve && main<=8 && items.some(i=>i.containerId===0 && partialStack(i)) &&
+      balance(h,items,0)>0 && materials.needsMainSlot(c.now,items,pack);
+    inspectStacksUntil=reserve>12 || forMaterials ? stackAfter:0;
     const active=model.active();
     const order=stackPlan(items,known,free,
-      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked,reserve);
-    if (!order) return false;
+      wcid=>active.some(t=>t.wanted.includes(wcid) || model.leads(t,wcid)),blocked,forMaterials?free:reserve);
+    if (!order || forMaterials && !items.some(i=>i.guid===order.src && i.containerId===0)) return false;
+    if (forMaterials) order.forMaterials=true;
     issue(order,()=>h.MergeStacks(order.src,order.dst,order.amount));
     return true;
   }
@@ -5436,7 +5467,9 @@ export function drivePlayer(c) {
       if (restore) return issue(restore,()=>h.SetWielded(restore.guid,restore.mask));
     }
     if (mode===1 && physicallyStuck(pose)) {
-      obstruction=undefined;
+      if (blocked("recall")) emit("walk-rescue",{ms:c.now-obstruction.at,attempts:obstruction.turns,
+        sinceReturn:c.now-lastRescue.at,remaining:m.cooldown.recall-c.now});
+      obstruction=lastRescue=undefined;
       if (c.goal) c.finish("blocked","no displacement");
       return recoverRoute("no displacement");
     }
@@ -5540,7 +5573,7 @@ export function drivePlayer(c) {
         grounded(pose) && !study.hitAfter(c.now-15000,15000);
       const order=provision.examine(pose,track,{stock,empty:depleted(),money:balance(h,items,0),canRecall});
       if (order) {
-        m.cooldown.recall=c.now+900000;
+        m.cooldown.recall=c.now+recallBackoff;
         return issue(order,()=>h.RecallToLifestone());
       }
     }

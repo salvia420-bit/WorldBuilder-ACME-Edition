@@ -225,9 +225,12 @@ function outdoorWarnings(m,now) {
 // A point behind us or exactly abeam can never prevent moving away.
 export function projectedGap(dx,dy,rx,ry) {
   const length2=dx*dx+dy*dy;
-  if (!(length2>0)) return Infinity;
-  const t=Math.min(1,(dx*rx+dy*ry)/length2);
-  return t>0 ? Math.hypot(rx-t*dx,ry-t*dy) : Infinity;
+  const along=dx*rx+dy*ry;
+  if (!(length2>0 && along>0)) return Infinity;
+  if (along>=length2) return Math.sqrt((rx-dx)**2+(ry-dy)**2);
+  // Perpendicular distance is area divided by base. Rounding the
+  // projected coordinates first can pull an exact tangent inside.
+  return Math.abs(dx*ry-dy*rx)/Math.sqrt(length2);
 }
 export function closesOn(dx,dy,rx,ry,clearance) {
   return projectedGap(dx,dy,rx,ry)<clearance;
