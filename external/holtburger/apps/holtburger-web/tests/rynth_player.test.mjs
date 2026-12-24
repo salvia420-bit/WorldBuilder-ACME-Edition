@@ -37425,7 +37425,7 @@ test("a covered passage can lead to the original street approach without grantin
   t.after(()=>{if(old===undefined)delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
   for (const mode of ["across","changed exit","sealed","remote","unknown floor","lost","danger","late","hurt",
       "door refused","wrong block","changed","pressure","stale","unresolved","steps","back","interrupted",
-      "gap during","warning","less fit","far turn"]) {
+      "gap during","warning","less fit","far turn","stall","stall crowded","stall dry","stall budget"]) {
     const {c,h,step,now,pose,memory:m,visible,rows,calls,events}=searchField();
     const room=0x32120123,hall=room+3,exit=0x3212ffff,street=0x32120001;
     Object.assign(pose,{objCellId:street,x:10,y:10,z:1,cellResolved:true});
@@ -37449,6 +37449,8 @@ test("a covered passage can lead to the original street approach without grantin
     for(const [y,v] of [[-210,18.55],[20.45,210]])
       positions.push(32,y,0,32,v,0,32,v,2, 32,y,0,32,v,2,32,y,2);
     const door=(x,y,n)=>[exit,9600+x,3456+y,2.5,n,0,0,3,1];
+    if(mode.startsWith("stall")) for(const [y,v] of [[-210,16.55],[18.45,210]])
+      positions.push(35,y,0,35,v,0,35,v,2, 35,y,0,35,v,2,35,y,2);
     const cell=(cellId,x,y,...doors)=>({cellId,cellOriginX:9600+x,cellOriginY:3456+y,cellOriginZ:1,
       takePortalCellIds:()=>[exit],takePortalDoorways:()=>doors.flat()});
     globalThis.__hbSceneWasm={
@@ -37465,6 +37467,29 @@ test("a covered passage can lead to the original street approach without grantin
     const g=c.goal, r=c.bot.router;
     assert.ok(g?.streetStep && events.some(e=>e.type==="street-route" && e.court),mode);
     const dest=g.streetStep, start=g.start;
+    if(mode.startsWith("stall")) {
+      const tail=r.route.slice(2);
+      assert.ok(tail.length>=3 && r.route[1].streetCorner);
+      r.leg=1;
+      Object.assign(pose,{x:34.35,y:19.35,objCellId:street+8});
+      step(now+3000);
+      if(mode==="stall dry") missing=true;
+      if(mode==="stall crowded") rows[83]={flags:20,wcid:29,distance:16,level:9};
+      if(mode==="stall budget") g.detours=2;
+      step(now+7500);
+      const turns=events.filter(e=>e.type==="detour");
+      assert.equal(turns.length,mode==="stall"?1:0,mode);
+      assert.ok(!calls.length && !m.portals[g.key] && !g.contactReported);
+      if(mode==="stall") {
+        assert.ok(c.goal===g && g.courtRoute===r.route && turns[0].courtyard);
+        assert.equal(g.start,start);
+        assert.equal(g.streetStep,dest);
+        assert.equal(g.detours,1);
+        assert.deepEqual(r.route,tail);
+      }
+      c.detach();
+      continue;
+    }
     Object.assign(pose,{x:29.5,y:19.5,objCellId:street+8});
     m.pending={kind:"door",key:"door:82",guid:82,wcid:900,range:.5,open:mode!=="door refused",
       refused:mode==="door refused",door:{objCellId:hall,x:30,y:19.5,z:1,wcid:900},sent:now+900};
@@ -37768,5 +37793,120 @@ test("a paid defence can earn back measured scouting time after regaining the ap
       assert.equal(events.filter(e=>e.type==="entrance-recovered").length,1);
     }
     c.detach();
+  }
+});
+
+test("a stalled courtyard corner checks both commanded paths before rejoining the walk",async()=>{
+  const {resumeCourtTurn}=await import("../rynth/cybernetic/streets.js");
+  const {STREET_AIM_M}=await import("../rynth/router.js");
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  for (const mode of ["around","across","direct","sealed","past","water","missing","stack","far","height",
+      "door","last","already","floor","risk","dense","unknown","wrong","frame","absent"]) {
+    const [a,b]=worldXY(0xab570001,mode==="across"?191.8:80,80);
+    const step=(x,y)=>({...worldToOutdoorCell(a+x,b+y,2),localStep:true,streetCorner:true,arriveM:.24});
+    const foot=step(0,0),pose={...foot,objCellId:foot.lb,cellResolved:true};
+    const end=worldToOutdoorCell(a+8,b+1,2);
+    const path=[step(.4,0),step(2,0),step(3,1),end];
+    const inside=worldToOutdoorCell(a+10,b+1,2);
+    if(mode==="frame") {
+      Object.assign(end,worldToOutdoorCell(a+4,b,2));
+      Object.assign(inside,worldToOutdoorCell(a+2.3,b,2));
+    }
+    inside.lb=(inside.lb&0xffff0000)+0x0101;
+    inside.doorway=mode!=="absent";
+    const wall=(x,y)=>[[a+x,b+y],[a+x,b+6]];
+    const walls=[wall(1,mode==="direct"?2:.62)];
+    const h=(x,y)=>mode==="floor" && x>a+.1 ? undefined:2;
+    const session={};
+    if(mode==="water") rememberSeaBlock(session,foot.lb,Array(81).fill(18));
+    if(mode==="sealed") walls.push(wall(1,-6));
+    if(mode==="past") walls.push(wall(2.4,-6));
+    if(mode==="missing") walls.length=0;
+    if(mode==="stack") path[0].rejoined=true;
+    if(mode==="far") path[0]=step(-1,0);
+    if(mode==="height") pose.z+=3;
+    if(mode==="door") path[1].doorway=true;
+    if(mode==="last") path.splice(1,2);
+    if(mode==="already") path[0]=step(.1,0);
+    if(mode==="dense") while(walls.length<257) walls.push(walls[0]);
+    if(mode==="unknown") pose.cellResolved=false;
+    if(mode==="wrong") path[0].lb=(foot.lb&0xffff0000)+0x0101;
+    const before=structuredClone(path);
+    const checked=[];
+    const join=resumeCourtTurn(walls,pose,path,inside,h,session,(from,aim)=>{
+      checked.push(worldXY(aim.lb,aim.x,aim.y));
+      return mode!=="risk";
+    });
+    assert.deepEqual(path,before);
+    assert.equal(!!join,["around","across","direct"].includes(mode),mode);
+    if(!join)continue;
+    assert.equal(join.at(-1),end);
+    if(mode==="direct") {assert.deepEqual(join,path.slice(1));continue;}
+    const pivot=join[0];
+    assert.ok(pivot.rejoined && pivot.localStep && pivot.streetCorner && pivot.y<foot.y);
+    assert.equal(pivot.arriveM,.24);
+    assert.deepEqual(join.slice(1),path.slice(1));
+    let x=a,y=b;
+    for(const p of join.slice(0,2)){
+      const [u,v]=worldXY(p.lb,p.x,p.y),d=Math.hypot(u-x,v-y);
+      const ex=u+STREET_AIM_M*(u-x)/d, ey=v+STREET_AIM_M*(v-y)/d;
+      assert.ok(checked.some(([r,s])=>Math.hypot(ex-r,ey-s)<1e-7));
+      for(let i=0;i<=100;i++) {
+        const px=x+(ex-x)*i/100,py=y+(ey-y)*i/100;
+        assert.ok(Math.hypot(px-a-1,Math.min(0,py-b-.62))>=.75-1e-8,mode);
+      }
+      x=u;y=v;
+    }
+  }
+});
+
+test("two quiet circuits can retire an unproductive bearing without inventing a crossing",()=>{
+  for(const mode of ["again","side","once","fresh","progress","late","split","interruption","payment",
+      "land","reward","intent","no intent","home","unresolved","lead","noisy","unsafe","missing","harvest",
+      "threat","null","relief","course","outing","compass"]) {
+    const {m,pose,now,north,south}=openMargins();
+    pose.cellResolved=mode!=="unresolved";
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const map=m.discovery.blocks,before=map.count,block=(pose.objCellId>>>16)-1;
+    const f=m.discovery.frontier={block,x,y:y-192,best:192,start:now-49000,at:now-40500,misses:[]};
+    const ctx={intent:{mode:"explore"},quietSince:now-55000,
+      track:Array.from({length:25},(_,i)=>{
+        const k=i%12,d=8*Math.min(k,12-k);
+        return {at:now-(24-i)*1500,xy:mode==="side"?[x+d,y]:[x,y-d]};
+      })};
+    if(mode==="once") ctx.track.splice(0,12);
+    if(mode==="fresh") f.at=now-20000;
+    if(mode==="progress") f.best+=15;
+    if(mode==="late") ctx.track.forEach(p=>p.at-=90000);
+    if(mode==="split") ctx.track[10].xy[0]+=48;
+    if(mode==="interruption") ctx.track[9].at-=6000;
+    if(mode==="payment") m.metrics.lastXpMs=now-13000;
+    if(mode==="land") map.last=now-10000;
+    if(mode==="reward") m.economy={productive:now-22000};
+    if(mode==="intent") ctx.intent.mode="supply";
+    if(mode==="no intent") delete ctx.intent;
+    if(mode==="home") ctx.intent.returning=true;
+    const lead=mode==="lead"?{key:"lead",x,y:y-124,d:124}:undefined;
+    if(mode==="noisy") ctx.quietSince=now-5000;
+    if(mode==="missing") delete ctx.quietSince;
+    if(mode==="null") ctx.quietSince=null;
+    if(mode==="course") ctx.course={};
+    if(mode==="compass") ctx.glance={};
+    if(mode==="relief") south.relief=true;
+    if(mode==="outing") m.discovery.outing={};
+    if(mode==="harvest") ctx.intent.mode="hunt";
+    const selected=frontierChoice(south,[south,north],m,pose,now,q=>mode!=="unsafe" || q!==north,
+      lead,undefined,mode==="threat"?[{...pose,x:pose.x+30}]:[],ctx);
+    const turn=["again","side","unsafe"].includes(mode);
+    assert.equal(f.block!==block,turn,mode);
+    assert.equal(selected===north,turn && mode!=="unsafe",mode);
+    assert.equal(map.count,before);
+    assert.deepEqual(f.misses,turn?[{block,at:now,blocked:true}]:[],mode);
+    if(turn){
+      const later=f.block;
+      frontierChoice(south,[south,north],m,pose,now+2000,()=>true,undefined,undefined,[],ctx);
+      assert.equal(f.block,later);
+      assert.equal(f.misses.length,1);
+    }
   }
 });

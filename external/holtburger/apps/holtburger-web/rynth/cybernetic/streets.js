@@ -5,6 +5,7 @@ import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js
 import { steepTerrain, crossesWall } from "./terrain.js";
 import { doorWalls } from "./doors.js";
 import { MinHeap } from "../indoor_router.js";
+import { STREET_AIM_M } from "../router.js";
 import { openSea, crossesSea } from "../../app/terrain_water.js";
 
 // Cut the triangle soup at torso height relative to the building origin.
@@ -369,20 +370,30 @@ export function ridgeStep(pose,lead,session,walls=[]) {
   return {objCellId:head.lb,x:head.x,y:head.y,z:head.z,bearing:Math.atan2(b-y,a-x)};
 }
 
+// Reach the outside first. Do not cut through the room to approach
+// its own doorway from behind before the indoor route is checked.
+function courtBoundary(target,inward) {
+  if (!inward?.doorway || !isEnvCellId(inward.lb) ||
+      !target?.lb || isEnvCellId(target.lb) || target.portal) return;
+  const tx=worldX(target.lb,target.x),ty=worldY(target.lb,target.y);
+  const ix=worldX(inward.lb,inward.x),iy=worldY(inward.lb,inward.y);
+  const frame=Math.hypot(tx-ix,ty-iy);
+  if (!(frame>=1 && frame<=6 && Math.abs(inward.z-target.z)<=1)) return;
+  const nx=(ty-iy)/frame,ny=(ix-tx)/frame;
+  return [[ix-nx,iy-ny],[ix+nx,iy+ny]];
+}
+
 // A street can pass through a second opening before the actual room.
 // The usual grid leaves a wide margin for distant walks. Here the
 // outside waypoint is fixed and each turn gets its own body check.
 export function courtWalk(walls,pose,target,inward,terrain,session) {
-  if (!inward?.doorway || !isEnvCellId(inward.lb) || !terrain ||
-      !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved===false ||
-      !target?.lb || isEnvCellId(target.lb) || target.portal || !walls?.length) return;
+  const door=courtBoundary(target,inward);
+  if (!door || !terrain || !walls?.length || !pose?.objCellId ||
+      isEnvCellId(pose.objCellId) || pose.cellResolved===false) return;
   const area=bounds(pose,target);
   const {x,y,tx,ty}=area;
   const length=Math.hypot(tx-x,ty-y);
-  const ix=worldX(inward.lb,inward.x),iy=worldY(inward.lb,inward.y);
-  const frame=Math.hypot(tx-ix,ty-iy);
-  if (!(length>2.5 && length<=96 && frame>=1 && frame<=6 &&
-      Math.abs(inward.z-target.z)<=1 && Math.abs(terrain(x,y)-pose.z)<=1 &&
+  if (!(length>2.5 && length<=96 && Math.abs(terrain(x,y)-pose.z)<=1 &&
       Math.abs(terrain(tx,ty)-target.z)<=1)) return;
   // Use the bounds of this search with room for a clearance check.
   // Include all leaves here. A measured door stays on its ordinary
@@ -397,10 +408,7 @@ export function courtWalk(walls,pose,target,inward,terrain,session) {
     near.push(w);
   }
   if (!crossesWall(x,y,tx-x,ty-y,near)) return;
-  // Reach the outside first. Do not cut through the room to approach
-  // its own doorway from behind before the indoor route is checked.
-  const nx=(ty-iy)/frame,ny=(ix-tx)/frame;
-  near.push([[ix-nx,iy-ny],[ix+nx,iy+ny]]);
+  near.push(door);
   const via=gridRoute(.5,area,doorWalls(near),pose,target,terrain,false,session);
   if (!(via?.length && via.length<=12)) return;
   const grade=terrainGrade(terrain,steepTerrain(terrain));
@@ -412,6 +420,54 @@ export function courtWalk(walls,pose,target,inward,terrain,session) {
     u=a; v=b;
   }
   return via;
+}
+
+// A stalled corner can be just outside the arrival tolerance. Rejoin the
+// next measured corner from the feet while preserving the rest of the walk.
+// Check each full movement command, including the client's stopping margin.
+export function resumeCourtTurn(walls,pose,remaining,inward,terrain,session,allow) {
+  const [turn,next]=remaining;
+  const door=courtBoundary(remaining.at(-1),inward);
+  const corner=l=>l?.streetCorner && l.localStep && !l.stitch && !l.doorway &&
+    !l.portal && !l.enterCell && l.lb && !isEnvCellId(l.lb) && l.arriveM===.24;
+  if (!door || !corner(turn) || !corner(next) || turn.rejoined || !terrain || !walls?.length ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved!==true) return;
+  const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
+  const u=worldX(next.lb,next.x),v=worldY(next.lb,next.y);
+  const gap=Math.hypot(worldX(turn.lb,turn.x)-x,worldY(turn.lb,turn.y)-y);
+  if (!(gap>turn.arriveM && gap<=.75 && Math.hypot(u-x,v-y)<=4 &&
+      Math.abs(pose.z-turn.z)<=.5 && Math.abs(terrain(x,y)-pose.z)<=.5 &&
+      Math.abs(terrain(u,v)-next.z)<=.5)) return;
+  const near=[];
+  for (const w of walls) {
+    const [[a,b],[c,d]]=w;
+    if (Math.max(a,c)<x-6 || Math.min(a,c)>x+6 || Math.max(b,d)<y-6 || Math.min(b,d)>y+6) continue;
+    if (near.length>=256) return;
+    near.push(w);
+  }
+  if (!near.length) return;
+  near.push(door);
+  const grade=terrainGrade(terrain,steepTerrain(terrain));
+  function clear(from,a,b,c,d) {
+    const length=Math.hypot(c-a,d-b);
+    if (!(length>=.5)) return false;
+    const p=c+STREET_AIM_M*(c-a)/length, q=d+STREET_AIM_M*(d-b)/length;
+    return p>=0 && p<49152 && q>=0 && q<49152 &&
+      !crossesSea(session,a,b,p,q) && clearDeparture([a,b],[p,q],near,.75) &&
+      grade(a,b,c,d) && grade(c,d,p,q) && allow(from,worldToOutdoorCell(p,q,terrain(p,q)));
+  }
+  if (clear(pose,x,y,u,v)) return remaining.slice(1);
+  let best, cost=Infinity;
+  for (const radius of [1,.75,.6]) for (let i=0;i<24;i++) {
+    const a=x+radius*Math.cos(i*Math.PI/12),b=y+radius*Math.sin(i*Math.PI/12);
+    const walk=radius+Math.hypot(u-a,v-b);
+    if (walk>=cost || !clear(pose,x,y,a,b)) continue;
+    const step=worldToOutdoorCell(a,b,terrain(a,b));
+    if (!clear({...step,objCellId:step.lb},a,b,u,v)) continue;
+    cost=walk;
+    best={...turn,...step,rejoined:true};
+  }
+  if (best) return [best,...remaining.slice(1)];
 }
 
 // A portal can be visible beyond a cliff or on the far side of a

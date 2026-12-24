@@ -16,7 +16,7 @@ import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { clearDoorway, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre, shorterScout } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
-import { courtWalk, entranceBend, ridgeStep, streetPlan, streetRouter } from "./streets.js";
+import { courtWalk, entranceBend, resumeCourtTurn, ridgeStep, streetPlan, streetRouter } from "./streets.js";
 import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
@@ -4493,7 +4493,11 @@ export function drivePlayer(c) {
           !g.emptySearch && pose.cellResolved!==false && !loading && !preparing && !provision.seeking() &&
           !openings.length && !companyRisk.length && !hard.length && c.lastPenalty===0 && destination;
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,pocket:interruptedWalks.leftBehind(c.now,pose,m)});
+          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,
+            quietSince:!lead && freeChoice && !short && provisioned && !c.lastPenalty && !m.vitae &&
+              !loading && !preparing && !provision.seeking() && !openings.length &&
+              fieldWalk(g) ? quietSince : undefined,
+            pocket:interruptedWalks.leftBehind(c.now,pose,m)});
         if (returning && entrance && !short && !g.frontier && fieldWalk(g)) {
           const steps=interruptedWalks.returnSteps(c.now,pose,g,entrance,refine);
           if (steps?.length) {
@@ -4720,13 +4724,16 @@ export function drivePlayer(c) {
       !(m.danger[tile(point)]>c.now) && !crossings(pose,point,live,24) &&
       !crossesOpening(pose,leg,other.map(portalDisk));
   }
+  function quietCourt(pose,g) {
+    return g.kind==="portal" && g.streetStep && (g.untried || g.repeatVisit) &&
+      !g.lookForPortal && !g.paidRoom && !escape && !combat.locked && !combat.underAttack() &&
+      !m.pending && grounded(pose) && hp()>=.95 && stam()>=.8 &&
+      !live.some(p=>p.kind==="creature" && p.distance<=48);
+  }
   // Keep the next doorway as evidence while the walker has only an
   // outdoor leg. A different door still needs a complete indoor path.
   function courtApproach(pose,g,plan,exclude,walls,first,inward) {
-    if (!inward?.doorway || g.kind!=="portal" || !g.streetStep || g.avoidEntrance ||
-        !(g.untried || g.repeatVisit) || g.lookForPortal || g.paidRoom ||
-        escape || combat.locked || combat.underAttack() || m.pending || !grounded(pose) ||
-        !(hp()>=.95 && stam()>=.8) || live.some(p=>p.kind==="creature" && p.distance<=48)) return;
+    if (!inward?.doorway || g.avoidEntrance || !quietCourt(pose,g)) return;
     const path=(target,inside)=>{
       const via=courtWalk(walls,pose,target,inside,terrain,h.s);
       if (!via || ![...via,target].every((leg,i)=>clearBend(i?
@@ -4734,13 +4741,13 @@ export function drivePlayer(c) {
       return via;
     };
     const via=path(first,inward);
-    if (via) return {via};
+    if (via) return {via,inward};
     const other=route(plan,pose,{...g,avoidEntrance:g.streetStep},exclude,terrain);
     if (!other?.length || !isOutdoorCell(other[0].lb)) return;
     const outside={...other[0],objCellId:other[0].lb};
     if (distance(outside,g.streetStep)<1 || exposed(pose,outside,live)) return;
     const turns=path(other[0],other[1]);
-    if (turns) return {via:turns,alternative:other[0]};
+    if (turns) return {via:turns,inward:other[1],alternative:other[0]};
   }
   function offsetDeparture(pose,g,plan,legs,retry=false) {
     if (g.kind!=="leave" || !g.preferGround || !legs[0]?.doorway || escape || combat.underAttack() ||
@@ -5327,6 +5334,7 @@ export function drivePlayer(c) {
           graph?.has(pose.objCellId) && graph.has(g.objCellId)) {
         if (!g.courtDone && g.courtRoute===router.route) crossing=router.route;
         delete g.courtRoute;
+        delete g.courtInward;
         stop();
         delete g.streetStep;
         delete g.streetDoor;
@@ -5440,6 +5448,24 @@ export function drivePlayer(c) {
         }
         // A blind lateral detour off a measured flight can lead into a shaft.
         if (onStairs) return c.finish("blocked");
+        // The remaining courtyard turns describe the opening itself.
+        // Dropping them here can send an ordinary sidestep through a wall.
+        const attempt=g.detours || 0;
+        if (g.courtRoute===router.route && remaining[0].streetCorner) {
+          if (attempt>=2 || !entering || !quietCourt(pose,g) || g.issued || g.contactReported || g.quietPath ||
+              g.entryPenalty!==c.lastPenalty || readPenalty()!==g.entryPenalty ||
+              !(distance(g,target)<1)) return c.finish("blocked");
+          const join=resumeCourtTurn(wallsAt(pose),pose,remaining,g.courtInward,terrain,h.s,
+            (from,aim)=>clearBend(from,aim,g));
+          if (!join || !join.every((leg,i)=>clearBend(i?
+              {...join[i-1],objCellId:join[i-1].lb}:pose,leg,g))) return c.finish("blocked");
+          g.detours=attempt+1;
+          anchor={...coord(pose),at:c.now};
+          emit("detour",{attempt:g.detours,kind:g.kind,courtyard:true});
+          followWalk(g,join);
+          if (c.goal===g && router.state==="WALK") g.courtRoute=router.route;
+          return;
+        }
         // A moving obstacle may already have left. Replan from the feet
         // to the original step rather than stacking turns on a failed one.
         const local=remaining[0].localStep;
@@ -5448,7 +5474,6 @@ export function drivePlayer(c) {
           if (index<0) return c.finish("blocked");
           remaining=remaining.slice(index);
         }
-        const attempt=g.detours || 0;
         if (g.quietPath) return c.finish("blocked");
         const align=!escape && isEnvCellId(pose.objCellId) &&
           !combat.underAttack() && !combat.locked &&
@@ -5620,7 +5645,7 @@ export function drivePlayer(c) {
     g.moving=true;
     if (g.localMaterial) delete g.localMaterial;
     anchor={...coord(pose),at:c.now};
-    let via,courtRoute;
+    let via,courtInward;
     let first=legs[0];
     if (g.kind==="attune") {
       // An exposed path is acceptable. A solid wall still needs a route.
@@ -5649,7 +5674,7 @@ export function drivePlayer(c) {
         const court=!via && inward && courtApproach(pose,g,plan,exclude,walls,first,inward);
         if (court) {
           via=court.via;
-          courtRoute=true;
+          courtInward=court.inward;
           if (court.alternative) {
             g.avoidEntrance=g.streetStep;
             first=legs[0]=court.alternative;
@@ -5673,7 +5698,10 @@ export function drivePlayer(c) {
     const course=via?.length?[...via,...legs]:legs;
     const turn=flightTurn(g,pose,course[0]);
     followWalk(g,turn?[...turn,...course]:course);
-    if (courtRoute && !turn && c.goal===g && router.state==="WALK") g.courtRoute=router.route;
+    if (courtInward && !turn && c.goal===g && router.state==="WALK") {
+      g.courtRoute=router.route;
+      g.courtInward=courtInward;
+    }
     if (g.kind==="attune" && target.compass && via?.length && !turn && c.goal===g &&
         router.state==="WALK" && router.route?.at(-1)===first &&
         course.every(l=>isOutdoorCell(l.lb) && !l.portal && !l.enterCell)) {

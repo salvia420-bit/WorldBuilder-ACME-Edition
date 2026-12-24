@@ -74,6 +74,9 @@ const SEAM_JUMP_M = 30; // world-frame jump vs last known pose >= this = telepor
 import { isEnvCellId, worldXY, worldToOutdoorCell } from "./nav_frame.js";
 import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
 
+// Outdoor corner recovery must check the full command sent to the client.
+export const STREET_AIM_M = 1.14;
+
 // MoveToPosition stops at a cylinder with a 0.6 m margin. At the
 // Sanamar stairs that left the feet 1.04 m from a 0.45 m waypoint,
 // outside even the fresh completion radius. For measured stairs and
@@ -90,7 +93,7 @@ function moveToLeg(h,l,pose) {
     const [x,y]=worldXY(pose.objCellId,pose.x,pose.y),[u,v]=worldXY(l.lb,l.x,l.y);
     const d=Math.hypot(u-x,v-y);
     if (d>l.arriveM && d<=42) {
-      const p=worldToOutdoorCell(u+1.14*(u-x)/d,v+1.14*(v-y)/d,l.z);
+      const p=worldToOutdoorCell(u+STREET_AIM_M*(u-x)/d,v+STREET_AIM_M*(v-y)/d,l.z);
       return h.MoveToPosition(p.lb,p.x,p.y,p.z,d>4);
     }
   }

@@ -866,7 +866,7 @@ export function deferFrontier(m,pose,g,now) {
   return {interruptions:r.n,ms:now-r.start};
 }
 
-function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
+function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track,quietSince) {
   const db=m.discovery,map=db.blocks,bearing=m.bearing;
   const a=Math.floor(x/192), b=Math.floor(y/192);
   const f=db.frontier ??= {misses:[]};
@@ -891,7 +891,13 @@ function frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,pocket,track) {
     const d=gap(f.x,f.y);
     if (d<=f.best-12) {f.at=now;f.best=d;}
     const trial=f.earningShift!=null;
-    if (now-f.at>=(trial?15000:75000)) setAside(f,now,trial);
+    // Two completed loops without progress are stronger evidence than
+    // reaching every scout waypoint. Try a different bearing briefly.
+    const circling=!trial && !recent && intent?.mode==="explore" && !intent.returning &&
+      Number.isFinite(quietSince) && quietSince>=0 && now-f.at<75000 &&
+      walkedCircuit(track,now,Math.max(quietSince,f.at,map.last ?? 0,
+        m.metrics?.lastXpMs ?? 0,m.economy?.productive ?? 0),x,y,2);
+    if (circling || now-f.at>=(trial?15000:75000)) setAside(f,now,trial || circling);
     else if (!trial || now-f.start<intent?.widenMs) return f;
   }
   delete f.retries;
@@ -1238,7 +1244,10 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   for (const p of threats) if (!isEnvCellId(p.objCellId)) avoid.push(position(p));
   const bend=dryBend(m,x,y,now,session,lead,avoid,track);
   const line=!bend && sightLine(m,x,y,now,lead,avoid,session,track);
-  const goal=bend || lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track);
+  const quiet=pose.cellResolved===true && !threats.length && first.kind==="scout" &&
+    !first.relief && !first.streetStep && !first.departure && !first.emptySearch && !context.glance &&
+    !context.course && !m.discovery.outing ? context.quietSince : undefined;
+  const goal=bend || lead || frontierPoint(m,x,y,now,siteLevel,avoid,session,intent,context.pocket,track,quiet);
   if (!goal) return first;
   const approachTurn=lead?.key && !bend && !line && !lead.repeat && !lead.continuing &&
     !lead.supplier && !lead.fieldReturn && !lead.allowance && lead.d>144 &&
