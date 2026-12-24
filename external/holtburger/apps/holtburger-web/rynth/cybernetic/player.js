@@ -1373,7 +1373,14 @@ export function drivePlayer(c) {
     g.contactAt=c.now;
     return passive?"walk":true;
   };
-  const travelReady=()=>!blocked("portal") && hp()>.95 && stam()>.8 && !combat.underAttack();
+  const travelHealth=.95;
+  function travelStop() {
+    if (blocked("portal")) return "cooldown";
+    if (!(hp()>travelHealth)) return "health";
+    if (!(stam()>.8)) return "stamina";
+    if (combat.underAttack()) return "combat";
+  }
+  const travelReady=()=>!travelStop();
   // Static markers can carry Attackable. When the item type hasn't
   // arrived yet, require Stuck as well for that ambiguous combination.
   function markerClass(flags,type,expected) {
@@ -3403,14 +3410,29 @@ export function drivePlayer(c) {
     if (choice) return {...choice,approach:r.spent,restMs:r.ms};
     if (r.wait()) return {wait:true};
   }
+  // At the end of a long approach a small wound can cost the entire
+  // walk. Consider one surplus charge only while the actual opening is
+  // in sight. A later decision must still pass every entry check.
+  function entranceCare() {
+    const key=visits.searchKey(),pose=h.snap.pose;
+    if (!key || m.vitae!==0 || c.lastPenalty!==0 || rest || m.pending || stam()<=.8 ||
+        blocked("portal") || !visits.surveyReady(key) || readPenalty()!==0 ||
+        !grounded(pose) || study.hitAfter(c.now-10000,10000)) return false;
+    const p=live.find(o=>o.kind==="portal" && objectKey(o)===key);
+    return !!(p && p.distance<=48 && visits.approached(p,key) && markerVisible(p.guid,p.flags,true) &&
+      c.portalBook.contactEvidence(p,key,m.portalFacts?.[key])===true && model.canTryPortal(p,key) &&
+      !live.some(o=>o.kind==="creature" && distance(o,p)<24) && !exposed(pose,p,live));
+  }
   function travelCare(mode) {
-    const delay=rest ? 20000 : 45000;
-    if (mode!==1 || !(hp()>=.8 && hp()<.9 && stam()>=.8) || c.goal ||
-        !(c.now-stableSince>=delay && c.now-quietSince>=10000 && c.now-m.metrics.lastXpMs>=(rest?delay:60000)) ||
+    if (mode!==1 || !(hp()>=.8 && hp()<=travelHealth && stam()>=.8) || c.goal) return;
+    const minor=hp()>=.9;
+    const delay=minor?10000:rest?20000:45000;
+    if (!(c.now-stableSince>=delay && c.now-quietSince>=(minor?5000:10000) &&
+          (minor || c.now-m.metrics.lastXpMs>=(rest?delay:60000))) ||
         m.lossAt!=null || m.recoveringSince!=null || m.recentDeaths?.some(at=>c.now-at<120000) ||
         blocked("travelCare") || !isOutdoorCell(h.snap.pose.objCellId) || h.snap.pose.cellResolved===false ||
         router.state==="PORTAL" || !safeToReplenish() || social.seeking() ||
-        !h.UseItemOnTarget || !h.GetPlayerId?.()) return;
+        !h.UseItemOnTarget || !h.GetPlayerId?.() || minor && !entranceCare()) return;
     const r=c.measuredReserve();
     // One use costs at most one expected success and half a health
     // pool under the reserve model. Keep the emergency margin intact.
@@ -3418,8 +3440,10 @@ export function drivePlayer(c) {
     const pool=c.stats.vitals[1];
     const best=care.choose(known,1,false,row=>row.targetedKit && !blocked("heal:"+row.guid));
     const q=best?.q;
-    if (!(q?.n>=1 && q.reliability>=.8 && q.power>=.95*pool.max-pool.current &&
-        q.ms>0 && q.ms<=.1*(c.now-stableSince))) return;
+    const goal=minor?Math.floor(travelHealth*pool.max)+1:travelHealth*pool.max;
+    if (!(q?.n>=1 && q.reliability>=.8 && q.power>=goal-pool.current &&
+        q.ms>0 && q.ms<=(minor ? .2 : .1)*(c.now-stableSince))) return;
+    if (minor) return {...best,entranceCare:true};
     if (rest) {
       if (!quietRest || quietRest.last!==c.now || c.now-quietRest.at<delay) return;
       // Give natural healing the next point for free and assume one
@@ -3464,7 +3488,7 @@ export function drivePlayer(c) {
         ...(change && {afterSpend:{type:change.type,wait:change.wait,early}}),
         ...(forKit && {forKit:true}),
         ...(extra?.approach ? {approachCare:true} : extra?.pursuit ? {pursuitCare:true} :
-          extra && {travelCare:true,stableMs:c.now-stableSince}),
+          extra && {travelCare:true,stableMs:c.now-stableSince,...(extra.entranceCare && {entranceCare:true})}),
         ...(extra?.restMs && {restMs:extra.restMs}),
         treatment:care.begin(row,urgent,count),
         ...(escape && {retreat:true}),...(kit && {toolWcid:row.wcid}),...again,
@@ -3758,6 +3782,10 @@ export function drivePlayer(c) {
       spareItems(items,known,earnedItems(),losses.policy()).some(i=>main==null || main>1 || !i.containerId);
   }
   const sessionStart=c.now;
+  // No indoor walk can start without its graph. Keep a speculative
+  // portal provisional during the initial load and one retry period.
+  const geometryDelay=10000;
+  const waitForFloor=look=>loading && !look.hub && look.ms<2*geometryDelay;
   function firstRoomReady(pose,mode="empty") {
     if (escape || rest || shop || m.pending || returns.length || combat.locked || combat.underAttack() ||
         busyLoot() || interested() || social.seeking() || social.lootTask() || crossingsSeen.stranded() ||
@@ -4030,13 +4058,19 @@ export function drivePlayer(c) {
             ...(again ? {repeatVisit:true} : {untried:true}),...(transfer && {transfer})},again?96:88);
           continue;
         }
-        if (p.kind==="portal" && travelReady() && m.portals[key] && visits.repeatable(key,p)) {
+        if (p.kind!=="portal") continue;
+        const stop=travelStop();
+        if (stop) {
+          if (!indoor) visits.holdOpening(p,key,stop);
+          continue;
+        }
+        if (m.portals[key] && visits.repeatable(key,p)) {
           if (openForTrial(p,key)) {
             const transfer=visits.transfer(key,p);
             add({...p,key,repeatVisit:true,...(transfer && {transfer}),
               ...(transfer && visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},96);
           }
-        } else if (p.kind==="portal" && !m.portals[key] && travelReady()) {
+        } else if (!m.portals[key]) {
           const denial=m.portalDenials?.[key], prev=m.places[key];
           const recheck=deliveryAt>0 && deliveryAt<=c.now && (!denial || denial.at<deliveryAt) &&
             (prev ? prev.failures>0 && (prev.at<deliveryAt || prev.outcome==="contact") : !!denial) &&
@@ -4345,6 +4379,7 @@ export function drivePlayer(c) {
         !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.departure ||
           q.paidRoom || q.returnPortal || q.recheck))
       g=shorterScout(rooms,pose,ranked,exclude,priorities.distanceCost) || g;
+    let landing;
     // A long outdoor dry spell can make a speculative onward portal
     // win as soon as the first room loads. Let a fresh interior offer
     // its own evidence before taking that particular fallback.
@@ -4354,7 +4389,7 @@ export function drivePlayer(c) {
         !g.plan && !ranked.some(q=>q.objective || q.plan || q.interaction || q.contact || q.recheck || q.departure)) {
       const look=firstRoomReady(pose);
       const hunt=ranked.find(q=>q.kind==="hunt");
-      if (!hunt && look && look.ms<8000 && (loading || look.hub)) return;
+      if (!hunt && look && (waitForFloor(look) || look.hub && look.ms<8000)) return;
       if (!hunt && look && !look.hub && rooms && !loading) {
         const room=ranked.find(q=>q.kind==="scout" && !q.guid && !q.refuge &&
           !m.visits[q.objCellId] && q.distance<=24 && firstRoomPath(pose,q,rooms,exclude));
@@ -4376,9 +4411,14 @@ export function drivePlayer(c) {
               !m.visits[q.objCellId] && q.distance<=24 && clearBranch(pose,q,rooms,exclude));
             if (room) g={...room,surveyRoom:true};
           }
-          if (g.kind==="portal" && survey.ms<8000) return;
+          if (g.kind==="portal" && (!hunt && waitForFloor(survey) || survey.ms<8000)) return;
         }
       }
+      // Distinguish a slow load from a loaded room with no close scout.
+      const visit=g.kind==="portal" && visits.firstLook(pose);
+      if (visit) landing={ms:visit.ms,floor:loading?"pending":rooms?"ready":"missing",
+        scouts:ranked.filter(q=>q.kind==="scout" && q.distance<=24).length,
+        unknown:live.filter(q=>q.kind==="creature" && !levelOf(q) && q.distance<=48).length};
     }
     if (rooms && !street && !redirect && !loading && !c.goal && g?.kind==="scout" &&
         !g.guid && !g.firstRoom && !g.paidRoom && optionalWalk(g) && !g.interaction && g.distance<=24 &&
@@ -4609,6 +4649,7 @@ export function drivePlayer(c) {
     if (!escape) model.selected(c.goal);
     if (indoor) c.goal.enteredRooms=new Set([pose.objCellId]);
     emit("decision",{...g,source:origin(g),retreat:!!escape,...(field && {field:true}),
+      ...(landing && {landing}),
       ...(passedChases && {passedChases}),
       ...(passedDetours && {passedDetours}),
       ...(passedCostly && {passedCostly}),
@@ -5714,7 +5755,7 @@ export function drivePlayer(c) {
   function needGeometry(cell) {
     if (!isEnvCellId(cell) || graph?.has(cell)) return false;
     if (!loading && c.now>=geometryRetry) {
-      geometryRetry=c.now+10000;
+      geometryRetry=c.now+geometryDelay;
       loading=playerGraph(cell,globalThis.__hbSceneWasm,emit)
         .then(rows=>{graph=rows; if (!rows) emit("geometry-missing");})
         .catch(()=>emit("geometry-missing")).finally(()=>{loading=null;});

@@ -38013,3 +38013,294 @@ test("a confined doorway can lead a bounded search across an open street",async(
     assert.ok(walk<=120);
   }
 });
+
+test("a live entrance can justify one measured healing charge after a long quiet approach",()=>{
+  for (const mode of ["ready","threshold","edge","unchanged","vanished","changed","healthy","no search","short",
+      "far","other","moved","hidden","inactive","no state","unsure","under attack","creature","damage",
+      "quest","loss","danger","held","few","tired","busy","missing","early","late","unsafe","wrong pack",
+      "unpaid","refused","contact","combat","stale","denial","weak","unmeasured","near tail","paid"]) {
+    const f=searchField(0,mode==="short"?105:420);
+    const {c,h,step,tick,now,record,pose,rows,inventory,visible,calls,memory:m,events}=f;
+    pose.cellResolved=true;
+    const used=[];
+    c.now=now-60000;
+    const {kit,urgent}=urgentPack(c,mode==="few"?9:45);
+    if(mode==="weak")urgent.ok=urgent.full=2;
+    if(mode==="unmeasured")urgent.n=0;
+    inventory.push({guid:kit.guid,wcid:kit.wcid,itemType:128,flags:0x10000,stackSize:1});
+    h.GetPlayerId=()=>77;
+    h.UseItemOnTarget=(...args)=>{used.push(args);return true;};
+    const read=h.TryGetObjectAppraisal;
+    h.TryGetObjectAppraisal=id=>id===kit.guid?{guid:id,identifySuccess:true,properties:{
+      ints:{Structure:kit.charges,BoostValue:kit.boost,BoosterEnum:2},floats:{HealkitMod:kit.multiplier}}}:read(id);
+    if (mode!=="no search") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,f.key,mode);
+      c.finish("success");
+    }
+    const r=mode==="edge"?48:mode==="far"?61:35;
+    Object.assign(pose,testOpeningOffset(record,-r),{cellResolved:true});
+    const pool=c.stats.vitals[1];
+    pool.current=mode==="healthy"?96:mode==="threshold"?95:93;
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:true});
+    h.CanUseObject=()=>false;
+    const p={...record,x:record.x+(mode==="moved"?2:0),cellResolved:true};
+    h.TryGetObjectPosition=id=>id===81?{...p}:id===90?testOpeningOffset(pose,-20):undefined;
+    const time=now+(mode==="late"?200000:50000);
+    if (mode!=="early") {tick(time-22000);tick(time-15000);}
+    if(mode==="near tail" || mode==="paid") {
+      rows[90]={flags:20,wcid:140,itemType:16,distance:20,level:8};
+      tick(time-9000);
+      delete rows[90];
+      m.metrics.lastXpMs=time-11000;
+      tick(time-(mode==="paid"?7000:3000));
+    }
+    visible(r);
+    if(mode!=="no state") h.TryGetObjectState=()=>mode==="inactive"?20:mode==="hidden"?0x4000:12;
+    if(mode==="other")rows[81].wcid=349;
+    if(mode==="unsure")pose.cellResolved=false;
+    if(mode==="under attack")f.combat.underAttack=()=>true;
+    if(mode==="creature")rows[90]={flags:20,wcid:128,itemType:16,distance:20,level:12};
+    if(mode==="damage")pool.current--;
+    const assess=h.TryGetObjectAppraisal;
+    if(mode==="quest")h.TryGetObjectAppraisal=id=>id!==81?assess(id):
+      {guid:id,identifySuccess:true,properties:{strings:{QuestRestriction:"proof"}}};
+    if(mode==="combat")h.GetCurrentCombatMode=()=>2;
+    if(mode==="denial")m.portalDenials={[f.key]:{at:time-2000}};
+    if(mode==="stale")h.TryGetObjectAppraisal=id=>id!==81?assess(id):null;
+    if(mode==="loss")m.recentDeaths=[time-1000];
+    if(mode==="danger")m.danger[tile(record)]=time+10000;
+    if(mode==="held")m.cooldown.travelCare=time+1000;
+    if(mode==="tired")c.stats.vitals[3].current=80;
+    if(mode==="busy")h.GetBusyState=()=>true;
+    if(mode==="missing")delete h.UseItemOnTarget;
+    if(mode==="unsafe")m.danger[tile(pose)]=time+10000;
+    if(mode==="wrong pack")c.measuredReserve=()=>({charges:64,successes:28,pools:1.5});
+    step(time);
+    const ok=["ready","threshold","edge","unchanged","vanished","changed","paid","unpaid","refused","contact"].includes(mode);
+    assert.equal(!!m.pending?.entranceCare,ok,mode);
+    assert.equal(used.length,Number(ok),mode);
+    if (ok) {
+      assert.deepEqual(used,[[kit.guid,77]]);
+      assert.ok(!c.goal && m.pending.travelCare && m.pending.kit && !m.pending.treatment.urgent);
+      assert.equal(m.cooldown.travelCare,time+300000);
+      assert.deepEqual(calls,[]);
+      step(time+500);
+      if(mode!=="unpaid" && mode!=="refused")kit.charges--;
+      if(mode==="refused")m.pending.refused=true;
+      if(mode==="contact")f.combat.underAttack=()=>true;
+      if(!["unchanged","refused"].includes(mode))pool.current=100;
+      if(mode==="vanished")delete rows[81];
+      if(mode==="changed")rows[81].wcid=7;
+      step(time+2000);
+      step(time+3000);
+      assert.equal(used.length,1,mode);
+      assert.equal(c.goal?.key===f.key,["ready","threshold","edge","paid"].includes(mode),mode);
+      const confirmed=!["unchanged","refused","unpaid"].includes(mode);
+      assert.equal(events.some(e=>e.type==="confirmed" && e.entranceCare),confirmed,mode);
+      assert.deepEqual(calls,[]);
+    }
+    assert.ok(!m.portals[f.key] && !events.some(e=>e.type==="arrival" || e.type==="error"),mode);
+    c.detach();
+  }
+});
+
+test("a live search records its nearest readiness stop without spending an entry check",()=>{
+  for (const mode of ["health","stamina","cooldown","far","other","expired","missing","two"]) {
+    const f=searchField(),{h,pose,c,now,record,key,rows,memory:m,step,events}=f;
+    pose.cellResolved=true;
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key,mode);
+    c.finish("success");
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:true});
+    h.TryGetObjectPosition=id=>id===81?{...record,cellResolved:true}:undefined;
+    h.TryGetObjectState=()=>12;
+    h.CanUseObject=()=>false;
+    const t=now+(mode==="expired"?240000:40000);
+    for(const range of mode==="two"?[43,30,39]:[mode==="far"?49:36]) {
+      Object.assign(pose,testOpeningOffset(record,-range),{cellResolved:true});
+      if(mode!=="missing")f.visible(range);
+      if(mode==="other")rows[81].wcid=982;
+      if(mode==="cooldown")m.cooldown.portal=t+9000;
+      if(mode==="stamina" || range===30)c.stats.vitals[3].current=80;
+      else c.stats.vitals[1].current=95;
+      step(t+(range===30?3000:range===39?6000:0));
+      assert.ok(!c.goal?.untried,mode);
+      if(c.goal)c.finish("success");
+      c.stats.vitals[1].current=c.stats.vitals[3].current=100;
+    }
+    c.now=now+800000;
+    c.voyages.direction(pose,f.track,()=>true);
+    const end=events.find(e=>e.type==="entrance-search-end");
+    assert.ok(end,mode);
+    assert.ok(!end.checks && !m.portals[key] && !events.some(e=>e.type==="error"),mode);
+    const expected=["health","stamina","cooldown"].includes(mode)?{reason:mode,distance:36}:
+      mode==="two"?{reason:"stamina",distance:30}:undefined;
+    assert.deepEqual(end.hold,expected,mode);
+    c.detach();
+  }
+});
+
+test("a speculative onward portal gives a late room graph one bounded chance to arrive",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{if(before===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=before;});
+  for(const mode of ["occupied","empty","cold","vanished","changed","no branch","edge","timeout",
+      "clock","threat","pressure","injury","paid","unmatched","kit","tired","old","known","trigger"]) {
+    const f=interior(mode==="unmatched"?"distant":"measured");
+    const {c,h,now,pose,step,rows,landing:a,memory:m,events}=f;
+    pose.cellResolved=true;
+    const b=a+1,d=a+2;
+    let release;
+    const pending=new Promise(resolve=>{release=resolve;});
+    const cell=(id,links,x)=>{
+      const [u,v]=worldXY(a,pose.x+x,pose.y);
+      return {cellId:id,cellOriginX:u,cellOriginY:v,cellOriginZ:pose.z,
+        takePortalCellIds:()=>links,takePortalDoorways:()=>[]};
+    };
+    globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>{
+      await pending;
+      return [cell(a,mode==="no branch"?[d]:[b,d],0),cell(b,[a],14),cell(d,[a],-11)];
+    }};
+    rows[71]={wcid:977,flags:0x40000,itemType:65536,distance:11};
+    if(mode!=="empty")rows[72]={wcid:969,flags:20,distance:39,level:mode==="threat"?90:0};
+    const gate={...pose,objCellId:d,x:pose.x-11};
+    const position=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=id=>id===71?gate:position(id);
+    h.TryGetObjectState=()=>12;
+    h.CanUseObject=()=>false;
+    const start=now+3000+(mode==="old"?21000:mode==="clock"?2500:13000);
+    m.progress=start-120500;
+    if(mode!=="cold") {
+      step(now+3900);
+      assert.ok(!c.goal,mode);
+    }
+    if(mode==="tired")c.stats.vitals[3].current=65;
+    if(mode==="kit")c.pack=()=>({free:18,kitUses:3});
+    if(mode==="injury")c.voyages.caution(false);
+    if(mode==="paid")c.award({pose,wcid:678,creatureLevel:19,gain:123});
+    if(mode==="pressure")rows[72].distance=9;
+    step(start);
+    const skip=["threat","pressure","injury","paid","unmatched","kit","tired","old"].includes(mode);
+    if(skip) {
+      assert.equal(c.goal?.kind==="portal" || mode==="tired" && !c.goal,true,mode);
+      release();
+      await new Promise(resolve=>setImmediate(resolve));
+      c.detach();continue;
+    }
+    assert.equal(c.goal,undefined,mode);
+    if(mode==="vanished")delete rows[71];
+    if(mode==="changed")rows[72].level=140;
+    if(mode==="known")m.visits[b]=start;
+    if(mode==="trigger")gate.x=pose.x+8;
+    const late=["timeout","clock"].includes(mode);
+    const wait=mode==="clock"?17500:7000;
+    if(late || mode==="edge") {
+      step(start+wait-500);
+      assert.equal(c.goal,undefined,mode);
+    }
+    if(!late) {
+      release();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    step(start+(late||mode==="edge"?wait:600));
+    const scout=["occupied","empty","cold","vanished","edge"].includes(mode);
+    assert.equal(c.goal?.kind,scout?"scout":"portal",mode);
+    if(scout) assert.ok(c.goal.objCellId===b || mode==="vanished" && c.goal.objCellId===d,mode);
+    else {
+      assert.equal(c.goal.guid,71,mode);
+      const check=events.find(e=>e.kind==="portal" && e.guid===71 && e.source==="live")?.landing;
+      assert.equal(check?.floor,late?"pending":"ready",mode);
+    }
+    if(late) {
+      release();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+    c.detach();
+  }
+});
+
+test("a known targeted effect can try the caster and learn coverage only from distinct personal receipts",async()=>{
+  const {magicPractice}=await import("../rynth/cybernetic/player_magic.js");
+  for (const mode of ["learn","refresh","one","wrong","expired","duplicate","missing","cost","owner","negative",
+      "self","known","ready","new","quiet","other","held","blocked","refused","changed","removed","cold",
+      "mixed","stale","interrupted","pressure","unpaid","partial","noise","late","wrong spell","registry","no ack"]) {
+    const now=9000000,me=83,spell={id:743,school:3,category:57,targets:0x88b8f,beneficial:true,
+      kind:1,listed:8,seconds:900,self:false,power:2};
+    const items=[{guid:91,wcid:612,equipMask:32,itemType:2,name:"Iron"},
+      {guid:92,wcid:683,equipMask:64,itemType:4,name:mode==="duplicate"?"Iron":"Stone"},
+      {guid:93,wcid:615,equipMask:0x1000000,itemType:0x8000,name:"Glass"}];
+    const known=new Map(items.map(i=>[i.guid,{...i,flags:0,requirements:[]}]));
+    const cast=[],events=[],m={},raw={name:"Kindle",components:[1,2,3,4,57]};
+    const host={GetPlayerId:()=>me,TryGetObjectName:id=>items.find(i=>i.guid===id)?.name,
+      TryGetEntityEffects:()=>[],TryGetKnownSpells:()=>[spell.id],TryGetSpellRecord:()=>raw,
+      s:{getSpellRecord:()=>raw,objectName:()=>"Player",objectDescFlags:()=>8,objectIntProperty:()=>0},
+      GetCurrentCombatMode:()=>8,tryClaimCast:()=>true,castOwner:()=>mode==="owner"?"other":"player-practice",
+      CastSpellAt:(who,id)=>{cast.push([who,id]);return true;}};
+    const book={entries:new Map([[spell.id,spell]])};
+    const c={now,memory:m,stats:{vitals:{5:{current:40,max:40}}},bot:{host,combat:{underAttack:()=>mode==="pressure"}},
+      emit:(type,row)=>events.push({type,...row})};
+    const routine=magicPractice(c,book,(order,send)=>{m.pending={...order,sent:c.now};send();});
+    const db=m.magic, s=db.spells[spell.id]={attempts:6,success:6,forms:{2:3,4:3},blocked:{},at:now-60000};
+    const first=spell.id+"/91",other=spell.id+"/92",span=spell.seconds*1000;
+    const old=db.effects[first]={at:now-span-20000,until:now-20000};
+    const active=mode==="refresh" || mode==="quiet";
+    const prev=db.effects[other]={at:now-span+(active?20000:-12000),until:now+(active?20000:-12000)};
+    if(mode==="self")raw.isSelfTargeted=true;
+    if(mode==="missing")delete host.s.objectName;
+    if(mode==="cold")delete db.effects[other];
+    if(mode==="new")s.forms[4]=0;
+    if(mode==="quiet")s.coverage={attempts:1,covered:1,until:now+50000};
+    if(mode==="known")s.coverage={attempts:2,covered:4,until:now-1};
+    if(mode==="blocked")s.blocked[4]=now+30000;
+    if(mode==="ready")raw.components[4]=49;
+    if(mode==="stale")prev.uncertain=true;
+    if(mode==="held")items[1].equipMask=0;
+    if(mode==="registry")host.TryGetEntityEffects=id=>id===92?[{spellId:800,family:spell.category}]:[];
+    if(mode==="mixed") {
+      book.entries.set(703,{...spell,id:703,power:3});
+      db.effects["703/92"]={at:now-1000,until:now+span-1000};
+    }
+    const pin=i=>({guid:i.guid,wcid:i.wcid,type:i.itemType,mask:i.equipMask});
+    m.practice={id:spell.id,stage:"ready",at:now-3000,target:pin(items[0]),tool:pin(items[2])};
+    routine.step(items,known,true);
+    const direct=["duplicate","missing","self","ready","new","quiet","held","blocked","cold","mixed","stale","pressure","registry"].includes(mode);
+    assert.deepEqual(cast,[[direct?91:me,spell.id]],mode);
+    if(direct) continue;
+    const p=m.pending;
+    assert.equal(p.target,me);
+    const say=(name,kind=7,title="Kindle")=>routine.event({kind:K.CHAT_RECEIVED,u32:kind,u32b:kind,
+      text:"You cast "+title+" on "+name});
+    if(mode==="expired")c.now+=12500;
+    if(mode==="interrupted")p.interrupted=true;
+    if(mode==="refused")routine.event({kind:K.USE_FAILED,u32:12});
+    if(mode!=="cost" && mode!=="unpaid")routine.event({kind:K.VITAL_MANA,u32:36,f32:40});
+    if(mode==="wrong")say("Ironwood");
+    else if(mode==="noise")say("Iron",3);
+    else if(mode==="negative")say("Iron, but it is surpassed by Bright");
+    else if(mode==="wrong spell")say("Iron",7,"Gleam");
+    else if(mode!=="other")say("Iron");
+    if(mode!=="one" && mode!=="partial")say(mode==="refresh"?"Stone, refreshing Kindle":"Stone");
+    if(mode==="one")say("Iron");
+    if(mode==="partial")say("Stone, but it is surpassed by Gleam");
+    if(mode==="changed")items[1].wcid++;
+    if(mode==="removed")items[0].equipMask=0;
+    if(mode!=="unpaid" && mode!=="no ack")routine.event({kind:K.USE_DONE});
+    if(mode==="no ack")assert.equal(routine.receipt(p,items),false);
+    if(mode==="late")c.now+=13000;
+    c.now+=1800;
+    const ok=routine.receipt(p,items);
+    const both=["learn","refresh","known","no ack"].includes(mode);
+    assert.equal(ok,both || ["one","changed","partial"].includes(mode),mode);
+    routine.result(p,ok);
+    assert.equal(db.effects[first]?.at===c.now,ok,mode);
+    assert.equal(db.effects[other]?.at===c.now,both,mode);
+    assert.ok(!db.effects[spell.id+"/self"] && !db.effects[spell.id+"/93"],mode);
+    assert.equal(!!s.blocked[2],false,mode);
+    if(!ok)assert.deepEqual(db.effects[first],old,mode);
+    if(mode!=="interrupted"){
+      assert.equal(s.coverage.until>c.now,!both,mode);
+      assert.equal(p.covered,both?2:ok?1:0,mode);
+    }
+  }
+});

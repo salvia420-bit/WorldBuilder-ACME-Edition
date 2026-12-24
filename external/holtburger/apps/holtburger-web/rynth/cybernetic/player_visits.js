@@ -1072,15 +1072,28 @@ export function portalVisits(c) {
   // The object survey can reach a little farther than the ordinary
   // contact check. The same outdoor object must have come back into
   // view after progress on this exact search. No remembered use.
-  function sighting(p,key) {
+  function approached(p,key) {
     const pose=c.bot.host.snap?.pose, old=lead?.opening;
     return !!(old && lead.key===key && !staleLead() && !lead.repeat && !lead.inspect &&
       !lead.fieldSurvey && lead.initial-lead.closest>=144 && !m.portals[key] &&
       !m.portalDenials?.[key] && !c.lastPenalty && !m.vitae &&
       outdoors(old) && outdoors(p) && outdoors(pose) && pose.cellResolved===true &&
-      p.at===c.now && !p.uncertainPosition && p.guid>0 && p.wcid>0 && p.distance>48 &&
+      p.at===c.now && !p.uncertainPosition && p.guid>0 && p.wcid>0 && p.distance>0 &&
       p.distance<=60 && distance(pose,p)<=60 && distance(old,p)<1 &&
       !(m.danger[tile(pose)]>c.now));
+  }
+  function sighting(p,key) {
+    return p?.distance>48 && approached(p,key);
+  }
+  // Keep one observation for the search receipt. Readiness is decided
+  // before a trial, so it must not count as checking or trying a door.
+  function holdOpening(p,key,reason) {
+    if (!lead || lead.key!==key || p?.at!==c.now || p.kind!=="portal" ||
+        !p.guid || !p.wcid || !outdoors(p) || p.uncertainPosition ||
+        !(p.distance>=0 && p.distance<=48) || staleLead() ||
+        p.wcid!==m.portalFacts?.[key]?.wcid || key!=="portal:"+p.wcid+":"+tile(p)) return;
+    const range=Math.round(p.distance);
+    if (!lead.hold || range<lead.hold.distance) lead.hold={reason,distance:range};
   }
   // Measure only decisions about the live object we set out to find.
   // A room's outdoor viewpoint can be much nearer than its portal.
@@ -1236,6 +1249,7 @@ export function portalVisits(c) {
         foe:foe?.guid,actor:foe?.wcid,price:m.expeditions[lead.key].stopped};
     c.emit("entrance-search-end",{reason,duration:c.now-lead.start,closest:Math.round(lead.closest),
       ...(review && {review}),
+      ...(lead.hold && {hold:lead.hold}),
       ...(lead.checks && {checks:lead.checks}),
       ...(lead.traffic && {traffic:lead.traffic}),
       ...(lead.combatMs>0 && {combatMs:lead.combatMs}),
@@ -2001,11 +2015,11 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
-    deferStreet,blockedDetour,approachRecovery,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
+    deferStreet,blockedDetour,approachRecovery,approached,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),
-    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,checkOpening,obstruct,shopped:transfers.shopped,
+    transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,holdOpening,checkOpening,obstruct,shopped:transfers.shopped,
     inspectExits:(pose,live,rooms)=>transfers.survey(trip,pose,live,rooms),
     rejoined:()=>!!trip?.loops,
     comparingExits:pose=>!!trip && sameInterior(trip.cell,pose) && transfers.comparing(trip,true),

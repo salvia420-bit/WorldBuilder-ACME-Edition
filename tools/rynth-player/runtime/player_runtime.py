@@ -21,7 +21,7 @@ def sandbox(folder,wire,minutes):
           '--ro-bind',R/'player.json','/profile.json','--ro-bind',R/'player-login.json','/login.json',
           '--ro-bind',Path.home()/'.cache/ms-playwright','/browsers',
           '--bind',CAMP,'/journals/'+PILOT,'--bind',folder,'/relay','--clearenv']
-    for name in ['node_modules','rynth','plugins','app','scene3d','live-api','package.json','ui/ac_spell_target_type.js','ui/ac_spell_formula.js']:
+    for name in ['node_modules','rynth','plugins','app','scene3d','live-api','package.json','ui/ac_spell_target_type.js','ui/ac_spell_target_compat.js','ui/ac_spell_formula.js']:
         if (APP/name).exists(): args+=['--ro-bind',APP/name,'/app/'+name]
     env=dict(HOME='/tmp/home',LANG='C.UTF-8',PATH='/node/bin:/usr/bin',PYTHONDONTWRITEBYTECODE='1',
              DERETH_HOME='/journals',PLAYWRIGHT_BROWSERS_PATH='/browsers',

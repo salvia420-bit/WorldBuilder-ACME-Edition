@@ -2,6 +2,7 @@ import { ClientEventKind as K } from "../../scene3d/client_event_kinds.js";
 import { inqSkillForSchool } from "../../scene3d/spell_range.js";
 import { meets } from "./armor.js";
 import { inspectItem } from "./player_policy.js";
+import { checkSpellTarget } from "../../ui/ac_spell_target_compat.js";
 import { travelSpells } from "./player_travel.js";
 
 const PEACE=1, MAGIC=8;
@@ -290,6 +291,48 @@ function worn(items,known) {
     [1,2,4,0x100,CASTER].includes(i.itemType));
 }
 
+// A formula can accept the caster as well as the selected equipment.
+// Only compare those choices on an already due cast with two distinct,
+// previously successful items. Never assume which items it will affect.
+function coverageTrial(c,book,s,t,items,known,db) {
+  const {now}=c,h=c.bot.host,me=h.GetPlayerId?.(),r=db.spells[s.id];
+  if (!me || t.target.self || t.travel || t.boost || t.lost || t.renew || s.self ||
+      s.kind!==1 || !s.beneficial || !(s.targets>0 && s.seconds>0 && s.seconds<=86400) ||
+      !(r?.success>=2) || r.coverage?.until>now || c.bot.combat?.underAttack?.() ||
+      checkSpellTarget(h.s,s.id,me,me).verdict!=="pass") return;
+  const title=h.TryGetSpellRecord?.(s.id)?.name;
+  if (!title || typeof title!=="string" || title.length>120) return;
+  const names=new Map();
+  const other=[...book.entries.values()].filter(o=>o.id!==s.id && s.category>0 && o.category===s.category);
+  for (const item of worn(items,known)) {
+    if (!(item.itemType&s.targets) || item.equipMask&(HELD|PRIMARY|SECONDARY)) continue;
+    const effects=rowsOf(h,item);
+    if (other.some(o=>db.effects[key(o,item)]?.until>now || appraisedEffect(h,item,o.id)) ||
+        Array.isArray(effects) && effects.some(e=>e && !e.isCooldown && e.spellId!==s.id && sameEffect(e,s))) return;
+    const name=h.TryGetObjectName?.(item.guid) || item.name;
+    if (!name || typeof name!=="string" || name.length>120 || /[,\r\n]/.test(name)) continue;
+    if (names.has(name)) {names.set(name,null);continue;}
+    const prior=db.effects[key(s,item)],p=pin(item);
+    const seen=prior && !prior.uncertain && prior.at>=0 && prior.at<=now &&
+      prior.until===prior.at+s.seconds*1000 && r.forms?.[p.type]>0 && !waitingOnItem(s,r,p,now);
+    names.set(name,seen?p:null);
+  }
+  const candidates=[...names.values()].filter(Boolean);
+  if (candidates.length<2 || !candidates.some(i=>i.guid===t.target.guid && i.wcid===t.target.wcid)) return;
+  return {me,spell:s.id,at:now,title,names,seen:new Set()};
+}
+
+function coveredMessage(trial,p,e,now) {
+  if (!trial || trial.me!==p.target || trial.spell!==p.id || trial.at!==p.sent || p.refused ||
+      now<p.sent || now-p.sent>12000 || e.u32!==7 || e.u32b!==7) return;
+  const prefix="You cast "+trial.title+" on ";
+  if (!e.text.startsWith(prefix)) return;
+  const name=e.text.slice(prefix.length).replace(/[.!]$/,"").replace(/^(?:the|your) /i,"");
+  const refresh=", refreshing "+trial.title;
+  const part=trial.names.get(name.endsWith(refresh)?name.slice(0,-refresh.length):name);
+  if (part) trial.seen.add(part);
+}
+
 // A cast that timed out on one item says little about a different
 // piece of the same type. Keep the longer wait specific to the actual
 // spell, target and power, and only after successes on other forms.
@@ -479,6 +522,7 @@ export function magicPractice(c,book,issue,request) {
   // can leave the last positive reading in the client past its duration.
   // Share the normal assessment channel and keep this throttle local.
   const rechecked=new Map();
+  let trial;
   let checking;
   function refresh(check) {
     const {spell,target}=check, guid=target.guid;
@@ -663,14 +707,17 @@ export function magicPractice(c,book,issue,request) {
     if (!t.travel && (target.self ? target.guid!==h.GetPlayerId() :
         !piece || !(piece.itemType&s.targets) ||
         piece.equipMask!==target.mask && !stowed)) return abort("target-changed");
+    trial=coverageTrial(c,book,s,t,items,known,db);
     if (!h.tryClaimCast(OWNER)) return abort("busy");
     t.stage="cast";
-    issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:target.guid,self:!!target.self,
+    const recipient=trial?.me ?? target.guid;
+    issue({kind:"cast",key:"practice:cast",magic:true,id:s.id,target:recipient,self:!!target.self,
+      ...(trial && {coverage:true}),
       tool:t.tool.wcid,modifier:known.get(t.tool.guid)?.conversion,
       form:target.type || 0,before:mana,listed:s.listed,seconds:s.seconds,
       ...(t.boost && {boost:t.boost,pools:{1:c.stats.vitals[1].current,3:c.stats.vitals[3].current}}),
       school:s.school,power:s.power,...(t.travel && {travel:t.travel}),...(t.renew && {renew:t.renew})},
-      ()=>h.CastSpellAt(target.guid,s.id));
+      ()=>h.CastSpellAt(recipient,s.id));
     if (!m.pending) h.releaseCast?.(OWNER);
   }
   function event(e) {
@@ -717,6 +764,7 @@ export function magicPractice(c,book,issue,request) {
           p.restored ??= {vital:line[3]==="health"?1:3,points:Number(line[2])};
         return;
       }
+      if (p.coverage) return coveredMessage(trial,p,e,c.now);
       const recipient=p.self?"yourself":h.TryGetObjectName?.(p.target) ||
         find(h.TryGetPlayerInventory?.() || [],m.practice.target)?.name;
       if (title && recipient) {
@@ -734,6 +782,13 @@ export function magicPractice(c,book,issue,request) {
     if (p.travel) return p.travel===m.practice.travel &&
       (p.travel==="recall"?!!p.destination:p.travel==="link" && !!p.linked);
     const target=m.practice.target;
+    if (p.coverage) {
+      if (!trial || trial.spell!==p.id || trial.me!==p.target || p.target!==h.GetPlayerId() ||
+          p.sent!==trial.at || c.now<p.sent || c.now-p.sent>12000 || !(p.debit>0) ||
+          !(p.ack || c.now-p.sent>=1500) || !Array.isArray(items)) return false;
+      trial.confirmed=[...trial.seen].filter(q=>find(items,q)?.equipMask===q.mask);
+      return trial.confirmed.some(q=>q.guid===target.guid && q.wcid===target.wcid);
+    }
     if (p.boost || m.practice.boost) {
       const v=p.restored, pool=c.stats?.vitals?.[v?.vital];
       return !!(p.boost===m.practice.boost && p.self && target.self && p.target===target.guid &&
@@ -761,7 +816,7 @@ export function magicPractice(c,book,issue,request) {
     const t=m.practice;
     if (p.kind==="cast") h.releaseCast?.(OWNER);
     if (!t) return;
-    if (p.interrupted) return abort("interrupted");
+    if (p.interrupted) {trial=undefined;return abort("interrupted");}
     if (p.kind!=="cast") {
       if (ok) {t.changed=true; t.retries=0;}
       else if (!t.returning) abort("gear-refused");
@@ -785,6 +840,17 @@ export function magicPractice(c,book,issue,request) {
       return abort("components");
     }
     if (ok || p.debit>0 || p.refused && !p.unsent) delete r.shortage;
+    if (p.coverage && trial?.at===p.sent && trial.me===p.target && trial.spell===p.id) {
+      const hits=ok && trial.confirmed || [];
+      p.covered=hits.length;
+      const q=r.coverage ??= {attempts:0,covered:0};
+      q.attempts++;
+      q.covered+=hits.length;
+      q.until=hits.length>1?c.now:c.now+Math.max(3600000,4*p.seconds*1000);
+      for (const piece of hits) if (piece.guid!==t.target.guid)
+        db.effects[key(p,piece)]={at:c.now,until:c.now+p.seconds*1000};
+      trial=undefined;
+    }
     const implement=db.tools[toolKey(p.tool,p.modifier)] ??= {attempts:0,success:0,failures:0,listed:0,spent:0};
     r.at=implement.at=c.now;
     r.attempts++; implement.attempts++;
@@ -829,7 +895,10 @@ export function magicPractice(c,book,issue,request) {
       // An acknowledgement without a target effect or observable cost
       // says little about the spell on other equipment. Back off on that
       // form after repeated inconclusive trials. Never assume it landed.
-      if (uncertain && !p.travel && !p.self && p.form && !p.debit) {
+      if (p.coverage && p.code!==0x0402) {
+        // The alternate target failed. Leave the ordinary item eligible.
+        r.next=c.now+60000;
+      } else if (uncertain && !p.travel && !p.self && p.form && !p.debit) {
         const forms=r.unverified ??= {};
         const last=forms[p.form];
         const count=last && c.now-last.at<10800000 ? Math.min(4,last.count+1) : 1;
@@ -843,11 +912,11 @@ export function magicPractice(c,book,issue,request) {
       }
       if (p.code===0x0402) {r.fizzles=(r.fizzles || 0)+1; r.lastFizzle=c.now;}
       if (p.code===0x0400) r.next=Math.max(r.next,c.now+600000);
-      if (!p.travel && p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
+      if (!p.travel && !p.coverage && p.refused && p.form && ![0x400,0x401,0x402,0x1d].includes(p.code))
         r.blocked[p.form]=c.now+300000;
       if (uncertain) {
         r.uncertain=(r.uncertain || 0)+1;
-        if (!p.travel && !p.renew && !p.boost)
+        if (!p.travel && !p.renew && !p.boost && !p.coverage)
           db.effects[key(p,t.target)]={at:c.now,until:c.now+p.seconds*1000,uncertain:true};
       }
     }
