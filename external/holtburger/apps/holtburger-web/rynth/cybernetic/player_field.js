@@ -357,7 +357,8 @@ export function interruptedApproaches() {
     if (!approach && count && turns.at(-1)?.at!==now) {
       if (nearest) notice?.(nearest);
       const d=Math.hypot(u-x,v-y);
-      turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now,...(notice && {u,v})});
+      turns.push({x,y,dx:(u-x)/d,dy:(v-y)/d,at:now,...(notice && {u,v}),
+        ...(notice && count===1 && {single:nearest.guid})});
       if (turns.length>12) turns.shift();
       heading=undefined;
     }
@@ -380,7 +381,10 @@ export function interruptedApproaches() {
       const [a,b]=position(p);
       if (p.wcid!==r.wcid || !hard.includes(p) || isEnvCellId(p.objCellId) ||
           Math.hypot(r.x-a,r.y-b)>12) recent.delete(guid);
-      else {r.x=a; r.y=b; r.seen=now;}
+      else {
+        r.x=a; r.y=b; r.seen=now;
+        r.observed=p.at===now && !p.uncertainPosition && !p.approaching && p.pressureAt==null;
+      }
     }
   }
   function crosses(now,pose,step) {
@@ -491,6 +495,15 @@ export function interruptedApproaches() {
     let guide=route && earlierBearing(route,now,since,x,y,avoid);
     if (!guide) route=undefined;
     if (!guide && !heading && (blocked.length<2 || !circling)) return;
+    // Repeated stops discredit an approach. Before turning back on a
+    // measured loop, check for a clear step to the side while the same
+    // single obstruction is still in view.
+    const lastTurn=blocked.at(-1), r=recent.get(lastTurn?.single);
+    const bend=!guide && !heading && circling && blocked.length>=2 &&
+      !first.frontier?.continuing && !first.frontier?.harvest &&
+      r?.observed && r.seen===now && r.at===lastTurn.at && now-r.at<=2500 &&
+      Math.hypot(lastTurn.x-x,lastTurn.y-y)<=8 && Math.hypot(r.x-x,r.y-y)>=50;
+    let sidestep, sideValue=-Infinity, reversed=false;
     let best,score=-Infinity,aim,back,preference=-Infinity;
     const following=guide && route.at>route.start && now-route.at<=9000;
     let repeating=false, extra=false, short=false, laneOnly=false;
@@ -539,12 +552,19 @@ export function interruptedApproaches() {
       const prior=Math.max(-12,Math.min(12,(q.score || 0)*.25))-Math.min(120,repeat*75);
       const value=(novel?150:0)+follow-2*overlap+prior;
       if (extra && (repeat>=.5 || d>24.01)) continue;
+      const along=bend ? dx*lastTurn.dx+dy*lastTurn.dy : 0;
+      if (along>=.25 && !extra && !q.frontier && !q.emptySearch && !novel &&
+          repeat<.5 && overlap<36 && !closesOn(a-x,b-y,r.x-x,r.y-y,50)) {
+        const price=along*d+value;
+        if (price>sideValue) {sidestep={q,dx,dy};sideValue=price;}
+      }
       if (extra && following && !novel) {
         consider(guide,q,a,b,d,overlap,prior);
         if (laneOnly) continue;
       }
       if (value>score) {
         best=q;score=value;aim={dx,dy};
+        reversed=along<=-.5 && !novel && !q.frontier && !q.emptySearch;
         repeating=!novel && (repeat>=.5 || overlap>=42);
         short=extra;
       }
@@ -560,7 +580,6 @@ export function interruptedApproaches() {
       route=undefined;
       back=undefined;
     }
-    heading ??= {x,y,...aim,start:now};
     // A slow but successful detour needs room. Require independent
     // bouts of aimless walking and new stops before considering recall.
     while (stalls.length && (stalls[0].at<since || now-stalls[0].at>420000 ||
@@ -587,10 +606,18 @@ export function interruptedApproaches() {
       pocket={x,y,at:now,cost:Math.min(576,Math.round(walked-net))};
       retry=now+180000;
     }
+    const turn=sidestep && reversed && !back;
+    if (turn) {
+      best=sidestep.q;
+      aim={dx:sidestep.dx,dy:sidestep.dy};
+      short=false;
+    }
+    heading ??= {x,y,...aim,start:now};
     if (back) {best=back;short=!!(extra && following);}
     const exhausted=!route && now-since>=300000 && nearby.length>=4 && now-nearby.at(-1).at<=30000 &&
       !first.frontier?.continuing && knownBlock(map,landblockOf(best.objCellId));
     return {...best,detourHeading:{walked:Math.round(walked),net:Math.round(net),
+      ...(turn && {sideStep:true}),
       ...(extra && {refined:true,short}),
       ...(checked && {checked}),
       ...(back && {backtrack:guide.left}),
@@ -1400,6 +1427,32 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(detour>=.5 && {pastStop:Math.round(detour)}),
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer-cost;
+  }
+  // A string of missed bearings may reflect one long ridge. Before
+  // another ordinary walk, check for a way to a nearby unvisited block
+  // on the visible floor. Keep crossings and directed searches first.
+  if (context.survey && !lead && !detail?.crossing && !glance && !context.course && !context.pocket &&
+      intent?.mode==="explore" && !intent.returning && !threats.length && !m.discovery.outing &&
+      pose.cellResolved===true && first.kind==="scout" && !first.relief && !first.streetStep &&
+      !first.departure && (!first.emptySearch || first.emptySearch.cleared && !first.emptySearch.rechecked) &&
+      goal.pressureShift==null && goal.earningShift==null && Number.isFinite(context.quietSince) &&
+      context.quietSince>=0 && map.last>=0 && now-map.last>=150000) {
+    const reset=Math.max(map.last,m.sanctuary?.at ?? 0,m.recentDeaths?.at(-1) ?? 0);
+    const since=Math.max(context.quietSince,reset,m.metrics?.lastXpMs ?? 0,m.economy?.productive ?? 0);
+    const missed=goal.misses.filter(r=>r.at>=reset && !r.blocked && validBlock(r.block) &&
+      Math.hypot((r.block>>>8)*192+96-x,(r.block&255)*192+96-y)<=4*192);
+    if (now-since>=45000 && new Set(missed.map(r=>r.block)).size>=2) {
+      const unseen=block=>validBlock(block) && !knownBlock(map,block);
+      const route=context.survey(since,unseen,avoid,now-goal.at>=20000);
+      const step=route?.step;
+      const point=step && unseen(route.block) && !step.relief && !step.streetStep &&
+        !step.departure && !step.emptySearch && !step.frontier && permitted(step);
+      if (point && Math.hypot(point[0]-x,point[1]-y)<=48.01) {
+        step.frontier={block:route.block,ridgeSearch:route.left,changed:true,
+          ...(unseen(landblockOf(step.objCellId)) && {crossing:true})};
+        return step;
+      }
+    }
   }
   // Share the existing limit on extra headings and all ordinary safety
   // checks. Far from an entrance, sidestep only on familiar ground.

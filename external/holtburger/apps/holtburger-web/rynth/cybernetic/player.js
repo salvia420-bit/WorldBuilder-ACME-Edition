@@ -16,7 +16,7 @@ import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { clearDoorway, finishDoorTurn, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre, shorterScout } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
-import { courtWalk, entranceBend, resumeCourtTurn, ridgeStep, streetPlan, streetRouter } from "./streets.js";
+import { courtWalk, entranceBend, resumeCourtTurn, ridgeStep, ridgeSurvey, streetPlan, streetRouter } from "./streets.js";
 import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
@@ -140,6 +140,7 @@ export function drivePlayer(c) {
   const track=[];
   const dry=drySearch(c,track,model.siteLevel);
   const interruptedWalks=interruptedApproaches();
+  const surveyRidge=ridgeSurvey();
   let quietSince, stableSince, lastHealth, quietRest, hopLanding, incoming;
   const xy=p=>[worldX(p.objCellId,p.x),worldY(p.objCellId,p.y)];
   // A clear destination can still take the player straight through a
@@ -288,7 +289,8 @@ export function drivePlayer(c) {
     if (supplyChest(g,true)) visits.browsing(duration);
     // Reassess an interrupted interaction from sight, with a short delay.
     const blink=outcome==="lost" && g.kind==="attune" && !g.issued;
-    const interrupted=blink || outcome==="interrupted" && g.kind==="portal" ||
+    const interrupted=blink || outcome==="interrupted" && (g.kind==="portal" ||
+        g.kind==="talk" && reason==="approach risk" && !g.issued) ||
       outcome==="contact" && !m.pending && (g.interaction || g.contact || g.returnPortal || g.kind==="portal");
     // Contact leaves the route untested. Keep the full walking cooldown
     // and emit the event so the observer can check for a reward.
@@ -1621,6 +1623,22 @@ export function drivePlayer(c) {
   // service while ordinary enquiries give way to looking for productive ground.
   const safeEnquiry=g=>!escape && !rest && !combat.locked && !combat.underAttack() &&
     hp()>=.9 && stam()>=.7 && !live.some(p=>p.kind==="creature" && (p.distance<24 || distance(p,g)<18));
+  // Curiosity can outscore every other option after a long dry walk.
+  // Screen an optional outdoor approach both when choosing it and when
+  // new actors appear. Preserve conversations already in reach and work
+  // owed to a contact. An interrupted walk tells us nothing about an NPC.
+  function riskyIntroduction(pose,g) {
+    if (g.kind!=="talk" || !g.interaction || g.issued || g.retained || g.accessLead ||
+        (g.reason!=="unfamiliar" && g.reason!=="recheck") ||
+        !isOutdoorCell(pose.objCellId) || !isOutdoorCell(g.objCellId) ||
+        !(hard.length || groups.length || companyRisk.length)) return false;
+    const target=g.moving ? h.TryGetObjectPosition(g.guid) : g;
+    if (!target?.objCellId || !isOutdoorCell(target.objCellId) || distance(pose,target)<=2.6) return false;
+    const unsafe=p=>crossings(pose,p,hard,needsSpace()?48:14) ||
+      cutsGroup(pose,p) || crossings(pose,p,companyRisk,24);
+    const leg=g.moving && router.state==="WALK" && router.route?.[router.leg];
+    return !!(unsafe(target) || leg?.lb && unsafe({...leg,objCellId:leg.lb}));
+  }
   const committed=g=>g.kind==="talk" ? g.reason==="report" || g.retained || g.accessLead && safeEnquiry(g) :
     !["read","open"].includes(g.kind);
   const pursuing=()=>visits.returning(h.snap.pose,track) && !escape && !rest && !shop &&
@@ -2507,6 +2525,27 @@ export function drivePlayer(c) {
       metres:Math.round(p.distance),projected:Math.floor(gap)};
     return true;
   }
+  // The closest body can be the opponent we chose. Check the other
+  // bodies in reach before waiting for a large hit. Only a current
+  // reading or a recent stable estimate suffices on its own. For older
+  // estimates require two distinct neighbours, both beyond any trial.
+  function besideLock(pose,locked) {
+    if (!(m.level>0 && locked?.resolvedNear && locked.distance<=12 &&
+        !locked.uncertainPosition && combat.underAttack()) || escape || shop || m.pending) return;
+    const limit=trialCeiling(m.level);
+    let other;
+    for (const p of live) {
+      if (p.kind!=="creature" || !p.guid || p.guid===locked.guid || p.at!==c.now ||
+          !p.resolvedNear || p.uncertainPosition || !(p.distance<6 && Math.abs(p.z-pose.z)<=2)) continue;
+      if (beyondTrials(p,limit)) return true;
+      const prior=m.types[p.wcid];
+      if (!(p.estimate>limit && prior?.level===p.estimate && !prior.variable &&
+          prior.at>=0 && prior.at<=c.now)) continue;
+      if (other && other!==p.guid) return true;
+      other=p.guid;
+    }
+  }
+
   // A nearby unidentified creature need not be the one attacking.
   // During an ordinary walk, two distinct visible opponents beyond
   // even the highest trial level can make waiting for a hit costly.
@@ -3151,7 +3190,7 @@ export function drivePlayer(c) {
       hp()<=.7 && !isEnvCellId(pose.objCellId) && depleted() && exposedWhileWeak(threat) &&
       study.hitAfter(c.now-3000);
     const caught=failedRest(pose,continuous);
-    const outmatched=overmatched(pose,cleared,sudden);
+    const outmatched=!risk && besideLock(pose,locked) ? "beside" : overmatched(pose,cleared,sudden);
     const areaRisk=outmatched || switchLoss;
     if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || areaRisk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
@@ -3234,6 +3273,7 @@ export function drivePlayer(c) {
         ...(unprotected && {unprotected:true}),
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
         ...(outmatched==="closing" && {closing:true}),
+        ...(outmatched==="beside" && {beside:true}),
         ...(outmatched?.converging && {converging:outmatched.converging}),
         ...(outmatched?.lostSpace && {lostSpace:outmatched.lostSpace}),
         ...(escape.wound && {wound:escape.wound}),
@@ -3473,19 +3513,21 @@ export function drivePlayer(c) {
     return best;
   }
   // A pursuer can catch the player again between two treatments.
-  // Bring one charge forward only while exposed to a witnessed blow
-  // that would leave less than 35% health and with ample reserves.
+  // With ample reserves bring one charge forward after a dangerous
+  // blow from the same pursuer, or a rapid loss under group pressure.
   function pursuitCare() {
     if (!escape || escape.treatedEarly || !combat.underAttack() || combat.locked ||
         !(hp()>=.6 && hp()<.8 && stam()>=.5) || !h.UseItemOnTarget || !h.GetPlayerId?.()) return;
     const p=live.find(q=>q.kind==="creature" && q.guid===escape.foe && q.distance<=12);
-    if (!p || !study.repeatThreat(p) || groupAt(p)!==1) return;
+    const crowd=study.rapidLoss() && live.filter(q=>q.kind==="creature" &&
+      q.at===c.now && q.resolvedNear && !q.uncertainPosition).length>=3;
+    if (!crowd && (!p || !study.repeatThreat(p) || groupAt(p)!==1)) return;
     const r=c.measuredReserve();
     if (!(r?.charges>=r.successes && r.successes>=13 && r.pools>=3.5)) return;
     const best=care.choose(known,1,true,row=>row.targetedKit && !blocked("heal:"+row.guid));
     const q=best?.q;
     if (q?.n>=3 && q.reliability>=.7 && q.ms>0 && q.ms<=2500 &&
-        q.power>=.8*c.stats.vitals[1].max-c.stats.vitals[1].current) return {...best,pursuit:true};
+        q.power>=.8*c.stats.vitals[1].max-c.stats.vitals[1].current) return {...best,pursuit:true,crowd};
   }
   function supply(extra,early=false) {
     const vital=extra?.approach ? 3 : (extra || hp()<.8)?1:stam()<.45?3:null;
@@ -3504,7 +3546,7 @@ export function drivePlayer(c) {
       issue({kind:"heal",key,item:row.guid,kit,vital:slot,before:c.stats.vitals[slot].current,
         ...(change && {afterSpend:{type:change.type,wait:change.wait,early}}),
         ...(forKit && {forKit:true}),
-        ...(extra?.approach ? {approachCare:true} : extra?.pursuit ? {pursuitCare:true} :
+        ...(extra?.approach ? {approachCare:true} : extra?.pursuit ? {pursuitCare:true,...(extra.crowd && {groupLoss:true})} :
           extra && {travelCare:true,stableMs:c.now-stableSince,...(extra.entranceCare && {entranceCare:true})}),
         ...(extra?.restMs && {restMs:extra.restMs}),
         treatment:care.begin(row,urgent,count),
@@ -3931,6 +3973,7 @@ export function drivePlayer(c) {
       if (field && !g.returnPortal && !g.recheck && !g.untried && !g.repeatVisit && (!committed(g) ||
           g.kind==="portal" || g.kind==="shop" && !g.resupply && !g.ingredients)) return;
       if (blocked(g.key) || !Number.isFinite(d) || (!escape && m.danger[tile(g)]>c.now)) return;
+      if (riskyIntroduction(pose,g)) return;
       if (skirting && !g.returnPortal && !g.contact && !g.interaction &&
           ["scout","revisit"].includes(g.kind)) {
         if (cutsGroup(pose,g)) return;
@@ -4576,8 +4619,18 @@ export function drivePlayer(c) {
         const course=!lead && destination?.committed && freeChoice && fieldWalk(g) && g.kind==="scout" &&
           !g.emptySearch && pose.cellResolved!==false && !loading && !preparing && !provision.seeking() &&
           !openings.length && !companyRisk.length && !hard.length && c.lastPenalty===0 && destination;
+        const survey=!lead && !short && freeChoice && provisioned && c.lastPenalty===0 &&
+          m.vitae===0 && !interested() && !loading && !preparing && !provision.seeking() &&
+          !openings.length && !companyRisk.length && !hard.length && fieldWalk(g) &&
+          !live.some(p=>p.kind==="portal" && p.distance<60) ? (since,unseen,avoid,stalled)=>{
+            const route=surveyRidge(pose,c.now,since,h.s,walls,unseen,avoid,stalled && skipped.steep>0);
+            if (!route) return;
+            const [step]=refine([route.point]);
+            if (fieldWalk(step) && !crossings(pose,step,live,48) && !interruptedWalks.crosses(c.now,pose,step))
+              return {step,block:route.block,left:route.left};
+          } : undefined;
         g=frontierChoice(g,ranked,m,pose,c.now,clear,lead,provisioned?model.siteLevel:undefined,hard,
-          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,
+          {session:h.s,track,intent,glance,retry,offsetSteps,contour,course,live,survey,
             quietSince:!lead && freeChoice && !short && provisioned && !c.lastPenalty && !m.vitae &&
               !loading && !preparing && !provision.seeking() && !openings.length &&
               fieldWalk(g) ? quietSince : undefined,
@@ -5306,6 +5359,7 @@ export function drivePlayer(c) {
       return c.finish("success");
     }
     if (g.interaction) {
+      if (riskyIntroduction(pose,g)) return c.finish("interrupted","approach risk");
       if (g.accessLead && !g.issued && (!safeEnquiry(g) || !social.currentLead(g))) return c.finish("contact");
       if (social.act(g,pose,issue)!==false) return;
     } else if (g.guid && !target) {

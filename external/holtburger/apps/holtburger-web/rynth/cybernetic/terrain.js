@@ -7,8 +7,8 @@ import { crossesSea } from "../../app/terrain_water.js";
 
 const FLOOR_Z = 0.66417414618662751;
 
-export function steepTerrain(height) {
-  if (!height) return () => false;
+export function steepTerrain(height,requireFloor=false) {
+  if (!height) return () => requireFloor;
   // Cache only within this decision. A missing block can become
   // resident later, and missing terrain does not rule out a route.
   const seen = new Map();
@@ -23,7 +23,8 @@ export function steepTerrain(height) {
     const v = b + (side === 2 ? 8 : side === 3 ? -8 : 0);
     const gx = height(u + .5, v) - height(u - .5, v);
     const gy = height(u, v + .5) - height(u, v - .5);
-    const steep = Number.isFinite(gx) && Number.isFinite(gy) && 1 / Math.hypot(gx, gy, 1) < FLOOR_Z;
+    const steep = Number.isFinite(gx) && Number.isFinite(gy) ?
+      1 / Math.hypot(gx, gy, 1) < FLOOR_Z : requireFloor;
     seen.set(key, steep);
     return steep;
   };

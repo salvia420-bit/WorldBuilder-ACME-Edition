@@ -2439,6 +2439,58 @@ test("a run of dry outdoor stops frees scouting and combat across a restart",()=
   assert.deepEqual(f.calls,[["use",4]]);
 });
 
+test("a distant voluntary conversation respects danger on the approach",()=>{
+  for (const mode of ["higher","unknown","estimate","healthy","wide","outside","behind","clear",
+      "immediate","late","detour","passed","changed"]) {
+    const rows={1:{...guideNpc(),distance:mode==="immediate"?2:59}};
+    const late=["late","detour","passed","changed"].includes(mode);
+    const foe={name:"2",wcid:55,flags:20,distance:56};
+    if (!["unknown","estimate"].includes(mode)) foe.level=80;
+    if (!late && mode!=="clear") rows[2]=foe;
+    const {step,c,h,calls,memory:m,events}=scene(rows);
+    if (mode==="estimate") m.types[55]={level:80,at:395000,variable:false};
+    if (mode!=="healthy") m.vitae=c.lastPenalty=4;
+    m.progress=m.metrics.lastXpMs=0;
+    // Even with every ordinary scout on cooldown, leave a dangerous
+    // approach unselected. A score deduction alone used to lose here.
+    const pose=h.snap.pose,[x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    for (let i=-3;i<=3;i++) for (let j=-3;j<=3;j++)
+      m.cooldown["scout:"+(Math.floor(x/24)+i)+","+(Math.floor(y/24)+j)]=430000;
+    const get=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=id=>{
+      if (id!==2) return get(id);
+      if (mode==="behind" || mode==="passed") return {...pose,x:pose.x-8};
+      if (mode==="wide" || mode==="outside" || mode==="detour")
+        return {...pose,x:pose.x+30,y:pose.y+(mode==="wide"?47:49)};
+      return get(id);
+    };
+    step(400000);
+    if (late) {
+      assert.equal(c.goal?.kind,"talk",mode);
+      const key=c.goal.key;
+      rows[2]=foe;
+      if (mode==="detour") c.bot.router.route[0].y=pose.y+50;
+      if (mode==="changed") rows[1].distance=2;
+      step(400500);
+      if (mode==="late" || mode==="detour") {
+        assert.equal(c.bot.router.state,"IDLE",mode);
+        assert.equal(events.find(e=>e.type==="outcome")?.reason,"approach risk",mode);
+        assert.equal(m.places[key],undefined,mode);
+        assert.equal(m.cooldown[key],408500,mode);
+        delete rows[2];
+        step(409000);
+        assert.equal(c.goal?.kind,"talk",mode);
+        assert.deepEqual(calls,[],mode);
+        continue;
+      }
+    }
+    if (mode==="changed") assert.equal(events.find(e=>e.type==="outcome")?.outcome,"lost");
+    const active=["immediate","outside","behind","passed","clear"].includes(mode);
+    assert.equal(c.goal?.kind==="talk",active,mode);
+    assert.deepEqual(calls,mode==="immediate"?[["use",1]]:[],mode);
+  }
+});
+
 test("curiosity favours a new neutral over a routine hunt, never a player, pet, or enemy",()=>{
   const rows={1:guideNpc(),2:{...guideNpc(),flags:20,level:26},3:{...guideNpc(),player:true},
     4:{...guideNpc(),flags:12},5:{...guideNpc(),pet:87}};
@@ -16748,6 +16800,53 @@ test("distant payments can suggest a fresh side only while overmatched and ready
   }
 });
 
+test("a recent stop on a free circuit can preserve forward progress on the clear side",()=>{
+  for (const mode of ["pass","other side","seam","new","no loop","one stop","not free","gone","stale",
+      "shifted","pressured","approaching","unresolved","too near","group","another actor",
+      "another type","behind","no gain","clips","tight","recent","danger","blocked","ordinary","crossing","committed","harvest"]) {
+    const {m,pose,now}=openMargins(), a=interruptedApproaches();
+    m.discovery.blocks.last=m.metrics.lastXpMs=now-210000;
+    if (mode==="seam") pose.x=188;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const step=(dx,dy,score=0)=>{
+      const p=worldToOutdoorCell(x+dx,y+dy,pose.z);
+      return {objCellId:p.lb,x:p.x,y:p.y,z:p.z,kind:"scout",score,bearing:Math.atan2(dy,dx)};
+    };
+    const forward=step(51,0), back=step(mode==="ordinary"?-4:-48,mode==="ordinary"?-48:0,48);
+    const side=step(mode==="behind"?-20:mode==="no gain"?4:mode==="clips"?34:mode==="tight"?25:20,
+      mode==="other side"?-42:42);
+    const actor={...step(mode==="too near"?49:57,0),kind:"creature",guid:53,wcid:27,at:now};
+    const other={...actor,guid:4,y:actor.y+4}, hard=mode==="group"?[actor,other]:[actor];
+    if (mode==="danger") m.danger[tile(side)]=now+30000;
+    if (mode==="crossing") back.frontier={crossing:true};
+    if (mode==="committed") back.frontier={continuing:true};
+    if (mode==="harvest") back.frontier={harvest:true};
+    if (mode==="pressured") actor.pressureAt=now-100;
+    if (mode==="approaching") actor.approaching=true;
+    if (mode==="unresolved") actor.uncertainPosition=true;
+    const track=Array.from({length:49},(_,j)=>({at:now-(48-j)*2400,
+      xy:[x,mode==="no loop"?y-8*(48-j):y-8*(8-Math.abs(8-j%16))]}));
+    if (mode==="recent") track.splice(37,0,{at:track[36].at,xy:[x+20,y+42]});
+    if (mode!=="one stop") a.mark(now-52000,pose,forward,[actor],()=>{});
+    a.mark(now-(mode==="stale"?3000:500),pose,forward,hard,mode==="not free"?undefined:()=>{});
+    if (mode==="shifted") actor.y+=14;
+    if (mode==="another actor") actor.guid++;
+    if (mode==="another type") actor.wcid++;
+    if (mode==="new") m.discovery.blocks.last=now-200;
+    const visible=mode==="gone"?[]:hard;
+    a.observe(now,pose,visible,visible);
+    const picked=a.departure(now,pose,back,[back,side],m,track,undefined,
+      q=>q!==side || mode!=="blocked");
+    const pass=["pass","other side","seam"].includes(mode);
+    assert.equal(!!picked?.detourHeading.sideStep,pass,mode);
+    if (pass) {
+      const [u,v]=worldXY(picked.objCellId,picked.x,picked.y);
+      assert.equal(u-x,20,mode);
+      assert.ok(projectedGap(u-x,v-y,57,0)>51,mode);
+    }
+  }
+});
+
 test("an exhausted detour needs separate sustained stalls, no progress and a familiar next step",()=>{
   for (const mode of ["stuck","once","rushed","thin","new","gain","transfer","aged","forward","unknown","moving"]) {
     const a=interruptedApproaches(),{m,pose,north,south,now}=openMargins();
@@ -22110,6 +22209,64 @@ test("only repeat pursuit changes the risk price and never doubles a failed esca
   assert.equal(cost(),initial);
 });
 
+test("a rapid loss during a group retreat can justify one early proven kit",()=>{
+  for (const mode of ["flight","several","exact","shallow","pair","outside","reserve","uncertain","max","restored",
+      "healed","unproven","stale","late","no hit","cooling","tired","busy","casting","no pressure","combat"]) {
+    const kit={guid:93,wcid:94,itemType:0x400000,stackSize:1,equipMask:0};
+    const rows={1:{name:"Amber",flags:20,wcid:433,level:20,distance:4},
+      2:{name:"Umber",flags:20,wcid:434,level:87,distance:5},
+      3:{name:"Bronze",flags:20,wcid:435,level:90,distance:7}};
+    const {step,tick,c,events,combat,h,memory:m}=scene(rows,[kit]);
+    const sent=[], hp=c.stats.vitals[1],study=c.encounters;
+    let charges=mode==="reserve"?6:60;
+    h.GetPlayerId=()=>91;
+    h.TryGetObjectIntProperty=(g,k)=>k===1?(g===93?kit.itemType:16):k===92?charges:undefined;
+    h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:true,properties:{
+      ints:{Structure:charges},floats:{HealkitMod:1}}});
+    h.UseItemOnTarget=(id,who)=>{assert.equal(who,91);sent.push(id);return true;};
+    m.treatment={units:{},profiles:{"94/kit/1/0":{urgent:{at:1000,n:10,ok:9,time:15300,full:6,gain:200}}}};
+    const hit=(d,name)=>study.event({kind:K.COMBAT_EVENT,text:JSON.stringify({
+      type:"damageTaken",damage:d,attackerName:name})});
+    combat.mode=2;
+    combat.locked=combat.attacker=1;
+    tick(1000);
+    tick(1500);
+    combat.locked=0;
+    for (const q of Object.values(rows))q.distance+=10;
+    tick(2300);
+    if (mode==="pair") delete rows[3];
+    if (mode==="outside") rows[3].distance=49;
+    if (mode==="uncertain") h.snap.pose.cellResolved=false;
+    if (mode==="no pressure") combat.attacker=0;
+    if (mode==="max") hp.max++;
+    if (mode==="restored") {hp.max++; tick(2500); hp.max--;}
+    if (mode==="stale") tick(3000);
+    if (mode==="late") tick(6600);
+    if (mode==="unproven") m.treatment.profiles={};
+    if (mode==="tired") c.stats.vitals[3].current=40;
+    if (mode==="cooling") m.cooldown.flightCare=5000;
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="casting") h.snap.castBusy=true;
+    if (mode==="combat") h.GetCurrentCombatMode=()=>2;
+    if (mode==="healed" || mode==="several") {
+      hp.current=mode==="healed"?65:85;
+      hit(100-hp.current,"Umber");
+      tick(2500);
+    }
+    hp.current=mode==="exact"?75:mode==="shallow"?76:72;
+    if (mode!=="no hit") hit(mode==="several"?13:100-hp.current,"Bronze");
+    step(mode==="stale"?4800:mode==="late"?7100:2800);
+    const expected=["flight","several","exact"].includes(mode);
+    assert.deepEqual(sent,expected?[93]:[],mode);
+    if (!expected) continue;
+    const order=events.find(e=>e.type==="issue" && e.kind==="heal");
+    assert.ok(order.groupLoss && order.pursuitCare && order.retreat && order.treatment.urgent);
+    assert.equal(m.cooldown.flightCare,7800);
+    step(3300);
+    assert.deepEqual(sent,[93],mode);
+  }
+});
+
 test("a pursuer can prompt earlier care only on new contact during the same withdrawal",()=>{
   for (const mode of ["advance","out of reach","company","other attacker","stale","minor","critical",
       "no hit","weak","reserve","cooling","busy","cast","no skill","changed","late","not attacking","tired",
@@ -27364,6 +27521,67 @@ test("a change of level requires fresh paid peers without forgetting earlier exp
     assert.equal(challengeRange(m,c.now+150000),undefined);
     assert.ok(metrics(a).danger && metrics(a.current).danger);
     c.detach();
+  }
+});
+
+test("a weaker melee lock cannot conceal overwhelming neighbours during an attack",()=>{
+  for(const mode of ["measured","estimated","nearer","pair","different","one old","same actor",
+      "future","uncertain","changed","absent","threshold","mild","range","quiet","indoors",
+      "unresolved","hidden","moved","late","distant lock","low","high","other floor"]) {
+    const rows={11:{type:401,level:29,distance:mode==="nearer"?2.3:1.8},
+      12:{type:402,distance:2},13:{type:402,distance:2.15}};
+    const {c,combat,events,tick}=assessmentFixture(rows);
+    const h=c.bot.host,pose=h.snap.pose,now=180000000;
+    pose.cellResolved=mode!=="unresolved";
+    if(mode==="indoors") pose.objCellId+=256;
+    if(mode==="range") rows[12].distance=rows[13].distance=6;
+    if(mode==="distant lock") rows[11].distance=14;
+    if(mode==="other floor") {
+      const locate=h.TryGetObjectPosition;
+      h.TryGetObjectPosition=id=>({...locate(id),z:id===11?pose.z:pose.z+5});
+    }
+    if(mode==="hidden") {
+      const locate=h.TryGetObjectPosition;
+      h.TryGetObjectPosition=id=>({...locate(id),cellResolved:id===11});
+    }
+    if(mode==="same actor") h.NearbyGuids=()=>[11,12,12];
+    if(mode==="different") rows[13].type=403;
+    if(["one old","measured","estimated","low","high"].includes(mode)) delete rows[13];
+    const level=mode==="threshold"?65:mode==="mild"?32:109;
+    if(mode==="low" || mode==="high") {
+      c.stats.level=c.memory.level=mode==="low"?5:96;
+      rows[11].level=c.stats.level;
+      rows[12].level=Math.floor(2.5*c.stats.level)+1;
+    }
+    if(mode==="measured") rows[12].level=level;
+    for (const k of [402,403]) if(mode!=="absent")
+      c.memory.types[k]={level,variable:mode==="changed",
+        at:mode==="future"?now+5000:now-(mode==="estimated"?5000:108000000)};
+    c.memory.elapsed=now;
+    combat.locked=11;
+    combat.attacker=mode==="quiet"?0:11;
+    if(mode==="late" || mode==="moved") {
+      rows[12].distance=rows[13].distance=18;
+      tick(now-500);
+      if(mode==="late") rows[12].distance=rows[13].distance=2;
+    }
+    if(mode==="uncertain") {c.now=now;c.observe({continuous:false});}
+    else tick(now);
+    const left=events.find(e=>e.type==="retreat");
+    if (mode==="distant lock") {
+      assert.equal(left?.cause,"stronger attacker");
+      assert.ok(!left.beside);
+      continue;
+    }
+    const expected=["measured","estimated","nearer","pair","different","late","low","high"].includes(mode);
+    assert.equal(!!left,expected,mode);
+    if(left) {
+      assert.equal(left.cause,"outmatched",mode);
+      assert.equal(left.beside,true,mode);
+      assert.equal(left.hp,1,mode);
+      assert.ok(left.overmatched,mode);
+      assert.equal(events.filter(e=>e.type==="retreat").length,1);
+    }
   }
 });
 
@@ -38332,6 +38550,168 @@ test("a stalled courtyard corner checks both commanded paths before rejoining th
       x=u;y=v;
     }
   }
+});
+
+test("a repeated ridge survey takes one verified step at a time around the end of a slope",async()=>{
+  const {ridgeSurvey}=await import("../rynth/cybernetic/streets.js");
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  for (const mode of ["around","west","loaded","sea","sealed","missing","unknown","bridge","indoor",
+      "held","unresolved","stationary","payment","step aside","wait","wall","warning","observed","unloaded"]) {
+    const {pose,now}=openMargins();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const block=(pose.objCellId>>>16)+1;
+    pose.cellResolved=mode!=="unresolved";
+    if (mode==="bridge") pose.z=10;
+    if (mode==="indoor") pose.objCellId+=256;
+    const next=ridgeSurvey(),dir=mode==="west"?-1:1;
+    let sealed=mode==="sealed",calls=0;
+    const session={terrainHeightAt(a,b) {
+      calls++;
+      if (mode==="missing" && b>y+24 && b<y+72) return null;
+      if (mode==="unknown") return;
+      if (mode==="unloaded" && moved || mode==="loaded" && a<x-16) return;
+      return 4+2*Math.max(0,Math.min(b-y-24,y+72-b,sealed?192:120-dir*(a-x)));
+    }};
+    if (mode==="sea") rememberSeaBlock(session,block*65536,new Uint8Array(81).fill(16));
+    const unseen=b=>b===block && !(mode==="observed" && moved);
+    const walls=mode==="wall"?[[[x+2,y-96],[x+2,y+96]]]:[];
+    const avoid=mode==="warning"?[[x,y]]:[];
+    let p=pose,t=now,moved=0;
+    for(;moved<20;moved++) {
+      const since=mode==="payment" && moved?t-1000:now-100000;
+      const step=next(p,t,since,session,walls,unseen,avoid,!moved && mode!=="held");
+      if (!step) break;
+      const [a,b]=worldXY(p.objCellId,p.x,p.y),q=step.point;
+      const [u,v]=worldXY(q.objCellId,q.x,q.y),d=Math.hypot(u-a,v-b);
+      assert.ok(d>=6 && d<=48,mode);
+      assert.equal(step.block,block,mode);
+      assert.equal(q.z,4,mode);
+      if (!moved) assert.ok((u-x)*dir>0 && v<y+24,mode);
+      for (let j=1;j<=48;j++) assert.equal(session.terrainHeightAt(a+(u-a)*j/48,b+(v-b)*j/48),4,mode);
+      if (mode!=="stationary") p={...q,cellResolved:true};
+      if (mode==="step aside") p.y-=40;
+      t+=mode==="wait"?16000:5000;
+      if (q.objCellId>>>16===block) {moved++;break;}
+    }
+    if (["around","west","loaded"].includes(mode)) {
+      assert.equal(p.objCellId>>>16,block,mode);
+      assert.ok(moved>4 && moved<20,mode);
+    } else if (["stationary","payment","step aside","wait","observed","unloaded"].includes(mode)) {
+      assert.equal(moved,1,mode);
+    } else assert.equal(moved,0,mode);
+    assert.ok(calls<13000,mode);
+  }
+});
+
+test("a quiet free scout can follow a screened ridge turn without claiming unoccupied land",()=>{
+  for (const mode of ["turn","cleared","lead","crossing","supplies","hazard","harvest","return","danger",
+      "payment","recent","blocked","mark","home","glance","noisy","relief","short","sea","mixed",
+      "long","one","duplicate","pocket","already","unresolved","recheck","recovery","earlier","newer",
+      "outing","shift","active","stale","invalid","course","clearing","distant","relocated","objective","hidden","rest"]) {
+    const {m,pose,now,north,south}=openMargins();
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    pose.cellResolved=mode!=="unresolved";
+    const map=m.discovery.blocks,here=pose.objCellId>>>16;
+    map.last=mode==="mark"?now-100000:now-280000;
+    const f=m.discovery.frontier={block:here+1,x,y:y+192,best:192,start:now-50000,at:now-50000,
+      misses:[{block:here+2,at:now-140000},{block:here+258,at:now-50000}]};
+    const step={...south,x:pose.x+36,y:pose.y};
+    const ctx={intent:{mode:"explore"},quietSince:now-100000,survey:(since,unseen,avoid,stalled)=>{
+      assert.equal(unseen(here),false);
+      assert.equal(unseen(here+1),true);
+      if (stalled) return {step,block:mode==="already"?here:here+1,left:15};
+    }};
+    let lead,threats=[],clear=()=>true,options=[north,south];
+    if(mode==="cleared") north.emptySearch={passed:1,cleared:true};
+    if(mode==="lead") lead={key:"seen",x,y:y+500,d:500};
+    if(mode==="crossing") options.push({...north,objCellId:pose.objCellId+65536,y:8});
+    if(mode==="supplies") ctx.intent.mode="supply";
+    if(mode==="hazard") step.hazard=true;
+    if(mode==="harvest") ctx.intent.mode="hunt";
+    if(mode==="return") ctx.intent.returning=true;
+    if(mode==="danger") m.danger[tile(step)]=now+500;
+    if(mode==="payment") m.economy={productive:now-22000};
+    if(mode==="recent") m.metrics.lastXpMs=now-800;
+    if(mode==="blocked") f.misses[0].blocked=true;
+    if(mode==="home") m.sanctuary={at:now-1000};
+    if(mode==="glance") ctx.glance={at:now,distance:100,...north};
+    if(mode==="noisy") threats.push({...north,y:pose.y+100});
+    if(mode==="relief") north.relief=true;
+    if(mode==="short") ctx.quietSince=now-20000;
+    if(mode==="sea") clear=q=>q!==step;
+    if(mode==="mixed") step.crowded=true;
+    if(mode==="long") step.x+=24;
+    if(mode==="one") f.misses.pop();
+    if(mode==="duplicate") f.misses[0].block=f.misses[1].block;
+    if(mode==="pocket") ctx.pocket={at:now,x:x+30,y:y+25,cost:44};
+    if(mode==="recheck") north.emptySearch={cleared:true,rechecked:true};
+    if(mode==="recovery") m.recentDeaths=[now-2000];
+    if(mode==="earlier") f.misses[0].at=map.last-1;
+    if(mode==="newer") f.misses[0].at=now+1;
+    if(mode==="outing") m.discovery.outing={};
+    if(mode==="shift") f.misses[0].block=65535;
+    if(mode==="active") f.at=now;
+    if(mode==="stale") f.misses[0].at=now-1000000;
+    if(mode==="invalid") delete ctx.quietSince;
+    if(mode==="course") ctx.course={};
+    if(mode==="clearing") north.emptySearch={passed:1,cleared:false};
+    if(mode==="distant") f.misses[0].block=here+6;
+    if(mode==="relocated") m.sanctuary={at:now-90000};
+    if(mode==="objective") north.objective=true;
+    if(mode==="hidden") step.guid=2;
+    if(mode==="rest") step.relief=true;
+    const count=map.count;
+    const g=frontierChoice(north,options,m,pose,now,clear,lead,undefined,threats,ctx);
+    assert.equal(g.frontier?.ridgeSearch,["turn","cleared"].includes(mode)?15:undefined,mode);
+    if (mode==="crossing") assert.ok(g.frontier.crossing);
+    assert.equal(map.count,count,mode);
+  }
+});
+
+test("an ordinary stalled exploration walk can take a resident ridge path and still requires an observed crossing",()=>{
+  const {c,h,tick,now,memory:m,pose,step}=freeExplorer();
+  const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+  pose.cellResolved=true;
+  let calls=0;
+  h.s={terrainHeightAt:(u,v)=>{calls++;return 1+2*Math.max(0,Math.min(u-x-24,x+72-u,120-(v-y)));}};
+  c.detach();
+  c.now=m.elapsed=now-66000;
+  drivePlayer(c);
+  c.pack=()=>({free:16,kitUses:12});
+  const here=pose.objCellId>>>16;
+  m.strategy.plan={mode:"explore",start:now-80000,estimate:18000,bonus:2400,risk:0,reference:42000};
+  m.discovery.frontier={block:here+256,x:x+192,y,best:192,at:now-35000,start:now-45000,
+    misses:[{block:here+257,at:now-146000},{block:here+255,at:now-45000}]};
+  m.discovery.blocks.last=now-290000;
+  for(let i=60;i>0;i-=2) tick(now-i*1000);
+  const count=m.discovery.blocks.count;
+  step(now);
+  assert.equal(m.discovery.blocks.count,count);
+  assert.ok(c.goal?.frontier?.ridgeSearch>0);
+  const before={...m.discovery.blocks.words},entered=new Set();
+  let t=now,turns=0;
+  for(let n=0;n<12 && m.discovery.blocks.count===count;n++){
+    const g=c.goal;
+    if(g?.frontier?.ridgeSearch>=0) turns++;
+    assert.ok(g?.kind==="scout");
+    const [a,b]=worldXY(pose.objCellId,pose.x,pose.y);
+    const [u,v]=worldXY(g.objCellId,g.x,g.y);
+    const k=Math.ceil(Math.hypot(a-u,b-v)/7);
+    for(let j=1;j<=k;j++) {
+      const wx=a+(u-a)*j/k,wy=b+(v-b)*j/k, {lb,...p}=worldToOutdoorCell(wx,wy,h.s.terrainHeightAt(wx,wy));
+      Object.assign(pose,p,{objCellId:lb});
+      t+=1000;
+      const block=lb>>>16;
+      if (!(before[block>>>5]&1<<(block&31))) entered.add(block);
+      tick(t);
+      assert.equal(m.discovery.blocks.count,count+entered.size);
+    }
+    c.finish("success");
+    t+=500;
+    step(t);
+  }
+  assert.ok(turns>=2 && entered.size>0 && calls<14000);
+  c.detach();
 });
 
 test("two aligned timeouts can price the walk toward another nearby unknown block",async()=>{

@@ -646,7 +646,10 @@ export function encounters(c,onAttack) {
   // pursuit separate from the attack and from simultaneous pressure.
   function observeHealth() {
     if (!flight) return;
-    if (max!==flight.max || !(hp>=0 && hp<=max)) flight.mixed=true;
+    if (max!==flight.max || !(hp>=0 && hp<=max)) {
+      flight.mixed=true;
+      flight.unstable=true;
+    }
     else {
       if (hp<flight.previous) {
         flight.spent+=flight.previous-hp;
@@ -683,6 +686,17 @@ export function encounters(c,onAttack) {
       Math.abs(f.lossAt-f.hitAt)<=1000 && f.spent<=f.taken &&
       f.peakAt<=c.now && c.now-f.peakAt<=15000 && c.now-f.at<=30000 &&
       max===f.max && hp>0 && hp-f.peak<.35*max);
+  }
+  // During a crowded retreat, measure the character's own loss. A
+  // matching damage event confirms pressure without identifying a foe.
+  // Regeneration, a heal or a change of maximum breaks the comparison.
+  function rapidLoss() {
+    const f=flight;
+    return !!(f && !f.unstable && max>0 && max===f.max && f.hp<=max && hp>0 &&
+      f.spent===f.hp-hp && f.spent>=.25*max && c.now-f.at<=5000 &&
+      impact>f.at && impact<=c.now && c.now-impact<=1500 &&
+      f.lossAt>f.at && f.lossAt<=c.now && c.now-f.lossAt<=1500 &&
+      Math.abs(impact-f.lossAt)<=1000);
   }
   function pursuit() {
     const f=flight;
@@ -1112,7 +1126,7 @@ export function encounters(c,onAttack) {
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
     checking,secondLook,measuredSize,sizeReport,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
-    finishReserve,inexpensiveDefence,cheapWins,passingMargin,paidPeer,repeatThreat,
+    finishReserve,inexpensiveDefence,cheapWins,passingMargin,paidPeer,repeatThreat,rapidLoss,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }
