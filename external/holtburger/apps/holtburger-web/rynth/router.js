@@ -71,7 +71,7 @@ const SEAM_JUMP_M = 30; // world-frame jump vs last known pose >= this = telepor
 
 // World-frame (metres) from a full objCellId + landblock-local x,y — the ONE
 // copy now lives in nav_frame.js (C3 Stage-0 dedup).
-import { isEnvCellId, worldXY } from "./nav_frame.js";
+import { isEnvCellId, worldXY, worldToOutdoorCell } from "./nav_frame.js";
 import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
 
 // MoveToPosition stops at a cylinder with a 0.6 m margin. At the
@@ -81,6 +81,19 @@ import { portalSpaceActive, PORTAL_SPACE_MAX_HOLD_MS } from "./portal_gate.js";
 // past that margin.
 // Test the actual feet against the original waypoint on the intended floor.
 function moveToLeg(h,l,pose) {
+  // Only a checked outdoor corner needs sub-metre arrival. The client
+  // stops at a 0.6 m margin plus body radius (roughly 0.4 to 0.68 m).
+  // Aim through the turn and keep judging the original point with the
+  // actual feet. Keep both sides in world coordinates across seams.
+  if (l.streetCorner && l.localStep && !l.portal && !l.stitch && !l.doorway && !l.enterCell &&
+      pose?.objCellId && pose.cellResolved!==false && !isEnvCellId(pose.objCellId) && !isEnvCellId(l.lb)) {
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y),[u,v]=worldXY(l.lb,l.x,l.y);
+    const d=Math.hypot(u-x,v-y);
+    if (d>l.arriveM && d<=42) {
+      const p=worldToOutdoorCell(u+1.14*(u-x)/d,v+1.14*(v-y)/d,l.z);
+      return h.MoveToPosition(p.lb,p.x,p.y,p.z,d>4);
+    }
+  }
   const entering=l.enterCell && pose?.objCellId!==l.lb;
   if ((l.stair || l.localStep || entering) && !l.portal && isEnvCellId(l.lb) && isEnvCellId(pose?.objCellId) &&
       pose.objCellId>>>16===l.lb>>>16) {

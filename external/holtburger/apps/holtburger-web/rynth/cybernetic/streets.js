@@ -68,19 +68,20 @@ export async function blockWalls(wasm, block) {
   return walls;
 }
 
-// The whole 49,152 m world fits in one row even on the fine grid.
-const stride = 65536;
+// A row spans the whole world even at half-metre spacing.
+const stride = 131072;
 const key = (x, y) => x + stride * y;
 
 function obstacles(walls, grid, step) {
   const blocked = new Set();
-  const radius = step === 1 ? 1.35 : 3.2;
+  const radius = step<1 ? .75 : step===1 ? 1.35 : 3.2;
+  const reach=step<1 ? 2 : 1;
   for (const [[a, b], [c, d]] of walls) {
     const size = Math.max(1, Math.ceil(Math.hypot(c - a, d - b) / .5));
     for (let i = 0; i <= size; ++i) {
       const x = a + (c - a) * i / size, y = b + (d - b) * i / size;
       const u = grid(x), v = grid(y);
-      for (let j = u - 1; j <= u + 1; j++) for (let k = v - 1; k <= v + 1; k++)
+      for (let j = u - reach; j <= u + reach; j++) for (let k = v - reach; k <= v + reach; k++)
         if ((j * step - x) ** 2 + (k * step - y) ** 2 < radius ** 2) blocked.add(key(j, k));
     }
   }
@@ -151,7 +152,7 @@ export function streetPlan(walls, pose, target, terrain, doors, intermediate = f
 // A corner can leave the player inside the one-metre grid's clearance
 // margin. Test the actual cylinder from that pose to an unblocked cell.
 // For two non-intersecting segments the closest pair contains an endpoint.
-function clearDeparture(a,b,near) {
+function clearDeparture(a,b,near,radius=.5) {
   function distance2([x,y],[u,v],[s,t]) {
     const dx=s-u, dy=t-v;
     const f=Math.min(1,Math.max(0,((x-u)*dx+(y-v)*dy)/(dx*dx+dy*dy || 1)));
@@ -161,7 +162,8 @@ function clearDeparture(a,b,near) {
   for (const [p,q] of near) {
     // A server correction may already have left us within half a metre.
     // Never reduce the existing separation from that part of the wall.
-    const margin=Math.min(.5**2,distance2(a,p,q));
+    const margin=Math.min(radius**2,distance2(a,p,q));
+    if (radius>.5 && margin<.5**2) return false;
     if (!margin || distance2(b,p,q)<margin || distance2(p,a,b)<margin || distance2(q,a,b)<margin)
       return false;
   }
@@ -174,15 +176,15 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   const xy = n => [(n % stride) * step, Math.floor(n / stride) * step];
   const start = key(grid(x), grid(y)), end = key(grid(tx), grid(ty));
   const blocked = obstacles(solid,grid,step);
-  const fine = step === 1;
-  const pinned = fine && blocked.has(start) &&
+  const narrow=step<1, fine=step<=1;
+  const pinned = step===1 && blocked.has(start) &&
     [start-1,start+1,start-stride,start+stride].every(p=>blocked.has(p));
   // Leave the usual 14 m search margin beyond a possible 8 m backout.
   const margin = fine ? (pinned ? 22 : 14) : Infinity;
-  const left = Math.max(xs[0] * 192 / step,Math.min(x,tx)-margin);
-  const right = Math.min((xs[1]+1) * 192 / step,Math.max(x,tx)+margin);
-  const bottom = Math.max(ys[0] * 192 / step,Math.min(y,ty)-margin);
-  const top = Math.min((ys[1]+1) * 192 / step,Math.max(y,ty)+margin);
+  const left = Math.max(xs[0] * 192,Math.min(x,tx)-margin)/step;
+  const right = Math.min((xs[1]+1) * 192,Math.max(x,tx)+margin)/step;
+  const bottom = Math.max(ys[0] * 192,Math.min(y,ty)-margin)/step;
+  const top = Math.min((ys[1]+1) * 192,Math.max(y,ty)+margin)/step;
   // Removing endpoint clearance must never let a path pass through
   // the wall inside the same rounded tile. Check the actual segment.
   const exact = fine || blocked.has(start) || blocked.has(end);
@@ -206,7 +208,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
   function clear([a, b], [c, d]) {
     if (crossesSea(session,a,b,c,d) || exact && crossesWall(a,b,c-a,d-b,solid)) return false;
     if (pinned && a===x && b===y && Number.isInteger(c) && Number.isInteger(d) && departures.has(key(c,d))) return true;
-    const n = Math.ceil(Math.hypot(c - a, d - b));
+    const n = Math.ceil(Math.hypot(c - a, d - b)/Math.min(1,step));
     let u = grid(a), v = grid(b);
     for (let i = 1; i <= n; i++) {
       const j = grid(a + (c - a) * i / n), k = grid(b + (d - b) * i / n);
@@ -214,6 +216,7 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       u = j;
       v = k;
     }
+    if (narrow && !clearDeparture([a,b],[c,d],solid,.75)) return false;
     return !grade || grade(a,b,c,d);
   }
   if (clear([x, y], [tx, ty]) && !toll([x,y],[tx,ty])) return intermediate ? [target] : [];
@@ -248,7 +251,11 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
     const p = queue.pop();
     if (p === end) break;
     if (closed.has(p)) continue;
-    if (grade && closed.size>=512) return null;
+    if (narrow && closed.size>=12288) return null;
+    if (grade && closed.size>=512) {
+      if (intermediate && alternative!=null) break;
+      return null;
+    }
     closed.add(p);
     if (intermediate) {
       // Prefer staying close to the intended bearing, with a small
@@ -294,7 +301,9 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       if (!j && k === n) break; // caller owns the final doorway leg
       const wx = a + k * dx / n, wy = b + k * dy / n;
       const z = terrain?.(wx, wy);
-      legs.push({ ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z), arriveM: fine ? .55 : 1.2 });
+      legs.push({ ...worldToOutdoorCell(wx, wy, Number.isFinite(z) ? z : pose.z),
+        arriveM: narrow ? .24 : fine ? .55 : 1.2,
+        ...(narrow && {streetCorner:true,localStep:true}) });
     }
     i = j;
   }
@@ -304,6 +313,105 @@ function gridRoute(step,area,{ solid,gates },pose,target,terrain,intermediate,se
       { ...worldToOutdoorCell(a,b,Number.isFinite(z) ? z : pose.z), arriveM: target.arriveM });
   }
   return legs;
+}
+
+// Check the actual grade between grid points, including the first
+// and last fractions of a cell. An unloaded strip cannot approve a turn.
+function terrainGrade(height,steep) {
+  return (u,v,a,b)=>{
+    const dx=a-u, dy=b-v;
+    const d=Math.hypot(dx,dy);
+    // Grid rounding can miss a cliff edge or an unloaded strip.
+    const n=Math.ceil(d);
+    let z=height(u,v);
+    for (let i=1;i<=n;i++) {
+      const p=u+dx*i/n,q=v+dy*i/n,h=height(p,q);
+      if (steep(p,q) || !(Math.abs(h-z)<=1.13*d/n)) return false;
+      z=h;
+    }
+    return true;
+  };
+}
+
+// After circling on a distant approach, use a short, local search to
+// see around a slope. Only its first turn is a candidate. Never send
+// the remaining route to the walker or infer anything at the far end.
+export function ridgeStep(pose,lead,session,walls=[]) {
+  if (typeof session?.terrainHeightAt!=="function" || !pose?.objCellId ||
+      pose.cellResolved===false || isEnvCellId(pose.objCellId)) return;
+  const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
+  const dx=lead.x-x,dy=lead.y-y,d=Math.hypot(dx,dy);
+  if (!(d>144 && Number.isFinite(d))) return;
+  const height=(u,v)=>session.terrainHeightAt(u,v);
+  if (!(Math.abs(height(x,y)-pose.z)<1.5)) return;
+  const steep=steepTerrain(height);
+  let ridge=false;
+  for(let m=2;m<=54;m+=2) {
+    if(steep(x+dx*m/d,y+dy*m/d)){ridge=true;break;}
+  }
+  if(!ridge)return;
+  const tx=x+72*dx/d,ty=y+72*dy/d;
+  if(Math.min(tx,ty)<0 || Math.max(tx,ty)>=255*192)return;
+  const target=worldToOutdoorCell(tx,ty,height(tx,ty));
+  const grade=terrainGrade(height,steep);
+  const via=gridRoute(4,bounds(pose,target),doorWalls(walls),pose,target,height,true,session,grade);
+  if (!(via?.length>=2 && via.length<=7)) return;
+  let u=x,v=y,walk=0;
+  for(const leg of via) {
+    const a=worldX(leg.lb,leg.x),b=worldY(leg.lb,leg.y);
+    walk+=Math.hypot(a-u,b-v);
+    if (!(walk<=132) || crossesWall(u,v,a-u,b-v,walls)) return;
+    u=a;v=b;
+  }
+  if(d-Math.hypot(lead.x-u,lead.y-v)<36)return;
+  const head=via[0],a=worldX(head.lb,head.x),b=worldY(head.lb,head.y);
+  if (!(Math.hypot(a-x,b-y)>12)) return;
+  return {objCellId:head.lb,x:head.x,y:head.y,z:head.z,bearing:Math.atan2(b-y,a-x)};
+}
+
+// A street can pass through a second opening before the actual room.
+// The usual grid leaves a wide margin for distant walks. Here the
+// outside waypoint is fixed and each turn gets its own body check.
+export function courtWalk(walls,pose,target,inward,terrain,session) {
+  if (!inward?.doorway || !isEnvCellId(inward.lb) || !terrain ||
+      !pose?.objCellId || isEnvCellId(pose.objCellId) || pose.cellResolved===false ||
+      !target?.lb || isEnvCellId(target.lb) || target.portal || !walls?.length) return;
+  const area=bounds(pose,target);
+  const {x,y,tx,ty}=area;
+  const length=Math.hypot(tx-x,ty-y);
+  const ix=worldX(inward.lb,inward.x),iy=worldY(inward.lb,inward.y);
+  const frame=Math.hypot(tx-ix,ty-iy);
+  if (!(length>2.5 && length<=96 && frame>=1 && frame<=6 &&
+      Math.abs(inward.z-target.z)<=1 && Math.abs(terrain(x,y)-pose.z)<=1 &&
+      Math.abs(terrain(tx,ty)-target.z)<=1)) return;
+  // Use the bounds of this search with room for a clearance check.
+  // Include all leaves here. A measured door stays on its ordinary
+  // route and cannot be unlocked by finding space at the sides.
+  const left=Math.min(x,tx)-16,right=Math.max(x,tx)+16;
+  const low=Math.min(y,ty)-16,high=Math.max(y,ty)+16;
+  const near=[];
+  for(const w of walls) {
+    const [[a,b],[c,d]]=w;
+    if (Math.max(a,c)<left || Math.min(a,c)>right || Math.max(b,d)<low || Math.min(b,d)>high) continue;
+    if (near.length>=1024) return;
+    near.push(w);
+  }
+  if (!crossesWall(x,y,tx-x,ty-y,near)) return;
+  // Reach the outside first. Do not cut through the room to approach
+  // its own doorway from behind before the indoor route is checked.
+  const nx=(ty-iy)/frame,ny=(ix-tx)/frame;
+  near.push([[ix-nx,iy-ny],[ix+nx,iy+ny]]);
+  const via=gridRoute(.5,area,doorWalls(near),pose,target,terrain,false,session);
+  if (!(via?.length && via.length<=12)) return;
+  const grade=terrainGrade(terrain,steepTerrain(terrain));
+  let u=x,v=y,walk=0;
+  for (const leg of [...via,target]) {
+    const a=worldX(leg.lb,leg.x),b=worldY(leg.lb,leg.y);
+    walk+=Math.hypot(a-u,b-v);
+    if (walk>Math.min(120,length+60) || !grade(u,v,a,b)) return;
+    u=a; v=b;
+  }
+  return via;
 }
 
 // A portal can be in sight below a cliff. Only propose a short walk
@@ -327,19 +435,7 @@ export function entranceBend(pose,target,session,wallsAt) {
   const walls=wallsAt(pose);
   // Use only the coarse bounded search. No door activation, endpoint
   // relocation, fine-grid retry or intermediate contact leg.
-  const grade=(u,v,a,b)=>{
-    const dx=a-u, dy=b-v;
-    const d=Math.hypot(dx,dy);
-    // Grid rounding can miss a cliff edge or an unloaded strip.
-    const n=Math.ceil(d);
-    let z=height(u,v);
-    for (let i=1;i<=n;i++) {
-      const p=u+dx*i/n,q=v+dy*i/n,h=height(p,q);
-      if (steep(p,q) || !(Math.abs(h-z)<=1.13*d/n)) return false;
-      z=h;
-    }
-    return true;
-  };
+  const grade=terrainGrade(height,steep);
   const via=gridRoute(4,area,doorWalls(walls),pose,target,height,false,session,grade);
   if (!(via?.length && via.length<=6)) return;
   let u=x,v=y,walk=0;

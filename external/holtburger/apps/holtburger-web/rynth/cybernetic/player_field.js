@@ -1363,7 +1363,9 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
   // With no forward step, the fallback may walk back into the same
   // obstruction. Also consider a lateral step if even the best direction
   // ends on the recent path without a real advance. Never renew the clock.
-  if (circuit && (alternate!==choice || !choice && (lead.advanceTurn || twice)) && !detail?.crossing) {
+  const contour=circuit && !lead.inspect && !twice && first.kind==="scout" && !first.relief &&
+    !first.emptySearch && !first.departure && !first.streetStep && context.contour;
+  if (circuit && (alternate!==choice || !choice && (lead.advanceTurn || twice || contour)) && !detail?.crossing) {
     const [u,v]=choice ? position(choice) : [x,y];
     if (!choice || gap(u,v)>=lead.bestGap-18 &&
         track.some(p=>p.at>=since && p.at<=now && Math.hypot(u-p.xy[0],v-p.xy[1])<20)) {
@@ -1372,6 +1374,18 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       const from=choice || first;
       // Returning 50 metres along the same track can score as a large
       // gain even though the feet never passed the previous closest point.
+      // A clear side step can lead straight back to the same ridge.
+      // Prefer a screened first turn with a measured way past it.
+      let ridge;
+      if (contour) {
+        const q=contour(), point=q && !q.relief && !q.emptySearch && !q.departure &&
+          !q.streetStep && !q.frontier && permitted(q);
+        if (point && Math.hypot(point[0]-x,point[1]-y)<=40.01 && before-gap(...point)>=-36 &&
+            !(m.visits[tileOf(q)]>now-90000) && !onTrail(...point)) {
+          alternate=q;
+          ridge=true;
+        }
+      }
       const refine=!alternate && !lead.inspect && (approachTurn && detail?.gain<=12 || lead.advanceTurn || twice) &&
         from.kind==="scout" && !from.relief && !from.emptySearch && !from.departure && !from.streetStep &&
         offsetStep(from,false);
@@ -1381,6 +1395,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
         detail={entrance:lead.key,gain:Math.round(before-gap(...position(choice))),
           changed:choice!==first,retrace:true,circuit:true,...(lead.resumed && {resumed:true}),
           ...(twice && {loopStart:true}),
+          ...(ridge && {ridge:true}),
           ...(refine && {offset:true})};
       }
     }

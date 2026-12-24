@@ -779,7 +779,20 @@ export function portalVisits(c) {
         f.deaths===e.deaths && Number.isSafeInteger(f.deaths) && f.deaths>=0)) return 0;
     if (f.deaths && !(Number.isFinite(e.projectedLossMs) && e.projectedLossMs>0)) return 0;
     const loss=f.deaths ? f.deaths*e.projectedLossMs : 0;
-    return hourly(f.xp,e.ms+loss)*(1-1/Math.sqrt(f.paid))*Math.min(1,walk/REVIEW_MS);
+    const outside=hourly(f.xp,e.ms+loss);
+    const floor=outside*(1-1/Math.sqrt(f.paid));
+    // A return also commits time inside. Use a newer field comparison
+    // only after repeated clean trips last visited at a lower level.
+    // Even the best round trip must lose to the discounted field rate
+    // and the mean excluding all travel must still trail the field.
+    // Cap the stay at the approach time so a cheap walk stays cheap.
+    const s=m.expeditions?.[key], n=s?.history?.n;
+    const stay=Number.isSafeInteger(n) && n>=2 && n===s.returns && s.at<=e.closed-e.ms &&
+      s.level>0 && s.level<m.level && s.history.xp>0 &&
+      !s.withdrawals && !s.deaths && !s.dry && s.best>0 && s.best<floor &&
+      s.inside>0 && s.inside<=s.history.ms &&
+      hourly(s.history.xp,s.inside)<outside ? Math.min(walk,s.inside/n) : 0;
+    return floor*Math.min(1,(walk+stay)/REVIEW_MS);
   }
   function qualified(key,p,walk,quote,comparison,review) {
     const rec=m.portals[key], v=rec?.visit, attempt=m.places[key], death=m.deathSite;

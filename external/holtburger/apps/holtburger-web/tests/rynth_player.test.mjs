@@ -36026,3 +36026,242 @@ test("an immediate level withdrawal distinguishes recent injuries from the new e
     c.detach();
   }
 });
+
+test("a long walk back to consistently poorer fights competes with time spent inside",()=>{
+  for(const scale of [1,97]) for(const mode of ["old","short","first","local","current","overlap","improved",
+       "uneven","inside","uncertain","skipped","unrelated","mixed","rare","stale","expensive"]) {
+    const {c,key,now,memory:m,prior,visit,e,field,check}=returnAcrossField(scale);
+    const walk=mode==="short"?70000:mode==="local"?0:400000;
+    Object.assign(visit,{xp:20000*scale,paid:10,inside:400000,travel:200000,
+      duration:600000,at:now-1950000,level:m.level-(mode==="current"?0:1)});
+    prior.at=visit.at-visit.inside;
+    if(mode!=="first") for(const gap of [1200000,600000]) {
+      const older={...visit,at:visit.at-gap};
+      if(mode==="uneven") older.xp=(gap===600000?30000:10000)*scale;
+      if(mode==="inside") older.inside=220000;
+      older.travel=older.duration-older.inside;
+      assert.ok(rememberVisit(m.expeditions,key,{...prior,at:older.at-older.inside,visit:older},now));
+    }
+    if(mode==="improved") visit.xp=44000*scale;
+    if(mode==="overlap") e.closed=visit.at+e.ms-1;
+    if(mode==="uncertain") e.paid=field.paid=5;
+    if(mode==="skipped") e.skipped=1;
+    if(mode==="unrelated") field.xp++;
+    if(mode==="mixed") field.ms=e.ms/2;
+    if(mode==="rare") e.paid=field.paid=2;
+    if(mode==="stale") e.closed=now-REVIEW_MS;
+    if(mode==="expensive") e.deaths=field.deaths=3;
+    assert.equal(check(walk),mode!=="old",mode+" at scale "+scale);
+    c.detach();
+  }
+});
+
+test("a stalled search may try one ordinary scout step around a measured ridge",async()=>{
+  const {ridgeStep}=await import("../rynth/cybernetic/streets.js");
+  for(const mode of ["slope","upper","flat","missing","unknown","offset","wall","short","standing",
+      "recent","reject","contact","threat","other","walk","progress","unpriced","proven","moving"]) {
+    const {pose,c,memory:m,key,aim,observe,now,track,calls,events}=stableApproach(0);
+    const lead=aim();
+    assert.ok(lead.circuitSince>=now);
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    const level=(u,v)=>{
+      const d=x-u;
+      if(mode==="unknown" && d>=15 && d<=20)return;
+      const z=Math.max(0,28-7/12*d-7/12*Math.max(0,Math.min(d,48-d)-Math.abs(v-y)));
+      return 1+(mode==="flat"?0:mode==="upper"?28-z:z);
+    };
+    const session={terrainHeightAt:level};
+    pose.z=level(x,y);
+    if(mode==="standing") pose.cellResolved=false;
+    if(mode==="missing") delete session.terrainHeightAt;
+    if(mode==="offset")pose.z+=4;
+    if(mode==="short")lead.x=x-72;
+    const wall=[[[x-18,y-160],[x-18,y+160]]];
+    const get=()=>ridgeStep(pose,lead,session,mode==="wall"?wall:[]);
+    const head=get();
+    if(["flat","missing","unknown","offset","wall","short","standing"].includes(mode)) {
+      assert.equal(head,undefined,mode);
+      c.detach();
+      continue;
+    }
+    assert.ok(head,mode);
+    const [u,v]=worldXY(head.objCellId,head.x,head.y);
+    assert.ok(Math.abs(v-y)>4 && Math.hypot(u-x,v-y)<=40.01,mode);
+    assert.equal(head.guid,undefined);
+    assert.equal(head.portal,undefined);
+    const back={...pose,kind:"scout",bearing:0,x:pose.x+48};
+    const fresh={...pose,kind:"scout",x:pose.x-48};
+    const via={...head,kind:"scout"};
+    if(mode==="recent")m.visits[tile(via)]=c.now;
+    if(mode==="contact") via.contact=true;
+    if(mode==="other") lead.transfer=true;
+    if(mode==="unpriced")delete lead.circuitSince;
+    if(mode==="proven")lead.repeat=true;
+    if(mode==="moving")lead.continuing=true;
+    const choices=mode==="progress"?[fresh]:[back];
+    const path=mode==="walk"?track.slice(-3):track;
+    let asks=0;
+    const result=frontierChoice(back,choices,m,pose,c.now,q=>mode!=="reject"||q!==via,
+      lead,undefined,mode==="threat"?[{...via,y:via.y+10}]:[],
+      {track:path,session,contour:()=>{asks++;return via;}});
+    const yes=["slope","upper","proven"].includes(mode);
+    assert.equal(result===via,yes,mode);
+    assert.equal(!!result.frontier?.ridge,yes,mode);
+    if(["walk","other","unpriced","moving","progress"].includes(mode))assert.equal(asks,0,mode);
+    if(yes) {
+      assert.equal(asks,1);
+      assert.equal(result.frontier.entrance,key);
+      assert.equal(result.kind,"scout");
+      c.goal=result;
+      observe(33,160);
+      assert.equal(aim()?.circuitSince,undefined);
+      c.now=now+112000;
+      assert.equal(aim(),undefined);
+      assert.ok(events.some(e=>e.type==="entrance-search-end" && e.reason==="stalled"));
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a narrow street turn keeps the target outside until the next room check",async()=>{
+  const {courtWalk,streetPlan}=await import("../rynth/cybernetic/streets.js");
+  const {crossesWall}=await import("../rynth/cybernetic/terrain.js");
+  for(const mode of ["opening","sealed","thin","height","unmeasured","water","indoor","landing","plain","upstairs",
+      "missing","crowded","border"]) {
+    const block=mode==="border"?0xeabc0000:0x34120000;
+    const [x,y]=worldXY(block,0,0);
+    const pose={objCellId:block+3,x:16,y:60,z:4,cellResolved:true};
+    const target=worldToOutdoorCell(x+44,y+60,4);
+    const inside={lb:block+0x101,x:46.1,y:60,z:4,doorway:true};
+    const line=(a,b)=>[[x+30,y+a],[x+30,y+b]];
+    const half=mode==="thin" ? .45 : .95;
+    const walls=[line(-210,69.5-half),line(69.5+half,210)];
+    const height=u=>mode==="unmeasured" && u>x+24 && u<x+26?undefined:4;
+    const session={};
+    if(mode==="sealed")walls.push(line(68,71));
+    if(mode==="height")target.z+=4;
+    if(mode==="landing")pose.cellResolved=false;
+    if(mode==="indoor")pose.objCellId=block+0x102;
+    if(mode==="plain")delete inside.doorway;
+    if(mode==="upstairs")inside.z+=4;
+    if(mode==="missing")walls.length=0;
+    if(mode==="crowded")while(walls.length<=1024)walls.push(walls[0]);
+    if(mode==="water"){
+      const {rememberSeaBlock}=await import("../app/terrain_water.js");
+      rememberSeaBlock(session,block,Array(81).fill(18));
+    }
+    const before={...target};
+    const turns=courtWalk(walls,pose,target,inside,height,session);
+    const yes=mode==="opening" || mode==="border";
+    assert.equal(!!turns?.length,yes,mode);
+    assert.deepEqual(target,before);
+    if(!yes)continue;
+    assert.equal(streetPlan(walls,pose,target,height,[],false,session,inside),null);
+    assert.ok(turns.every(l=>l.localStep && l.streetCorner && !l.portal && !l.doorway && l.arriveM<=.25));
+    let a=pose.x,b=pose.y;
+    for(const p of [...turns,target]) {
+      assert.equal(crossesWall(x+a,y+b,p.x-a,p.y-b,walls),false);
+      if(a<30 && p.x>=30)assert.ok(Math.abs(b+(p.y-b)*(30-a)/(p.x-a)-69.5)<=.22);
+      a=p.x;b=p.y;
+    }
+    const moves=[],r=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:(...args)=>!!moves.push(args),
+      GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+    const active=turns[0];
+    r.follow([...turns,target]);
+    assert.ok(Math.hypot(active.x-moves[0][1],active.y-moves[0][2])>1);
+    Object.assign(pose,{x:active.x-.4,y:active.y,objCellId:active.lb});
+    r.tick();
+    assert.equal(r.leg,0);
+    pose.x=active.x;
+    r.tick();
+    assert.equal(r.leg,1);
+    assert.deepEqual(r.route.at(-1),target);
+    if (mode==="border") {
+      const seamPose={...pose,x:187,y:60,objCellId:block+59};
+      const corner={...active,...worldToOutdoorCell(x+191.5,y+60,4)};
+      const sent=[];
+      const next=new RynthRouter({TryGetPlayerPose:()=>seamPose,MoveToPosition:(...args)=>!!sent.push(args),
+        GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+      next.follow([corner,target]);
+      const [lb,u,v]=sent[0];
+      const [a,b]=worldXY(lb,u,v);
+      assert.equal(lb>>>16,(block>>>16)+256);
+      assert.ok(Math.abs(a-(x+192.64))<1e-5 && b===y+60);
+      assert.equal(next.leg,0);
+    }
+  }
+});
+
+test("a live entrance behind a narrow gap still requires a fresh room crossing",async t=>{
+  const old=globalThis.__hbSceneWasm;
+  t.after(()=>{if(old===undefined)delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
+  for (const mode of ["gate","alternate","blocked","floating","ledge","far shore","moved"]) {
+    const {c,h,step,now,pose,memory:m,visible,calls,events}=searchField(0);
+    const room=0x32120123,exit=0x3212ffff;
+    Object.assign(pose,{objCellId:0x32120001,x:10,y:10,z:1,cellResolved:true});
+    const actor={objCellId:room,x:64,y:10,z:1};
+    m.discovery.openings={};
+    m.portalFacts={};
+    visible(54);
+    h.TryGetObjectPosition=id=>id===81?{...actor}:undefined;
+    h.CanUseObject=()=>false;
+    h.TryGetObjectState=()=>12;
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:mode!=="floating"});
+    h.s={terrainHeightAt:(u,v)=>mode==="ledge" && u>9640?9:
+      mode==="far shore" && u>9628 && u<9631?undefined:1};
+    c.detach();
+    drivePlayer(c);
+    c.pack=()=>({free:16,kitUses:12});
+    const positions=[];
+    function wall(x,y,u,v) {
+      positions.push(x,y,0,u,v,0,u,v,2, x,y,0,u,v,2,x,y,2);
+    }
+    wall(32,-210,32,18.55);
+    wall(32,20.45,32,210);
+    if(mode==="alternate" || mode==="blocked")wall(32,16,260,16);
+    const openings=[exit,9655,3466,2.5,-1,0,0,3,1];
+    if(mode==="alternate")openings.push(exit,9655,3488,2.5,-1,0,0,3,1);
+    globalThis.__hbSceneWasm={
+      fetchEnvCellsInLandblock:async()=>[{cellId:room,cellOriginX:9664,cellOriginY:3466,cellOriginZ:1,
+        takePortalCellIds:()=>[exit],takePortalDoorways:()=>openings}],
+      fetch_landblock_objects:async ([b])=>b>>>16===0x3212?
+        [{isBuilding:true,modelId:1,x:0,y:0,z:1,qw:1,qx:0,qy:0,qz:0,free(){}}]:[],
+      fetchBuildingPlacement:async()=>({takePartMeshes:()=>[{positions,free(){}}],free(){}})
+    };
+    step(now);
+    await new Promise(resolve=>setImmediate(resolve));
+    step(now+600);
+    const path=c.bot.router.route, event=events.find(e=>e.type==="street-route" && e.court);
+    const valid=mode==="gate" || mode==="alternate" || mode==="moved";
+    assert.equal(!!event,valid,mode);
+    if(valid) {
+      assert.equal(event.alternate,mode==="alternate");
+      assert.ok(path.length>=2 && path.slice(0,-1).every(p=>p.streetCorner));
+      assert.equal(path.at(-1).y,mode==="alternate"?32:10);
+      assert.equal(c.goal.streetStep.y,path.at(-1).y);
+      assert.equal(c.goal.objCellId,room);
+      assert.equal(c.goal.guid,81);
+      assert.ok(path.every(p=>!p.portal && !p.doorway && !p.enterCell));
+      assert.equal(c.goal.inRoom,undefined);
+      // Only arrival at the actual street leg can resume room planning.
+      Object.assign(pose,c.goal.streetStep);
+      if(mode==="moved")actor.objCellId=room+1;
+      c.bot.router.state="DONE";
+      step(now+4800);
+      const inside=c.bot.router.route;
+      if(mode==="moved") {
+        assert.ok(!inside?.some(p=>p.doorway || p.portal));
+        assert.notEqual(c.goal?.guid,81);
+      } else {
+        assert.ok(inside.some(p=>p.doorway));
+        assert.equal(inside.at(-1).lb,room);
+        assert.equal(inside.at(-1).portal,true);
+        assert.equal(c.goal.streetStep,undefined);
+      }
+    }
+    assert.deepEqual(calls,[]);
+    assert.ok(!events.some(e=>e.type==="error" || e.type==="arrival"));
+    c.detach();
+  }
+});
