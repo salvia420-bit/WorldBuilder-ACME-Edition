@@ -245,10 +245,19 @@ function itemProperties(h,item,a) {
   // qualify it. Do not trade magic, crafted or modified equipment.
   const inert=item.itemType===128 && prop(16,"ItemUseable")===1 && !charges && !booster &&
     !boost && !kit && !item.validLocations && !prop(9,"ValidLocations");
-  const special=!!(props.dids?.Spell || props.dids?.[28] || props.ints?.RareId || props.ints?.[17] ||
-    props.ints?.ItemSpellcraft || props.ints?.[106] || props.ints?.ItemMaxMana || props.ints?.[108] ||
+  const marked=!!(props.dids?.Spell || props.dids?.[28] || props.ints?.RareId || props.ints?.[17] ||
     props.ints?.NumTimesTinkered || props.ints?.[171] || props.strings?.TinkerName || props.strings?.[39] ||
     props.strings?.CraftsmanName || props.strings?.[25] || props.strings?.ScribeName || props.strings?.[8]);
+  const special=marked || !!(props.ints?.ItemSpellcraft || props.ints?.[106] ||
+    props.ints?.ItemMaxMana || props.ints?.[108]);
+  const validLocations=item.validLocations || prop(9,"ValidLocations");
+  // An enchantment on wearable loot need not prevent carrying it.
+  // Its protection against sale or an automatic swap stays intact.
+  const passive=!marked && validLocations>0 && Array.isArray(a.spellBook) && a.spellBook.length>0;
+  const conflict=portableKinds.includes(item.itemType) &&
+    (a.wcid!=null && a.wcid!==item.wcid || !agrees(props.ints,"ItemType",1,item.itemType) ||
+      item.value!=null && !agrees(props.ints,"Value",19,item.value) ||
+      item.stackSize===1 && !agrees(props.ints,"StackSize",12,1));
   // A healer's boost is a skill modifier. Use the disclosed vital and
   // the remaining charges, even if the object also carries a food flag.
   // Keep the ordinary healer default on clients that omit the vital.
@@ -265,7 +274,7 @@ function itemProperties(h,item,a) {
   return { ...item, flags, protectedItem, role, boost, charges, targetedKit:!!role && kit>0,
     ...(role && kit>0 && {multiplier:kit}),
     ...(inert && {inert:true}),...(special && {special:true}),
-    validLocations:item.validLocations || prop(9,"ValidLocations"),
+    validLocations,...(passive && {passive:true}),...(conflict && {conflict:true}),
     requirements:wieldRequirements(prop), armor:prop(28,"ArmorLevel"),
     ...(Number.isFinite(conversion) && {conversion}),
     ...(lesson && {lesson,studyOnly:!restricted && !!a.spellBook?.length}),
@@ -346,6 +355,7 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSuppl
   const plan=!flagged && free>16 && portableKinds.includes(type) && exposure(items,preference);
   const value=plan && h.TryGetObjectIntProperty(guid,19);
   const valuable=expensive(value,plan);
+  const check=plan && preference?.measure?.(guid,value,valuable);
   if (!flagged && !valuable && ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
   const same=items.filter(i=>i.wcid===wcid);
   if (type===64) {
@@ -369,7 +379,7 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSuppl
         !agrees(p,"EncumbranceVal",5,h.TryGetObjectIntProperty(guid,5) ?? row.weight)) return "skip";
     const stackSize=h.TryGetObjectIntProperty(guid,12) ?? 1;
     const maxStackSize=h.TryGetObjectIntProperty(guid,11) ?? 1;
-    if (portableFind(h,{...row,value,stackSize,maxStackSize},items,known,plan)) return "pickup";
+    if (portableFind(h,{...row,value,stackSize,maxStackSize},items,known,plan,check)) return "pickup";
   }
   if (gear) {
     if (type===1 && free>16 && lightEnough(h,row.weight) && addsCoverage(row,items,known,stats))
@@ -403,7 +413,7 @@ export function balance(h, items, currency) {
 // is never sale authority. Keep the last copy and all usable supplies.
 export function spareItems(items,known,loot,preference) {
   const reserve=portableReserve(items,known,preference);
-  const keep=other=>other && !other.protectedItem && !other.special && !other.role && !other.lesson &&
+  const keep=other=>other && !other.conflict && !other.protectedItem && !other.special && !other.role && !other.lesson &&
     !other.attuned && !other.bonded && !other.requiresBackpackSlot && !other.itemsCapacity &&
     !other.containersCapacity && !(other.maxStackSize>1);
   return items.filter(item=>{

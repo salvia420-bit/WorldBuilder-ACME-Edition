@@ -3,6 +3,7 @@ import { portalView } from "./player_portals.js";
 import { transferBook } from "./player_transfers.js";
 import { familiarBudget, surveyBudget } from "./player_strategy.js";
 import { distance, tile } from "./planner.js";
+import { closesOn } from "./player_field.js";
 import { expeditionBook, searchCost } from "./player_expeditions.js";
 import { hourly, REVIEW_MS, walkingCost } from "./player_economy.js";
 
@@ -26,7 +27,7 @@ export function portalVisits(c) {
   const m=c.memory;
   const expeditions=expeditionBook(c);
   const transfers=transferBook(c,outdoorLanding,slowProgress);
-  let trip, local, since, lead, withdrawal, doorway, buckets=[];
+  let trip, local, since, lead, withdrawal, doorway, interrupted, buckets=[];
   // A successful crossing can open onto unsafe ground. Keep a single
   // short observation, separate from the price of the room behind us.
   let landing;
@@ -390,6 +391,7 @@ export function portalVisits(c) {
       doorway.prior : alternative(g?.key), search=lead;
     doorway=undefined;
     lead=undefined;
+    interrupted=undefined;
     outside();
     if (trip) {
       if (!trip.seen || trip.exit || !cell || isEnvCellId(cell)) return finish("interrupted");
@@ -418,6 +420,7 @@ export function portalVisits(c) {
         {approachXp:search.earned,approachPaid:search.paid})});
   }
   function observe(pose,hp,stamina,quiet,withdrawing=false,defender,visible) {
+    if (interrupted && (!outdoors(pose) || c.now>=interrupted.deadline)) interrupted=undefined;
     if (landing) nearLanding(pose,false,withdrawing && !quiet);
     transfers.follow(pose,hp);
     if (!trip) {
@@ -508,7 +511,9 @@ export function portalVisits(c) {
       landing=undefined;
     }
     transfers.caution(death);
+    interrupted=death ? undefined : interruptedWalk();
     if (lead) endSearch("danger",foe);
+    if (interrupted) interrupted.delay=m.cooldown["seek:"+interrupted.key];
     m.cooldown.surveyPortal=c.now+120000;
     if (trip) {
       delete trip.recheck;
@@ -1009,7 +1014,7 @@ export function portalVisits(c) {
     lead=undefined;
   }
   // A changed viewpoint or missing fact says nothing about the landing.
-  function accessStop(key,rec,p,a,view) {
+  function accessStop(key,rec,p,a,view,continuation) {
     if (!p) return "opening";
     if (!view) return "viewpoint";
     if (m.danger[tile(view)]>c.now || m.danger[tile(p)]>c.now) return "danger";
@@ -1017,13 +1022,15 @@ export function portalVisits(c) {
     if (key!=="portal:"+a.wcid+":"+tile(p) || rec && rec.wcid!==a.wcid) return "match";
     if (!rec && p.at!=null && !(p.at<=c.now && c.now-p.at<86400000)) return "age";
     if (!(a.at<=c.now && c.now-a.at<=86400000)) return "age";
-    if (m.cooldown[key]>c.now || m.cooldown["seek:"+key]>c.now) return "cooldown";
+    const delay=m.cooldown["seek:"+key];
+    if (m.cooldown[key]>c.now || delay>c.now &&
+        !(continuation?.key===key && continuation.delay===delay)) return "cooldown";
     if (p.min>m.level || p.max>0 && p.max<m.level || !c.portalBook.allows(key)) return "access";
   }
-  function bearing(key,pose,track,eligible,review) {
+  function bearing(key,pose,track,eligible,review,continuation=lead) {
     const rec=m.portals[key], p=rec?.from || m.discovery.openings?.[key], a=m.portalFacts?.[key];
     const view=portalView(p);
-    const stop=accessStop(key,rec,p,a,view);
+    const stop=accessStop(key,rec,p,a,view,continuation);
     if (stop) {
       if (review) review.stop=stop;
       return;
@@ -1049,6 +1056,15 @@ export function portalVisits(c) {
     const route=rec && !paid ? transfer(key,p,walk) : undefined;
     if (rec ? !route && !paid : !eligible?.(key,p)) return;
     const [x,y]=worldXY(view.objCellId,view.x,view.y);
+    // Recheck the line after each turn. Leave two scouting strides
+    // between the old retreat point and the route, including its start.
+    if (continuation?.key===key && continuation.retreatPoint) {
+      const [px,py]=worldXY(pose.objCellId,pose.x,pose.y);
+      const {x:fx,y:fy}=continuation.retreatPoint, clearance=2*54;
+      if (review) review.stop="withdrawal";
+      if (!(Math.hypot(fx-px,fy-py)>clearance) ||
+          closesOn(x-px,y-py,fx-px,fy-py,clearance)) return;
+    }
     if (route) return {key,x,y,d,repeat:true,transfer:route,walk,...(allowance && {allowance})};
     if (allowance) {
       const similar=m.transfers && resemblance(key,p,walk,allowance);
@@ -1063,6 +1079,33 @@ export function portalVisits(c) {
     return {key,x,y,d,repeat:!!rec,...(quote && {value:Math.round(returnValue(quote)),walk,
       ...(quote.advancedMs && {advancedMs:quote.advancedMs}),
       ...(quote.searchMs && {searchMs:quote.searchMs,searchCredit:quote.searchCredit})})};
+  }
+  // A retreat still ends the walk immediately. Keep one opportunity
+  // to approach from a different side within the original time budget.
+  // The remembered point is our own last position under pressure.
+  function interruptedWalk() {
+    const pose=c.bot.host.snap?.pose;
+    if (!lead?.opening || lead.delay || lead.similar || lead.checks || lead.turnPenalty ||
+        lead.closest<=144 || lead.initial-lead.closest<144 || staleLead() ||
+        m.vitae!==0 || c.lastPenalty!==0 || !outdoors(pose) || pose.cellResolved!==true ||
+        m.cooldown.examineArea!==lead.start+lead.budget ||
+        m.cooldown["seek:"+lead.key]>c.now) return;
+    const [x,y]=worldXY(pose.objCellId,pose.x,pose.y);
+    return {key:lead.key,opening:lead.opening,appraised:lead.appraised,initial:lead.initial,
+      deadline:lead.start+lead.budget,at:c.now,paid:m.encounters?.paid,level:m.level,retreatPoint:{x,y}};
+  }
+  function differentApproach(pose,track,eligible) {
+    const a=interrupted;
+    if (!a || c.now<=a.at || c.now>=a.deadline || !a.delay || !eligible || m.pending || m.recoveringSince!=null ||
+        pose.cellResolved!==true || m.vitae!==0 || c.lastPenalty!==0 || m.level!==a.level ||
+        m.cooldown.examineArea!==a.deadline || m.cooldown["seek:"+a.key]!==a.delay ||
+        m.discovery.openings?.[a.key]!==a.opening || m.portalFacts?.[a.key]?.at!==a.appraised ||
+        m.portals[a.key] || m.portalDenials?.[a.key] || m.danger[tile(pose)]>c.now ||
+        m.encounters?.paid!==a.paid || !(c.pack?.().kitUses>=12) || !c.clearForReturnTurn?.()) return;
+    const r=bearing(a.key,pose,track,eligible,undefined,a);
+    const left=a.deadline-c.now;
+    if (!r || r.similar || r.d<=144 || r.d>a.initial-144 || !(1.3*r.d*walkingCost(track,c.now)<left)) return;
+    return {...r,resumed:true,delay:a.delay,retreatPoint:a.retreatPoint,left};
   }
   // A witnessed return earns priority over another optional stop only
   // while the same entrance still pays for the remaining walk. Asking
@@ -1367,13 +1410,16 @@ export function portalVisits(c) {
       if (r.inspect && best && !best.inspect) continue;
       if (!r.inspect && best?.inspect || rank>score) {best=r;score=rank;}
     }
+    if (!best && !committedField) best=differentApproach(pose,track,eligible);
     if (!best) return;
-    const shared=commonWalk(options,best,score);
+    interrupted=undefined;
+    const shared=!best.resumed && commonWalk(options,best,score);
     if (shared) best=shared.r;
-    const budget=best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
+    const budget=best.left || best.allowance || Math.min(REVIEW_MS,Math.max(600000,Math.ceil(1.3*(best.walk || 0))));
     const rec=m.portals[best.key];
     lead={key:best.key,repeat:best.repeat,start:c.now,best:best.d,closest:best.d,at:c.now,budget,
       initial:best.d,defending:0,combatMs:0,
+      ...(best.resumed && {delay:best.delay,retreatPoint:best.retreatPoint}),
       ...(!best.repeat && !best.allowance && best.d>144 &&
         {opening:db.openings[best.key],appraised:m.portalFacts[best.key].at,scoutMs:0}),
       ...(best.allowance && {fieldSurvey:true,penalty:c.lastPenalty}),
@@ -1402,10 +1448,11 @@ export function portalVisits(c) {
       lead.observed={objCellId:p.objCellId,x:p.x,y:p.y,z:p.z};
       lead.marker=m.portalFacts[best.key].advertised;
     }
-    if (distant) m.cooldown.examineArea=c.now+600000;
+    if (distant && !best.resumed) m.cooldown.examineArea=c.now+600000;
     c.emit("entrance-search",{distance:Math.round(best.d),repeat:best.repeat,
+      ...(best.resumed && {resumed:true,budget}),
       ...(shared ? {choices:shared.choices,sharedMetres:shared.sharedMetres} :
-        !best.inspect && prior!==best.key && {avoidedDelay:true}),
+        !best.inspect && !best.resumed && prior!==best.key && {avoidedDelay:true}),
       ...(best.similar && {similar:best.similar}),
       ...(best.searchMs && {searchMs:best.searchMs,searchCredit:best.searchCredit}),
       ...(c.lastPenalty>5 && {residual:c.lastPenalty}),

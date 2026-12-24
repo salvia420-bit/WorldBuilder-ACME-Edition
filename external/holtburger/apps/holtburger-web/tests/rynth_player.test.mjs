@@ -34845,3 +34845,175 @@ test("the highest item personally worn still counts while packed and the best re
   assert.deepEqual(spareItems(sale,known,loot,preference),[]);
   assert.deepEqual([...portableReserve(sale,known,preference)],[32]);
 });
+
+function recoveredHeading(mode) {
+  const f=searchField(0,1100),{h,pose,c,now,key,record,events,calls,memory:m}=f;
+  const v=c.voyages,eligible=c.interactions.model.eligibleOpening;
+  pose.cellResolved=true;
+  f.step(now);
+  assert.equal(c.goal?.frontier?.entrance,key,mode);
+  const moved=mode==="short" ? 45 : 350;
+  const here={...testOpeningOffset(pose,moved),cellResolved:true};
+  c.now=now+65000;
+  Object.assign(pose,here);
+  v.observe(here,1,1,true);
+  if (mode==="contact") v.checkOpening({...record,kind:"portal",guid:87,wcid:371,at:c.now,distance:18},key,"company");
+  v.caution(mode==="death");
+  const lock=m.cooldown["seek:"+key];
+  assert.equal(lock,c.now+900000);
+  const [x,y]=worldXY(here.objCellId,here.x,here.y);
+  const p=worldToOutdoorCell(x-(mode==="behind"?175:mode==="reverse"?-175:0),
+    y+(mode==="behind" || mode==="reverse"?0:mode==="near"?36:175),1);
+  const side={objCellId:p.lb,x:p.x,y:p.y,z:1,cellResolved:mode!=="unresolved"};
+  const at=now+(mode==="late"?590000:mode==="early"?184999:200000);
+  Object.assign(pose,side);
+  c.now=at;
+  v.observe(side,1,1,true);
+  if (mode==="new danger") v.caution();
+  if (mode==="replacement") m.discovery.openings[key]={...record};
+  if (mode==="changed") m.portalFacts[key].at=at;
+  if (mode==="inactive") record.inactiveAt=at;
+  if (mode==="quest") m.portalDenials={[key]:{at}};
+  if (mode==="unsafe") m.danger[tile(record)]=at+15000;
+  if (mode==="supplies") c.pack=()=>({kitUses:11});
+  if (mode==="paid") m.encounters.paid++;
+  if (mode==="price") m.cooldown["seek:"+key]++;
+  if (mode==="busy") m.pending={kind:"study"};
+  if (mode==="guarded") c.clearForReturnTurn=()=>false;
+  if (mode==="penalty") c.lastPenalty=m.vitae=2;
+  if (mode==="transfer") v.arrived(undefined,side.objCellId);
+  const track=mode==="no pace"?[]:Array.from({length:9},(_,i)=>({at:at-20000+i*2500,
+    xy:[x,y+175-(8-i)*(mode==="slow"?2:15)]}));
+  const choose=()=>v.direction(side,track,eligible,mode==="recovering",mode==="committed");
+  return {c,v,events,calls,m,key,now,at,side,here,lock,choose};
+}
+
+test("a long discovery walk can resume once on a clear different line after withdrawal",()=>{
+  for (const mode of ["side","behind","redirect","short","contact","death","reverse","near","no pace","slow",
+      "transfer","early","late","new danger","replacement","changed","inactive","quest","unsafe",
+      "supplies","paid","price","busy","guarded","penalty","recovering","committed","unresolved"]) {
+    const {c,v,events,calls,m,key,now,at,side,here,lock,choose}=recoveredHeading(mode);
+    const result=choose();
+    const resume=events.filter(e=>e.type==="entrance-search" && e.resumed);
+    const yes=["side","behind","redirect"].includes(mode);
+    assert.equal(result?.key,yes?key:undefined,mode);
+    assert.equal(resume.length,Number(yes),mode);
+    assert.equal(m.cooldown["seek:"+key],lock+Number(mode==="price"),mode);
+    assert.equal(m.cooldown.examineArea,now+600000,mode);
+    if (yes) {
+      assert.equal(resume[0].budget,400000);
+      assert.equal(choose()?.key,key);
+      if (mode==="redirect") {
+        c.now+=2000;
+        Object.assign(side,testOpeningOffset(here,-160));
+        assert.equal(choose(),undefined);
+        assert.equal(events.at(-1).review?.stop,"withdrawal");
+      } else if (mode==="side") {
+        v.caution();
+        c.now=at+121000;
+        assert.equal(choose(),undefined);
+      } else {
+        for(let i=1;i<6;i++) {
+          c.now=at+i*70000;
+          v.observe(testOpeningOffset(side,30*i),1,1,true);
+        }
+        c.now=now+600001;
+        assert.equal(v.searchKey(),undefined);
+      }
+    }
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("passive enchanted finds can cover used equipment without entering the ordinary sale pool",async()=>{
+  const {lossStudy,portableReserve}=await import("../rynth/cybernetic/player_reserve.js");
+  const {ordinaryDrop,spareItems,inspectItem}=await import("../rynth/cybernetic/player_policy.js");
+  const {c,before}=personalLoss();
+  const loss=lossStudy(c),worn={...before[0],itemType:2};
+  let pairs=0;
+  function check(mode) {
+    const spare={...before[1],guid:++pairs+41,wcid:worn.wcid,itemType:2,validLocations:2,armor:14};
+    const {guid,wcid,value}=spare;
+    const reply={guid,wcid,spellBook:[52],identifySuccess:true,properties:{ints:{ItemMaxMana:40,ArmorLevel:14,ValidLocations:2}}};
+    const props=reply.properties;
+    if(mode==="price") props.ints.Value=value-1;
+    if(mode==="id") reply.wcid++;
+    if(mode==="rare") props.ints[17]=12;
+    if(mode==="altered") props.ints.NumTimesTinkered=1;
+    if(mode==="scribe") props.strings={ScribeName:"Someone"};
+    if(mode==="use") props.dids={Spell:5};
+    if(mode==="spell only") delete props.ints.ItemMaxMana;
+    if(mode==="mystery") delete reply.spellBook;
+    if(mode==="location") props.ints.ValidLocations=spare.validLocations=0;
+    if(mode==="charge") props.ints.Structure=1;
+    if(mode==="bound") props.ints.Bonded=1;
+    const h={TryGetObjectWcid:()=>wcid,TryGetObjectDescFlags:()=>0,
+      TryGetObjectIntProperty:(_,k)=>({1:2,5:5,19:value,9:spare.validLocations})[k],
+      TryGetEncumbrance:()=>1300,TryGetBurden:()=>40,TryGetObjectAppraisal:()=>reply};
+    const known=new Map([[worn.guid,{...worn,armor:20}]]);
+    const row=inspectItem(h,spare);
+    const take=()=>ordinaryDrop(h,guid,[worn],known,{},25,undefined,undefined,loss.policy());
+    const ok=["passive","spell only"].includes(mode);
+    assert.equal(take(),ok?"pickup":"skip",mode);
+    assert.equal(take(),ok?"pickup":"skip",mode);
+    known.set(guid,row);
+    assert.equal(portableReserve([worn,spare],known,loss.policy()).has(guid),ok,mode);
+    assert.deepEqual(spareItems([worn,spare],known,new Set([guid]),loss.policy()),[],mode);
+  }
+  for(const mode of ["passive","spell only","rare","altered","scribe","use","charge","id","price","location","bound","mystery"]) check(mode);
+  assert.deepEqual(loss.screening(),{seen:12,priced:12,highest:400,above:12,eligible:2,light:2,chosen:2});
+  assert.equal(loss.screening(),undefined);
+  assert.equal(c.memory.lossStudy,undefined);
+});
+
+test("an ongoing short fight uses an idle appraisal slot to check the actual opponent once",()=>{
+  for (const mode of ["first","limited","refusal","identified","low","high","mixed","tired","injured","recent",
+      "variable","busy","unlocked","second","same class","recheck cooling","no reply","different","pressure"]) {
+    const actor={name:"Other",wcid:914,itemType:16,flags:16,distance:12};
+    const rows={82:actor},f=scene(rows),{c,h,tick,ids,events,combat,memory:m}=f;
+    const now=1000000,second=["second","recheck cooling","no reply","different"].includes(mode);
+    const level=mode==="low"?5:mode==="high"?38:26;
+    m.types[914]={level,at:now-3000,variable:mode==="variable"};
+    combat.mode=2;
+    h.GetCurrentCombatMode=()=>2;
+    h.TryGetVitae=()=>1;
+    h.snap.pose.cellResolved=true;
+    if (second) {
+      actor.distance=36; tick(now);
+      assert.deepEqual(ids,[82],mode);
+      h.TryGetObjectAppraisal=guid=>({guid,identifySuccess:false});
+      if (mode!=="no reply") c.encounters.event({kind:K.OBJECT_APPRAISED,u32:82});
+      for(let dt=500;dt<=4000;dt+=500) tick(now+dt);
+      actor.distance=12;
+      if (mode==="different") {delete rows[82]; rows[83]=actor;}
+      if (mode==="recheck cooling") m.encounters.rechecks={sent:1,samples:0,readings:0,last:now+4000};
+    }
+    if (mode==="unlocked") actor.distance=7;
+    if (mode==="identified") actor.level=26;
+    if (mode==="tired") c.stats.vitals[3].current=38;
+    if (mode==="injured") c.stats.vitals[1].current=60;
+    if (mode==="recent") m.recentDeaths=[now-3000];
+    if (mode==="busy") m.pending={kind:"heal"};
+    if (mode==="mixed" || mode==="same class")
+      rows[87]={...actor,wcid:mode==="mixed"?915:914,level:30,distance:14};
+    if (mode==="pressure") combat.attacker=87;
+    if (mode==="refusal") h.RequestId=guid=>{ids.push(guid);return false;};
+    if (mode!=="unlocked") combat.locked=mode==="different"?83:82;
+    const at=now+(second?4500:0);
+    tick(at);
+    const fixed=ids.length;
+    for(let dt=500;dt<=5500;dt+=500) {
+      tick(at+dt);
+      if(dt===1000 && mode==="first") actor.level=26;
+    }
+    const yes=["first","limited","refusal","second"].includes(mode);
+    assert.equal(ids.length-fixed,Number(yes),mode);
+    if (yes) assert.equal(ids.at(-1),82);
+    const lock=events.find(e=>e.type==="field-lock");
+    if (yes) assert.equal(lock.level,undefined);
+    if (mode==="first") assert.equal(c.measured(82),26);
+    if (mode==="second") assert.equal(m.encounters.rechecks.sent,1);
+    c.detach();
+  }
+});

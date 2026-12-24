@@ -1087,6 +1087,27 @@ export function drivePlayer(c) {
       recheckField(pose,outdoorFoes);
       lookBeyond(pose,outdoorFoes);
     }
+    // A short fight may end before the long-exchange appraisal.
+    // Use only an idle request on the already locked individual.
+    // An earlier limited reply still needs a continuous sighting
+    // and the same adaptive recheck allowance as a passing enquiry.
+    if (fight && combat.locked===fight.guid && !fight.rechecked && !fight.probe &&
+        c.now>fight.start && c.now-fight.start<12000 && c.now>=assess && !m.pending &&
+        !escape && !rest && !shop && !busyLoot() && !practice.busy() && !armor.busy() &&
+        m.lossAt==null && m.recoveringSince==null && !m.recentDeaths?.some(t=>c.now-t<120000) &&
+        !c.lastPenalty && m.vitae===0 && hp()>=.8 && stam()>=.55) {
+      const p=live.find(q=>q.guid===fight.guid && q.wcid===fight.wcid && q.estimate && !q.level);
+      if (p && p.distance<=24 && !p.avoid && !company(p) &&
+          p.estimate>=.8*m.level && p.estimate<=1.2*m.level &&
+          (!combat.underAttack() || combat.recentAttacker(h.TryGetObjectName(p.guid)))) {
+        const key=idKey(p), repeat=study.secondLook(p,requested.get(key));
+        const delay=repeat?5000:60000;
+        if (due(p.guid,key,delay)) {
+          fight.rechecked=true;
+          if (request(p.guid,key,delay,repeat)) distant.delete(p.guid);
+        }
+      }
+    }
     const here=tile(pose);
     if (!m.visits[here]) m.metrics.discoveries++;
     m.visits[here]=c.now+1;
@@ -1128,9 +1149,11 @@ export function drivePlayer(c) {
       const sizes=study.sizeReport();
       const arms=weapons.summary(items,known);
       const risk=losses.policy(), reserve=portableReserve(items,known,risk), target=exposure(items,risk);
+      const screening=losses.screening();
       emit("survey",{...survey,appraised:known.size,carried:items.length,
         ...(arms && {arms}),
         ...(reserve.size && {valuables:reserve.size}),
+        ...(screening && {valuableFinds:screening}),
         ...(target && {itemLoss:{observations:risk.samples || 0,comparisons:risk.comparisons || 0,
           reference:target.highest,marginBps:target.margin,target:target.limit,held:reserve.size}}),
         ...(sizes && {sizes}),

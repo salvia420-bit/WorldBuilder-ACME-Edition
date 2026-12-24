@@ -15,11 +15,12 @@ export function exposure(items,preference) {
 }
 export const expensive=(value,plan)=>Number.isSafeInteger(value) && value<=0x7fffffff &&
   !!plan && (value-plan.highest)*10000>plan.highest*plan.margin;
+const ordinary=r=>!r.conflict && !r.restricted && (!(r.special || r.protectedItem) || r.passive);
 function portable(i,r,plan) {
   return !!(r && r.guid===i.guid && r.wcid===i.wcid && i.guid && i.wcid && i.itemType===r.itemType &&
     portableKinds.includes(i.itemType) && !i.equipMask && !i.bonded && !i.attuned &&
     !i.requiresBackpackSlot && !i.itemsCapacity && !i.containersCapacity &&
-    i.stackSize===1 && !(i.maxStackSize>1) && r.flags!=null && !r.restricted && !r.special &&
+    i.stackSize===1 && !(i.maxStackSize>1) && r.flags!=null && ordinary(r) &&
     (r.value==null || r.value===i.value) && (r.stackSize==null || r.stackSize===1) && !(r.maxStackSize>1) &&
     !r.lesson && !r.role && !r.charges && !r.boost && Number.isSafeInteger(r.weight) &&
     r.weight>=0 && expensive(i.value,plan));
@@ -42,9 +43,12 @@ export function portableReserve(items,known,preference) {
   }
   return keep;
 }
-export function portableFind(h,row,items,known,plan) {
-  if (!portable(row,row,plan) || !lightEnough(h,row.weight) ||
+export function portableFind(h,row,items,known,plan,check) {
+  if (!portable(row,row,plan)) return false;
+  if (check) check.eligible=true;
+  if (!lightEnough(h,row.weight) ||
       !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
+  if (check) check.light=true;
   let held=0, same=0;
   for (const i of items) {
     // A previous purchase or pickup may still await appraisal. Reserve
@@ -56,6 +60,7 @@ export function portableFind(h,row,items,known,plan) {
     if (i.wcid===row.wcid || ++held>=plan.limit) return false;
     if (i.itemType===row.itemType && ++same>1) return false;
   }
+  if (check) check.chosen=true;
   return true;
 }
 
@@ -122,7 +127,7 @@ function evidence(i,r) {
     !(i.maxStackSize>1) && !i.attuned && !i.bonded && !i.requiresBackpackSlot &&
     !i.itemsCapacity && !i.containersCapacity && (portableKinds.includes(i.itemType) || i.equipMask) &&
     r?.guid===i.guid && r.wcid===i.wcid && r.itemType===i.itemType && r.flags!=null &&
-    (r.value==null || r.value===i.value) && !r.restricted && !r.charges && !r.boost && !r.role && !r.lesson;
+    (r.value==null || r.value===i.value) && ordinary(r) && !r.charges && !r.boost && !r.role && !r.lesson;
 }
 const changing=p=>p && ["buy","sell","give","merge","take","pickup","drop","study","shop"].includes(p.kind);
 
@@ -136,7 +141,30 @@ export function lossStudy(c) {
   // Keep only exact identities used in this session. The live view
   // still has to show both the item and its value.
   const used=new Map();
-  let policy={...preference,used};
+  // Classifying and confirming can examine the same find several
+  // times. Count it once in this survey, with its latest verdict.
+  const finds=new Map();
+  function measure(guid,value,above) {
+    if (!number(guid) || !finds.has(guid) && finds.size>=64) return;
+    const check={value:number(value)?value:0,above};
+    finds.set(guid,check);
+    return check;
+  }
+  function screening() {
+    if (!finds.size) return;
+    const totals={seen:finds.size,priced:0,highest:0,above:0,eligible:0,light:0,chosen:0};
+    for (const r of finds.values()) {
+      if (r.value>0) totals.priced++;
+      totals.highest=Math.max(totals.highest,r.value);
+      if (r.above) totals.above++;
+      if (r.eligible) totals.eligible++;
+      if (r.light) totals.light++;
+      if (r.chosen) totals.chosen++;
+    }
+    finds.clear();
+    return totals;
+  }
+  let policy={...preference,used,measure};
   const owner=()=>host.GetPlayerId?.();
   function close(reason) {
     pending=undefined;
@@ -207,7 +235,7 @@ export function lossStudy(c) {
     if (!row) return close("no comparison");
     m.lossStudy=[...(Array.isArray(m.lossStudy)?m.lossStudy:[]).slice(1-horizon),row];
     preference=reservePreference(m.lossStudy);
-    policy={...preference,used};
+    policy={...preference,used,measure};
     c.emit("loss-review",{reason:"observed",lost:row.lost,worn:row.gear,valuables:row.reserved,
       ...(row.margin!=null && {gapBps:row.margin}),samples:preference.samples,
       comparisons:preference.comparisons,marginBps:preference.margin,target:preference.limit});
@@ -223,5 +251,5 @@ export function lossStudy(c) {
     earlier=continuous ? last : undefined;
     last={items,wall,owner:owner(),busy:!!(busy || changing(m.pending))};
   }
-  return {died,arrived,view,preference:()=>preference,policy:()=>policy};
+  return {died,arrived,view,screening,preference:()=>preference,policy:()=>policy};
 }
