@@ -97,7 +97,8 @@ class Volumes(unittest.TestCase):
             options = launch.call_args.kwargs
             self.assertEqual(options['cwd'], owner.RUN)
             self.assertEqual(options['stdin'], owner.sp.PIPE)
-            self.assertEqual(options['env'], dict(before, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='6'))
+            self.assertEqual(options['env'], dict(before, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='9',
+                                                    MALLOC_ARENA_MAX='2'))
             self.assertEqual((self.home/'logs/ace.pid').read_text(), '17\n')
 
     def test_release_only_after_logout_and_before_the_player_archive(self):

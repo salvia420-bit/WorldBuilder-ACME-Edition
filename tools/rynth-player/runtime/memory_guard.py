@@ -19,6 +19,10 @@ LIGHT = 'wireagent'
 LIMITS = {'': (5120, 3072), BUILD: (3584, 2048), LIGHT: (4096, 2048)}
 TRIP = ROOT / 'memory-trip.json'
 COOLDOWN = 900
+START_MIB = 2560
+PLAY_MIB = 2048
+PACKET_MIB = 2432
+OPTIONAL_MIB = 3072
 ERRORS = (OSError, KeyError, ValueError, IndexError)
 
 
@@ -68,9 +72,22 @@ def sample():
                 builds=group_stats(BUILD), wireagent=group_stats(LIGHT))
 
 
-def reason(m, light=False, starting=False):
+def reserve(m, *, light=False, playing=False, packet=False):
+    # Starting a fresh browser or another heavy job needs extra room.
+    # A running session can save normally at its own lower threshold.
+    if not light:
+        return PLAY_MIB if playing else START_MIB
+    # Only a small, explicitly selected diagnostic can use this margin.
+    # If either group starts swapping or grows, reapply the full reserve.
     b, w = m[BUILD], m[LIGHT]
-    if m['available'] < (3072 if light else 2560):
+    if packet and b['used'] <= 1536 and w['used'] <= 128 and b['swap'] == w['swap'] == 0:
+        return PACKET_MIB
+    return OPTIONAL_MIB
+
+
+def reason(m, light=False, starting=False, *, playing=False, packet=False):
+    b, w = m[BUILD], m[LIGHT]
+    if m['available'] < reserve(m, light=light, playing=playing, packet=packet):
         return 'RAM reserve'
     if m['swapFree'] < (2048 if light else 1024):
         return 'swap reserve'
@@ -114,7 +131,8 @@ def cooling():
 def optional_ok(starting=False):
     try:
         return (capped(LIGHT) and capped(BUILD) and not cooling()
-                and not reason(sample(), light=True, starting=starting))
+                and not reason(sample(), light=True, starting=starting,
+                               packet=os.environ.get('WB_COMPACT_REVIEW') == '1'))
     except ERRORS + (TypeError,):
         return False
 
@@ -211,7 +229,7 @@ def watch(proc, initial_kills):
     while proc.poll() is None:
         try:
             m = sample()
-            problem = reason(m) if capped(BUILD) else 'build cap changed'
+            problem = reason(m, playing=True) if capped(BUILD) else 'build cap changed'
             urgent = severe(m)
         except ERRORS:
             problem, urgent = 'memory readings unavailable', False
@@ -273,6 +291,8 @@ def status():
     try:
         result.update(sample(), heavyBusy=busy(), cooldownSeconds=cooling(),
                       lastStop=last_trip()[1], paused=(ROOT / 'paused').exists())
+        result['reservesMiB'] = dict(start=START_MIB, playing=PLAY_MIB, optional=OPTIONAL_MIB,
+                                     packet=reserve(result, light=True, packet=True))
     except ERRORS + (TypeError,):
         result['unavailable'] = True
     for name in ('tailscaled', 'watchdog', 'earlyoom'):

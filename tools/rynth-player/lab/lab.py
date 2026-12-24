@@ -15,7 +15,8 @@ def log(*args): print(*args, flush=True)
 def start_server():
     # Only the single-player server should change its collection policy.
     # Let .NET return unused segments between bursts of exploration.
-    env=dict(os.environ, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='6')
+    env=dict(os.environ, DOTNET_gcServer='0', DOTNET_GCRetainVM='0', DOTNET_GCConserveMemory='9',
+             MALLOC_ARENA_MAX='2')
     with (R/'logs/ace.log').open('ab') as out:
         p=sp.Popen(['dotnet','ACE.Server.dll'],cwd=RUN,stdin=sp.PIPE,stdout=out,stderr=sp.STDOUT,env=env)
     (R/'logs/ace.pid').write_text(str(p.pid)+'\n')

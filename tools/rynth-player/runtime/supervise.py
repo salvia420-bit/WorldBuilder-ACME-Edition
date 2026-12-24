@@ -18,11 +18,11 @@ def stop(*_):
     STOP=True
 
 def log(*args): print(time.strftime('%Y-%m-%d %H:%M:%S'),*args,flush=True)
-def resources():
+def resources(*, playing=False):
     if STOP or PAUSE.exists(): return 'pause requested'
     if shutil.disk_usage('/').free < 18*1024**3: return 'SSD reserve'
     if not guard.capped(guard.BUILD): return 'memory cap unavailable'
-    problem=guard.reason(guard.sample())
+    problem=guard.reason(guard.sample(), playing=playing)
     if problem: return problem
     if not list(roots()): return 'waiting for an archive drive'
     # Yield to a new capped build or another laptop task.
@@ -61,7 +61,7 @@ def stop_player(bot):
     while bot.poll() is None:
         try:
             m=guard.sample()
-            urgent=guard.reason(m) or guard.cooling() or not guard.capped(guard.BUILD)
+            urgent=guard.reason(m, playing=True) or guard.cooling() or not guard.capped(guard.BUILD)
             severe=guard.severe(m)
         except guard.ERRORS:
             urgent=severe=True
@@ -141,7 +141,7 @@ def main():
         bot=child(sandbox(folder.name,wire,minutes),'campaign')
         while bot.poll()==None:
             if any(p.poll()!=None for p in companions): raise RuntimeError('Local service stopped')
-            reason=resources()
+            reason=resources(playing=True)
             if reason: log(reason); break
             time.sleep(1)
         if bot.returncode:

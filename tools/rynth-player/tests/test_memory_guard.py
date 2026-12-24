@@ -96,6 +96,46 @@ class GuardTests(unittest.TestCase):
         m['available']=1400
         self.assertTrue(g.severe(m))
 
+    @patch.object(signal, 'signal')
+    def test_running_campaign_has_room_for_a_brief_dip(self, _):
+        for available in (2560, 2559, 2432, 2048, 2047):
+            with self.subTest(available=available):
+                m = dict(g.sample(), available=available)
+                self.assertEqual(bool(g.reason(m)), available < 2560)
+                self.assertEqual(bool(g.reason(m, playing=True)), available < 2048)
+                proc = Mock(returncode=0)
+                proc.poll.side_effect = [None, 0]
+                with patch.object(g, 'sample', return_value=m), patch.object(g, 'record_trip') as trip:
+                    g.watch(proc, 0)
+                self.assertEqual(trip.called, available < 2048)
+                self.assertEqual(proc.terminate.called, available < 2048)
+        m = dict(g.sample(), available=2200)
+        for key, value in [('swapFree', 1023), ('diskFree', 15359)]:
+            self.assertTrue(g.reason(dict(m, **{key:value}), playing=True))
+        m[g.BUILD]['swap'] = 256
+        self.assertTrue(g.reason(m, playing=True))
+
+    def test_compact_review_reserve_is_conditional(self):
+        m = dict(g.sample(), available=2432)
+        with patch.dict(os.environ, WB_COMPACT_REVIEW='1'), patch.object(g, 'sample', return_value=m):
+            self.assertTrue(g.optional_ok(starting=True))
+            self.assertTrue(g.optional_ok())
+            with patch.object(g, 'cooling', return_value=1):
+                self.assertFalse(g.optional_ok())
+            with patch.dict(os.environ, WB_COMPACT_REVIEW='0'):
+                self.assertFalse(g.optional_ok())
+            for key, low in [('available', 2431), ('swapFree', 2047), ('diskFree', 15359)]:
+                with patch.dict(m, {key:low}):
+                    self.assertFalse(g.optional_ok())
+            for group, limit in [(g.BUILD, 1536), (g.LIGHT, 128)]:
+                with patch.dict(m[group], used=limit):
+                    self.assertTrue(g.optional_ok())
+                for key, size in [('used', limit + 1), ('swap', 1)]:
+                    with patch.dict(m[group], {key:size}):
+                        self.assertFalse(g.optional_ok())
+        self.assertTrue(g.reason(m, light=True))
+        self.assertTrue(g.reason(m, packet=True))
+
     def test_pressure(self):
         for key,val in [('diskFree',15000),('swapFree',1000)]:
             self.assertTrue(g.reason(dict(g.sample(), **{key:val})))
