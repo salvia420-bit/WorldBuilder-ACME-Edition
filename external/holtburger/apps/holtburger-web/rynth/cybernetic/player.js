@@ -13,7 +13,7 @@ import { physicsReport } from "./protocol_collision.js";
 import { courtyardExit, distance, distanceToGoal, serviceWindow, tile, route, sidestep, raisedBarriers } from "./planner.js";
 import { emptyTrail, trailOverlap, outdoorTile } from "./trail.js";
 import { playerPassage, requireDoorCrossings } from "./player_passage.js";
-import { clearDoorway, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
+import { clearDoorway, finishDoorTurn, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre, shorterScout } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
 import { courtWalk, entranceBend, resumeCourtTurn, ridgeStep, streetPlan, streetRouter } from "./streets.js";
@@ -2958,6 +2958,7 @@ export function drivePlayer(c) {
   c.observe=({continuous=true,wall=Date.now()}={})=>{
     const pose=h.snap.pose;
     if (!continuous && c.goal?.streetDoor) delete c.goal.streetDoor;
+    if (!continuous && c.goal?.courtWait) c.goal.courtWait.interrupted=true;
     if (!continuous && c.goal?.courtExit) c.goal.courtExit.interrupted=true;
     if (!hp()) return;
     condition();
@@ -3416,8 +3417,8 @@ export function drivePlayer(c) {
     if (r.wait()) return {wait:true};
   }
   // At the end of a long approach a small wound can cost the entire
-  // walk. Consider one surplus charge only while the actual opening is
-  // in sight. A later decision must still pass every entry check.
+  // walk. A fresh sighting justifies checking a spare charge without
+  // waiting to measure recovery. Always recheck before entry.
   function entranceCare() {
     const key=visits.searchKey(),pose=h.snap.pose;
     if (!key || m.vitae!==0 || c.lastPenalty!==0 || rest || m.pending || stam()<=.8 ||
@@ -3437,7 +3438,17 @@ export function drivePlayer(c) {
         m.lossAt!=null || m.recoveringSince!=null || m.recentDeaths?.some(at=>c.now-at<120000) ||
         blocked("travelCare") || !isOutdoorCell(h.snap.pose.objCellId) || h.snap.pose.cellResolved===false ||
         router.state==="PORTAL" || !safeToReplenish() || social.seeking() ||
-        !h.UseItemOnTarget || !h.GetPlayerId?.() || minor && !entranceCare()) return;
+        !h.UseItemOnTarget || !h.GetPlayerId?.()) return;
+    let recovery;
+    if (minor && !entranceCare()) {
+      const pose=h.snap.pose;
+      if (rest || m.pending || c.lastPenalty || m.vitae || readPenalty()!==0 ||
+          c.pack().kitUses<6 || !(c.now-quietSince>=10000) || !grounded(pose) ||
+          study.hitAfter(c.now-10000,10000) || m.danger[tile(pose)]>c.now ||
+          live.some(p=>p.kind==="portal") || h.GetBusyState() || h.snap.castBusy) return;
+      recovery=visits.approachRecovery(pose,track,model.eligibleOpening,c.stats.vitals[1],false,travelHealth);
+      if (!recovery) return;
+    }
     const r=c.measuredReserve();
     // One use costs at most one expected success and half a health
     // pool under the reserve model. Keep the emergency margin intact.
@@ -3448,6 +3459,7 @@ export function drivePlayer(c) {
     const goal=minor?Math.floor(travelHealth*pool.max)+1:travelHealth*pool.max;
     if (!(q?.n>=1 && q.reliability>=.8 && q.power>=goal-pool.current &&
         q.ms>0 && q.ms<=(minor ? .2 : .1)*(c.now-stableSince))) return;
+    if (recovery) return recovery.ms>=10*q.ms ? {...best,walkingKit:recovery.spent,restMs:recovery.ms} : undefined;
     if (minor) return {...best,entranceCare:true};
     if (rest) {
       if (!quietRest || quietRest.last!==c.now || c.now-quietRest.at<delay) return;
@@ -3501,6 +3513,7 @@ export function drivePlayer(c) {
       return true;
     }
     if (extra) {
+      extra.walkingKit?.();
       if (extra.approach) {
         extra.approach();
         if (c.goal) c.goal.moving=false;
@@ -5004,11 +5017,25 @@ export function drivePlayer(c) {
     const disks=avoidOpenings(g);
     if (disks && legs.some((leg,i)=>crossesOpening(i?legs[i-1]:h.snap.pose,leg,disks)))
       return c.finish("unsafe","portal path");
-    if (legs.length<2 || !canRoute(g) || escape) return router.follow(legs);
+    const survey=!g.objective && !g.plan && (g.kind==="leave" && g.preferGround ||
+      g.kind==="scout" && !g.guid && optionalWalk(g) ||
+      g.kind==="portal" && g.enter && g.untried && !g.repeatVisit && !g.returnPortal);
+    if (legs.length<2 || !survey && !canRoute(g) || escape) return router.follow(legs);
     router.follow(legs,{beforeNext(pose,leg,previous,final) {
       // Inserted turns and their final approach were checked together.
       // Only replan original legs, with the geometry at the new feet.
       if (g!==c.goal || leg.localStep || previous?.localStep) return;
+      if (survey && !final && previous?.doorway && previous.lb===leg.lb && pose.objCellId!==leg.lb &&
+          isEnvCellId(pose.objCellId) && !g.issued && !g.contactReported && !escape && !m.pending &&
+          ready() && !combat.locked && !combat.underAttack() && hp()>=.9 && stam()>=.75 &&
+          !h.GetBusyState() && !h.snap.castBusy && grounded(pose) &&
+          !live.some(p=>p.kind==="creature" && p.distance<=24 || p.kind==="portal" && distance(pose,p)<=6)) {
+        const step=finishDoorTurn(h.s,pose,router.route,router.leg);
+        if (step) {
+          emit("frame-turn",{kind:g.kind});
+          return [step];
+        }
+      }
       const via=aroundObstacle(pose,g,leg,final);
       if (via!==null) return via;
       g.gap=true;
@@ -5349,7 +5376,18 @@ export function drivePlayer(c) {
         }
       }
     }
-    let crossing;
+    let crossing,doorAt;
+    const wait=g.courtWait;
+    if (wait) {
+      delete g.courtWait;
+      if (wait.interrupted || router.state!=="IDLE" || wait.course!==router.route ||
+          !(g.enteredEarly<c.now && c.now-wait.doorAt<=1500 && c.now-g.enteredEarly<=1000) ||
+          pose.cellResolved!==true || pose.objCellId!==wait.objCellId || !(distance(pose,wait)<=.65) ||
+          g.issued || g.inRoom || g.approached || g.contactReported || m.pending ||
+          m.danger[tile(pose)]>c.now || live.some(p=>p.kind==="creature" && p.distance<=48) ||
+          readPenalty()!==g.entryPenalty || !grounded(pose)) return c.finish("blocked",undefined,"unsettled doorway");
+      crossing=wait.course;
+    }
     const entering=(g.kind==="hunt" || g.kind==="portal") && g.enter && !isEnvCellId(pose.objCellId);
     const crowdedStep=entering && g.streetStep && exposed(pose,g.streetStep,live);
     if (entering && (target?.objCellId!==g.objCellId || g.kind==="hunt" && !inspectEntrance(target,!!g.streetStep) ||
@@ -5407,7 +5445,10 @@ export function drivePlayer(c) {
           isEnvCellId(pose.objCellId) && pose.objCellId>>>16===from.objCellId>>>16 &&
           distance(from,pose)<=6 && Math.abs(from.z-pose.z)<=.45 &&
           graph?.has(pose.objCellId) && graph.has(g.objCellId)) {
-        if (!g.courtDone && g.courtRoute===router.route) crossing=router.route;
+        if (!g.courtDone && g.courtRoute===router.route) {
+          crossing=router.route;
+          doorAt=from.at;
+        }
         delete g.courtRoute;
         delete g.courtInward;
         stop();
@@ -5654,10 +5695,13 @@ export function drivePlayer(c) {
     const blockedCentres=!escape && g.kind==="scout" && !g.guid && !g.paidRoom && optionalWalk(g) ?
       scoutBarriers(plan,pose,exclude) : exclude;
     let legs=route(plan,pose,g,blockedCentres,terrain,cause=>{streetFailure=cause;});
-    if (!legs?.length && crossing && !combat.underAttack() && grounded(pose) &&
+    if (!legs?.length && (wait || g.enteredEarly===c.now))
+      streetFailure ??= crossing ? "passage conditions" : "indoor route";
+    if (!legs?.length && crossing && !combat.underAttack() &&
         readPenalty()===g.entryPenalty &&
         hp()>=.95 && stam()>=.8 && !live.some(p=>p.kind==="creature" && p.distance<=48)) {
       const path=courtyardExit(plan,pose,g,blockedCentres,terrain,crossing);
+      streetFailure=path ? "passage clearance" : "passage route";
       if (path) {
         const {landing,step}=path, walls=wallsAt(landing);
         const rooms=new Set([pose.objCellId,...path.legs.slice(0,-1).map(l=>l.lb)]);
@@ -5666,8 +5710,17 @@ export function drivePlayer(c) {
             !crossesWall(...xy(landing),step.x-landing.x,step.y-landing.y,walls) &&
             fieldRoutes([{...step,kind:"scout",distance:distance(landing,step)}],
               landing,terrain,walls,null,null,h.s,{strict:true}).length) {
-          legs=path.legs;
-          g.courtExit={rooms,landing,at:c.now};
+          // The cell can resolve on the same tick as a stop at the
+          // door. Recheck once, stationary, within the original door
+          // receipt. Rebuild the path from the next observed position.
+          if (grounded(pose)) {
+            legs=path.legs;
+            g.courtExit={rooms,landing,at:c.now};
+          } else if (!wait && !m.pending && router.state==="IDLE" && c.now-doorAt<1500) {
+            g.courtWait={...coord(pose),doorAt,course:crossing};
+            emit("street-route",{kind:g.kind,settling:true});
+            return;
+          } else streetFailure="unsettled doorway";
         }
       }
     }
@@ -5697,7 +5750,7 @@ export function drivePlayer(c) {
     }
     if (!legs?.length) return c.finish("blocked",
       entering && g.kind==="portal" && graph?.has(g.objCellId) ? "no street route" : undefined,streetFailure);
-    if (g.enteredEarly===c.now) emit("street-route",{kind:g.kind,legs:legs.length,inside:true});
+    if (g.enteredEarly===c.now || wait) emit("street-route",{kind:g.kind,legs:legs.length,inside:true});
     if ((g.lookForPortal || g.paidRoom) && !legs.every(leg=>safeViewLeg(pose,leg))) return c.finish("unsafe");
     let inward;
     if (entering) {

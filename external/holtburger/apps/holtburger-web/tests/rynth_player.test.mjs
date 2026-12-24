@@ -3709,6 +3709,75 @@ test("a nearby scout waypoint cannot advance on pursuit completion outside the r
   assert.equal(r.state,"DONE");
 });
 
+test("a sharp turn through a thin indoor frame waits for the far room",async()=>{
+  const {finishDoorTurn}=await import("../rynth/cybernetic/player_path.js");
+  for (const mode of ["near","middle","wide stop","on time","lateral","level","unresolved","outdoor",
+      "passage","stairs","seam","same room","other room","interrupted","straight","behind","direct",
+      "clip","wall","prop","creature","body","floor","missing","error","wrong floor","reversed",
+      "stays","short","partial","skipped","target"]) {
+    const {pose,s,to,count}=collisionRoom(mode==="floor"?"missing":"clear");
+    const here=pose.objCellId, frame=here+2;
+    const way=(lb,x,y=10)=>({lb,x,y,z:1,arriveM:.75,doorway:true});
+    const path=[way(here,14.2),way(frame,14.8),way(frame,14.8),way(to,15.4),way(to,15.4,15)];
+    Object.assign(pose,{x:14.36,cellResolved:true});
+    s.getRenderSet=n=>n===0?[pose.objCellId]:[here,frame,to];
+    s.resolveViewerCell=(x,y,z,X)=>X<9614.6?here:X<9615?frame:to;
+    if(mode==="middle")Object.assign(pose,{objCellId:frame,x:14.8});
+    if(mode==="wide stop")pose.x=14.12;
+    if(mode==="on time")Object.assign(pose,{objCellId:to,x:15.2});
+    if(mode==="lateral")pose.y+=.61;
+    if(mode==="level")pose.z+=.3;
+    if(mode==="unresolved")pose.cellResolved=false;
+    if(mode==="outdoor")pose.objCellId=here-0x120;
+    if(mode==="passage")path[0].passage={guid:52};
+    if(mode==="stairs")path[2].stair=true;
+    if(mode==="seam")path[0].lb+=65536;
+    if(mode==="same room")path[3].lb=here;
+    if(mode==="other room")path[4].lb=frame;
+    if(mode==="interrupted")path[1].localStep=true;
+    if(mode==="straight")path[4].x=26;
+    if(mode==="behind")pose.x=15.8;
+    if(mode==="direct")path[3].enterCell=true;
+    if(mode==="clip")s.clipCameraToCellSpace=()=>.5;
+    if(mode==="wall"||mode==="prop"||mode==="creature"||mode==="body"){
+      const layer={wall:"CellMesh",prop:"CellStatics",creature:"Entities",body:"Objects"}[mode];
+      const name="sweepSphereAgainst"+layer,check=s[name];
+      s[name]=(x,y,z,X,Y,Z,...args)=>z===Z&&X>9616.35?{t:.94}:check(x,y,z,X,Y,Z,...args);
+    }
+    if(mode==="missing")s.getRenderSet=()=>[here,to];
+    if(mode==="error")s.resolveViewerCell=()=>{throw Error("unloaded");};
+    if(mode==="wrong floor")s.resolveViewerCell=()=>frame+2;
+    if(mode==="reversed")s.resolveViewerCell=(x,y,z,X)=>X<9615?frame:X<9615.5?here:to;
+    if(mode==="stays")s.resolveViewerCell=()=>frame;
+    if(mode==="short")path[4].y=10.2;
+    if(mode==="partial")path[0].x=12;
+    if(mode==="skipped")path[1].y+=.75;
+    if(mode==="target")path[4].portal=true;
+    const prior=structuredClone(path);
+    const turn=finishDoorTurn(s,pose,path,4);
+    assert.deepEqual(path,prior,mode);
+    assert.equal(count.freed,count.made,mode);
+    assert.equal(!!turn,["near","middle","wide stop"].includes(mode),mode);
+    if(!turn)continue;
+    assert.ok(turn.enterCell && turn.localStep && turn.lb===to && turn.x>15.9 && turn.y===10);
+    const moves=[];
+    const r=new RynthRouter({TryGetPlayerPose:()=>pose,MoveToPosition:(...a)=>!!moves.push(a),
+      GetPursuitStatus:()=>({now:2}),StopCompletely:()=>{}},{log:()=>{}});
+    r.follow([path[3],path[4]],{beforeNext:(p,next,prev)=>prev===path[3]?[turn]:undefined});
+    r.tick();
+    assert.equal(r.leg,1);
+    assert.equal(moves.at(-1)[2],10,mode);
+    assert.ok(Math.abs(moves.at(-1)[1]-turn.x-.6)<1e-5);
+    pose.x=turn.x-.64;
+    r.tick();
+    assert.equal(r.leg,1,mode);
+    pose.objCellId=to;
+    r.tick();
+    assert.equal(r.leg,2,mode);
+    assert.equal(moves.at(-1)[2],15,mode);
+  }
+});
+
 test("a thin doorway keeps the far leg until crossing even when the door pivot falls behind",async t=>{
   const {router,h,step,calls,door,far,frame}=await passageScene(t);
   const legs=router.route.filter(l=>l.passage?.guid===25);
@@ -37537,7 +37606,9 @@ test("a covered passage can lead to the original street approach without grantin
   t.after(()=>{if(old===undefined)delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
   for (const mode of ["across","changed exit","sealed","remote","unknown floor","lost","danger","late","hurt",
       "door refused","wrong block","changed","pressure","stale","unresolved","steps","back","interrupted",
-      "gap during","warning","less fit","far turn","stall","stall crowded","stall dry","stall budget"]) {
+      "gap during","warning","less fit","far turn","stall","stall crowded","stall dry","stall budget",
+      "settle","settle late","settle gap","settle drift","settle moved","settle lost","settle danger",
+      "settle changed","settle warning","settle stale","settle still","settle pressure","settle floor"]) {
     const {c,h,step,now,pose,memory:m,visible,rows,calls,events}=searchField();
     const room=0x32120123,hall=room+3,exit=0x3212ffff,street=0x32120001;
     Object.assign(pose,{objCellId:street,x:10,y:10,z:1,cellResolved:true});
@@ -37612,6 +37683,39 @@ test("a covered passage can lead to the original street approach without grantin
     if(mode==="lost")delete rows[81];
     if(mode==="steps")r.route=r.route.slice(1);
     if(mode==="interrupted")c.observe({continuous:false});
+    if(mode.startsWith("settle")) {
+      // The first resolved indoor sample precedes the stop of the live mover.
+      const read=h.TryGetPlayerPoseLive;
+      h.TryGetPlayerPoseLive=()=>({...read(),x:pose.x+.5});
+      step(now+2000);
+      assert.ok(c.goal===g && !g.courtExit && r.state==="IDLE",mode);
+      assert.ok(!m.pending && !calls.length && !m.portals[g.key] && !g.inRoom);
+      assert.equal(events.filter(e=>e.type==="street-route" && e.settling).length,1,mode);
+      if(mode!=="settle still")h.TryGetPlayerPoseLive=read;
+      if(mode==="settle gap")c.observe({continuous:false});
+      if(mode==="settle drift")pose.x+=2;
+      if(mode==="settle moved")actor.x+=3;
+      if(mode==="settle lost")delete rows[81];
+      if(mode==="settle danger")m.danger[hall]=now+50000;
+      if(mode==="settle changed")r.route=r.route.slice();
+      if(mode==="settle warning")h.TryGetVitae=()=>.97;
+      if(mode==="settle stale")pose.cellResolved=false;
+      if(mode==="settle pressure")rows[83]={flags:20,wcid:125,itemType:16,distance:16,level:8};
+      if(mode==="settle floor")missing=true;
+      step(now+(mode==="settle late"?3200:2600));
+      assert.equal(!!(c.goal===g && g.courtExit),mode==="settle",mode);
+      if(mode==="settle still")assert.ok(events.some(e=>e.type==="outcome" && e.streetFailure==="unsettled doorway"));
+      if(mode==="settle floor")assert.ok(events.some(e=>e.type==="outcome" && e.streetFailure==="passage route"));
+      assert.equal(events.filter(e=>e.type==="street-route" && e.settling).length,1,mode);
+      if (mode==="settle") {
+        assert.ok(r.state==="WALK" && r.route.some(l=>l.doorway));
+        assert.equal(g.start,start);
+        assert.equal(c.observeContact(),undefined);
+      }
+      assert.ok(!calls.length && !m.portals[g.key] && !m.pending && !r.route.some(l=>l.portal),mode);
+      c.detach();
+      continue;
+    }
     step(now+(mode==="late"?4500:2000));
     const inside=["across","changed exit","hurt","wrong block","changed","pressure","stale","unresolved","back",
       "gap during","warning","less fit"].includes(mode);
@@ -38123,6 +38227,90 @@ test("a confined doorway can lead a bounded search across an open street",async(
     }
     assert.equal(entered,1);
     assert.ok(walk<=120);
+  }
+});
+
+test("a slow measured health recovery can preserve a quiet approach before the marker reappears",()=>{
+  for (const mode of ["outdoor","room","failed","busy","unpaid","single","slow kit","last charge","flat","fast","short","far","close",
+      "fixed","blocked","inactive","unknown","denied","changed","unseen","quest","warning","late",
+      "danger","sighted","gap","unresolved","burned","fight","tired","weak","scarce","hurt","attack","cooldown"]) {
+    const d=mode==="short"?230:700;
+    const {c,h,memory:m,step,view,pose,record,key,now,inventory,rows,visible,calls,events,combat}=searchField(0,d);
+    const pool=c.stats.vitals[1],used=[];
+    pose.cellResolved=true;
+    pool.current=pool.max=150;
+    let target=key;
+    const a=m.portalFacts[key];
+    a.flags=0;a.advertised=44;
+    if (mode==="room") {
+      record.viewpoint={...record};
+      record.objCellId=(record.objCellId&0xffff0000)+0x155;
+      record.z-=4;
+      record.roomSeen=record.at;
+      target="portal:371:"+tile(record);
+      m.discovery.openings={[target]:record};
+      m.portalFacts={[target]:a};
+    } else record.triggerAt=record.at;
+    c.now=now-60000;
+    const {kit,urgent}=urgentPack(c,mode==="scarce"?9:45);
+    if(mode==="weak")urgent.ok=2;
+    if(mode==="slow kit")urgent.time=47500;
+    if(mode==="last charge")kit.charges=1;
+    inventory.push({guid:kit.guid,wcid:kit.wcid,itemType:128,flags:0x10000,stackSize:1});
+    h.GetPlayerId=()=>77;
+    h.UseItemOnTarget=(...args)=>{used.push(args);return mode!=="failed";};
+    const read=h.TryGetObjectAppraisal;
+    h.TryGetObjectAppraisal=id=>id===kit.guid?{guid:id,identifySuccess:true,properties:{
+      ints:{Structure:kit.charges,BoostValue:kit.boost,BoosterEnum:2},floats:{HealkitMod:kit.multiplier}}}:read(id);
+    h.TryGetPlayerPoseLive=()=>({...pose,landblockId:pose.objCellId,isOnGround:true});
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,target,mode);
+    c.finish("success");
+    const at=now+(mode==="late"?599000:60000), start=mode==="far"?180:mode==="close"?40:128;
+    Object.assign(pose,testOpeningOffset(pose,d-start));
+    for (let i=0;i<=24;i++) {
+      if (mode==="gap" && i>=16 && i<21) continue;
+      pool.current=(mode==="single"?141:mode==="slow kit"?138:137)+(i>=17 && mode!=="flat" ? 1:0);
+      if(mode==="fast" && i>=19)pool.current=141;
+      view(at+1000*i);
+    }
+    const time=at+24500;
+    if(mode==="burned")m.recentDeaths=[time-2000];
+    if(mode==="fight")rows[90]={flags:20,wcid:488,itemType:16,distance:28,level:8};
+    if(mode==="attack")combat.underAttack=()=>true;
+    if(mode==="tired")c.stats.vitals[3].current=70;
+    if(mode==="hurt")pool.current--;
+    if(mode==="danger")m.danger[tile(pose)]=time+10000;
+    if(mode==="cooldown")m.cooldown[target]=time+5000;
+    if(mode==="blocked")m.cooldown["heal:91"]=time+5000;
+    if(mode==="sighted")visible(42);
+    if(mode==="inactive")record.inactiveAt=time-1;
+    if(mode==="changed")a.at++;
+    if(mode==="unknown")delete a.advertised;
+    if(mode==="unseen")delete record.triggerAt;
+    if(mode==="quest")a.requiresQuest=true;
+    if(mode==="warning")h.TryGetVitae=()=>.97;
+    if(mode==="denied")m.portalDenials={[target]:{at:time-1}};
+    if(mode==="fixed")pool.current=pool.max;
+    if(mode==="busy")h.GetBusyState=()=>true;
+    if(mode==="unresolved")pose.cellResolved=false;
+    step(time);
+    const should=["room","outdoor","failed","unpaid"].includes(mode);
+    assert.equal(used.length,Number(should),mode);
+    if(should) {
+      assert.deepEqual(used,[[kit.guid,77]]);
+      assert.equal(m.cooldown.travelCare,time+300000,mode);
+      if(mode!=="failed") {
+        assert.ok(!c.goal && m.pending?.kit && m.pending?.travelCare && m.pending?.restMs>=20000);
+        if(mode!=="unpaid") {kit.charges--;pool.current=pool.max;}
+        step(time+500);step(time+2000);step(time+3000);
+        assert.equal(events.some(e=>e.type==="confirmed" && e.travelCare),mode!=="unpaid",mode);
+        if(mode!=="unpaid")assert.equal(c.goal?.frontier?.entrance,target,mode);
+      }
+      assert.equal(used.length,1,mode);
+    }
+    assert.ok(!m.portals[target] && !events.some(e=>e.type==="arrival" || e.type==="error"),mode);
+    c.detach();
   }
 });
 

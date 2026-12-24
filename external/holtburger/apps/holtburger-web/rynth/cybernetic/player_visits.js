@@ -1024,19 +1024,34 @@ export function portalVisits(c) {
       (r.stamina>start.stamina || r.stamina>=.8 && r.hp>start.hp));
   }
   // Estimate the time until the last part of an existing walk can
-  // compete again. Price a dose only after sustained, measured gains.
+  // compete again. Price a treatment only after sustained, measured gains.
   // Neither waiting nor using it earns travel credit or extends a timer.
-  function approachRecovery(pose,track,eligible,pool,canWait) {
-    if (!lead || lead.drank || lead.checks || lead.sighted || lead.inspect ||
+  function approachRecovery(pose,track,eligible,pool,canWait,travelHealth) {
+    if (!lead || lead.treated || lead.checks || lead.sighted || lead.inspect ||
         lead.fieldSurvey || staleLead() || !recoveringDirection() ||
         !travelWindow() || m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now ||
         !(lead.initial-lead.closest>=144 && lead.closest>48 && lead.closest<=144 &&
           c.now-lead.start+8000<lead.budget && c.now-lead.at-lead.defending<82000)) return;
     const r=lead.reading, start=r.restoring, elapsed=c.now-start.since;
-    if (!(r.quiet && r.hp>=.95 && r.stamina>=.55 && r.stamina<.8 && elapsed>=10000 &&
-          pool?.max>0 && pool.current>0 && r.stamina===pool.current/pool.max)) return;
-    const rise=Math.round((r.stamina-start.stamina)*pool.max);
-    const need=Math.ceil(.8*pool.max)-pool.current;
+    if (!(r.quiet && elapsed>=10000 && pool?.max>0 && pool.current>0)) return;
+    const health=travelHealth!=null;
+    let rise,need;
+    if (health) {
+      const p=lead.opening, a=m.portalFacts?.[lead.key];
+      // A remembered sighting can price the last part of this walk,
+      // never a use. Require a measured delay on the original approach.
+      if (!p || lead.repeat || lead.pause || lead.similar || p.inactiveAt!=null || !(p.at>=0) ||
+          (isEnvCellId(p.objCellId)?p.roomSeen:p.triggerAt)!==p.at ||
+          !Number.isSafeInteger(a?.advertised) || a.advertised<=0 || !Number.isSafeInteger(a.flags) ||
+          a.flags<0 || a.quest || a.requiresQuest ||
+          !(r.hp>=.9 && r.hp<travelHealth && r.stamina>=.8 && r.hp===pool.current/pool.max)) return;
+      rise=Math.round((r.hp-start.hp)*pool.max);
+      need=Math.floor(travelHealth*pool.max)+1-pool.current;
+    } else {
+      if (!(r.hp>=.95 && r.stamina>=.55 && r.stamina<.8 && r.stamina===pool.current/pool.max)) return;
+      rise=Math.round((r.stamina-start.stamina)*pool.max);
+      need=Math.ceil(.8*pool.max)-pool.current;
+    }
     // Allow the next point for free and overestimate regeneration.
     const ms=Math.round(elapsed*(need-1)/(rise+1));
     if (!(rise>0 && need>=1 && Number.isFinite(ms))) return;
@@ -1046,7 +1061,8 @@ export function portalVisits(c) {
         lead.appraised!==m.portalFacts?.[key]?.at)) return;
     const line=bearing(key,pose,track,eligible);
     if (!(line?.d>48 && line.d<=144)) return;
-    const walk=lead;
+    const walk=lead, spent=()=>{walk.treated=true;};
+    if (health) return {ms,spent};
     // If there is no surplus, finish a short recovery at an already
     // stationary spot. Stop waiting on lost continuity, a pause in gains,
     // or the original deadline. Never turn a failure into a second wait.
@@ -1063,7 +1079,7 @@ export function portalVisits(c) {
       }
       return walk.pause.still===still && c.now<walk.pause.until;
     };
-    return {need,ms,waiting:!!lead.pause,wait,spent:()=>{walk.drank=true;}};
+    return {need,ms,waiting:!!lead.pause,wait,spent};
   }
   // Only witnessed defence pauses the stall timer. A measured recovery
   // can extend it once, never beyond the original trip budget.

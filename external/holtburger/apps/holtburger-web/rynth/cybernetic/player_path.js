@@ -389,11 +389,54 @@ export function clearDoorway(s,graph,pose,legs) {
   try {
     const resident=s.getRenderSet(1);
     if (!resident?.includes(cell) || !resident.includes(to) || !s.getRenderSet(0)?.includes(cell)) return;
-    return search(s,pose,from,end,d,pose.z,Uint32Array.of(cell,to),true,false,{seam,u,v,gap});
+    return search(s,pose,from,end,d,pose.z,Uint32Array.of(cell,to),true,false,{opening:{seam,u,v,gap}});
   } catch { return; }
 }
 
-function search(s,pose,from,end,d,z,cells,enter,finish,opening) {
+// A fresh mover completion can still be on this side of an open
+// frame. Before a lateral turn, check one straight continuation into
+// the planned room, including the extra aim used by the mover.
+export function finishDoorTurn(s,pose,legs,i) {
+  const here=pose?.objCellId, next=legs[i], far=legs[i-1], mid=legs[i-2];
+  if (pose?.cellResolved!==true || !isEnvCellId(here) || !far?.doorway || !mid?.doorway ||
+      here===far.lb || mid.lb===far.lb || next?.lb!==far.lb || next.portal || next.passage ||
+      next.stitch || next.localStep || !(next.doorway || next.stair && next.landing) ||
+      !(Math.abs(next.z-pose.z)<=.12) || methods.some(k=>typeof s?.[k]!=="function")) return;
+  const width=distance(mid,far), run=distance(far,next);
+  if (!(width>=.45 && width<=1 && run>=1.8)) return;
+  const u=(far.x-mid.x)/width,v=(far.y-mid.y)/width;
+  const across=p=>(p.y-far.y)*u-(p.x-far.x)*v;
+  const ahead=p=>(far.x-p.x)*u+(far.y-p.y)*v;
+  if (!(Math.abs(across(next))>=.55*run && ahead(pose)>=.25 && ahead(pose)<=1.5 &&
+      Math.abs(across(pose))<=.35)) return;
+  const framed=mid.lb!==here;
+  if (framed) {
+    const a=legs[i-4], b=legs[i-3];
+    if (a?.lb!==here || b?.lb!==mid.lb || !(distance(b,mid)<.06 &&
+        Math.abs(across(a))<.06 && ahead(a)>=width+.4 && ahead(a)<=1.65)) return;
+  }
+  for (let j=i-(framed?4:2);j<i;j++) {
+    const p=legs[j];
+    if (!p.doorway || p.passage || p.stair || p.enterCell || p.localStep || p.stitch ||
+        p.portal || !isEnvCellId(p.lb) || p.lb>>>16!==here>>>16 ||
+        !(Math.abs(p.z-pose.z)<=.12)) return;
+  }
+  const step={lb:far.lb,x:far.x+.7*u,y:far.y+.7*v,z:far.z,
+    arriveM:.7,enterCell:true,localStep:true,doorway:true};
+  const from={x:worldX(here,pose.x),y:worldY(here,pose.y)};
+  const d=distance(pose,step);
+  const end={x:from.x+(step.x-pose.x)*(1+.6/d),y:from.y+(step.y-pose.y)*(1+.6/d)};
+  try {
+    const cells=framed ? Uint32Array.of(here,mid.lb,far.lb) : Uint32Array.of(here,far.lb);
+    const resident=s.getRenderSet(cells.length-1);
+    if (!s.getRenderSet(0)?.includes(here) || !cells.every(id=>resident?.includes(id))) return;
+    if (search(s,pose,from,end,d+.6,pose.z,cells,true,true,{turn:true})) return step;
+  } catch {
+    // A scene change leaves the original route intact.
+  }
+}
+
+function search(s,pose,from,end,d,z,cells,enter,finish,{opening,turn}={}) {
   const cell=cells[0], to=cells.at(-1);
   let probes=0, queries=2, limited=false, touching=false; // two render-set queries
   function support(x,y) {
@@ -446,20 +489,25 @@ function search(s,pose,from,end,d,z,cells,enter,finish,opening) {
     probes++;
     // Leave extra horizontal room on turns. Successive early waypoint
     // completions can shorten more than one corner of the grid walk.
-    const radius=a===from ? .5 : .61;
+    const radius=turn ? .68 : a===from ? .5 : .61;
     for (let layer=0;layer<layers.length;layer++)
       if (wall(layer,a,b,.7,radius) || wall(layer,a,b,1.3,radius)) return kinds[layer];
     queries++;
     if (s.clipCameraToCellSpace(a.x,a.y,z+1,b.x,b.y,z+1,.45,origin)!=null) return "boundary";
-    // Added turns stay in this room. Only the original leg may cross
-    // into its already authorized neighbour. Check floor support along
-    // the segment too, including gaps with no wall in front of them.
-    let crossed=false;
+    // An ordinary detour stays in the current room up to its last
+    // segment. A checked continuation can pass the intervening frame
+    // in route order. The last metre must resolve to the intended room.
+    let crossed=false, index=0;
     for (let i=1;i<=n;i++) {
       const x=a.x+(b.x-a.x)*i/n, y=a.y+(b.y-a.y)*i/n;
       queries++;
       const id=s.resolveViewerCell(a.x,a.y,z+1,x,y,z+1,.3,origin);
-      if (id!==origin) {
+      if (turn) {
+        const at=cells.indexOf(id);
+        if (at<index || i>=n-2 && id!==to) return "boundary";
+        index=at;
+        crossed=id===to;
+      } else if (id!==origin) {
         if (id!==target) return "boundary";
         crossed=true;
       } else if (crossed) return "boundary";
