@@ -320,6 +320,18 @@ When healthy and well supplied, a scout already walking towards a remembered ent
 
 Measure actual approach and separation. Only count a completed pass with continuous movement past the same stationary creature, followed by separation without pressure. Two successes can justify testing a little closer, by at most one stride inside the wider of the last two observed distances. The margin has a lower bound. A warning or health loss during the observation resets the evidence and suspends further trials for that type. Track up to 32 types, with level and age limits. A successful pass never grants permission to fight.
 
+### After a fight
+
+A large wound can arrive as the last opponent falls. If two more losses of that size could finish the character, check for continued pressure. A hurt traveller with a clear immediate perimeter and a stronger opponent still in sight can begin retreating during treatment. The observation gives no credit or blame to a particular bystander. A fight still in progress keeps its own rules.
+
+After practice the player can recognize the exact main hand it restored. Check the current appraisal, skill, requirements and damage type again. This evidence lasts for the session at most and confers no permission to sell. The weapon survey counts missing measurements, ambiguous fights and changes of equipment separately from usable contacts. An unreported blow contributes no damage sample. A stale level estimate can prompt a fresh inspection during combat.
+
+### Carrying a reserve
+
+Compare small, high-value finds with the most valuable unbound piece in use. Allow a handful of individually appraised, portable items when the pack has ample room and load capacity. Prefer different kinds before duplicates and keep the best examples out of ordinary sales. This reserve may reduce the cost of a death. Item loss is uncertain.
+
+When ordinary space runs low, compare a few affordable containers at an open shop after essential purchases. Require a spare backpack slot, confirmed ordinary capacity, acceptable burden and a stable price. Prefer more space, then lower cost. Keep a slot open until space is tight. Verify the debit and an additional matching container with the quoted capacity. A listing in a backpack slot alone tells the player very little about its purpose.
+
 ### Testing a higher level
 
 The usual level limit is the larger of one level above the character and 120 percent of the character’s level. A run of at least twelve paid wins, reliable hits and low health costs in the current combat style can justify testing a harder opponent. The size of the step depends on the player’s level, recent contact rate and health loss. Repeated low-level wins or a low-cost scouting trip allow a second step. An estimate can prompt an appraisal. Only the measured level of one visible individual can authorize an attempt. For outdoor samples within 48 metres, `above120` counts measured opponents over 120 percent. The optional `aboveEstimate` records the lowest unverified level estimate over that threshold separately.

@@ -34223,3 +34223,273 @@ test("a wide pass earns evidence only through continuous actual separation and p
     c.detach();
   }
 });
+
+function woundedWinner(mode) {
+  const rows={21:{name:"Duel",wcid:1701,level:21,flags:20,distance:3}};
+  const f=scene(rows),{h,c,combat,memory:m,tick,step,inventory}=f;
+  m.level=c.stats.level=26;
+  const now=100000000,vit=c.stats.vitals[1];
+  if(mode==="kit") {
+    inventory.push({guid:82,wcid:1798,equipMask:0,itemType:128,stackSize:1,flags:0x10000});
+    h.GetPlayerId=()=>301;
+    h.TryGetObjectAppraisal=guid=>guid===82?{guid,identifySuccess:true,
+      properties:{ints:{Structure:8},floats:{HealkitMod:1}}}:null;
+    h.UseItemOnTarget=()=>true;
+  }
+  if(mode==="small")vit.current=78;
+  combat.locked=21;tick(now);
+  combat.kills=mode==="none"?0:1;
+  combat.lastKillGuid=mode==="unmatched"?81:21;
+  combat.locked=mode==="engaged"?23:0;
+  combat.attacker=mode==="quiet"?0:99;
+  delete rows[21];
+  if(mode==="engaged")rows[23]={flags:20,wcid:1703,level:18,distance:3};
+  if(mode!=="alone")rows[22]={flags:20,wcid:1702,distance:mode==="far"?49:mode==="near"?8:32};
+  m.types[1702]={at:now-90000,level:mode==="peer"?26:44,variable:mode==="variable"};
+  if(mode==="read")rows[22].level=44;
+  if(mode==="uncertain")h.snap.pose.cellResolved=false;
+  if(mode==="max")vit.max=102;
+  if(mode==="indoor")h.snap.pose.objCellId=0x23100105;
+  if(mode==="busy")c.goal={kind:"talk",guid:12,wcid:918,start:now,key:"talk:busy"};
+  vit.current=mode==="mild"?69:56;
+  if(mode==="gap"){c.now=now+500;c.observe({continuous:false});}
+  else step(now+(mode==="late"?1750:500));
+  return f;
+}
+
+test("a badly wounded winner can start leaving a distant threat while treating a recent health loss",()=>{
+  for(const mode of ["kit","steady","read","max","quiet","unmatched","none","small","gap",
+      "far","near","variable","alone","engaged","peer","uncertain","indoor","busy","late","mild"]) {
+    const {c,combat,events,memory:m,router}=woundedWinner(mode);
+    const flight=events.find(e=>e.type==="retreat" && e.wound);
+    const yes=["steady","kit","read"].includes(mode);
+    assert.equal(!!flight,yes,mode);
+    if(yes) {
+      assert.equal(flight.wound,44);
+      assert.equal(flight.cause,"outmatched");
+      assert.ok(!combat.locked);
+      assert.equal(c.bot.router.state,"WALK",mode);
+      if(mode==="kit")assert.ok(m.pending?.kind==="heal" && m.pending.retreat);
+    }
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+    c.detach();
+  }
+});
+
+test("an observed main hand restore permits assessment without authorizing an ordinary sale",async()=>{
+  const {weaponStudy}=await import("../rynth/cybernetic/player_weapons.js");
+  const {spareItems}=await import("../rynth/cybernetic/player_policy.js");
+  for(const mode of ["valid","other","old","wrong step","new copy","wrong kind","failed","interrupt","untrained","old skill","wrong type","requirement","cooldown"]) {
+    const w={...trialMelee(16),protectedItem:true}, side=trialMelee(8,17,102);
+    const r={skill:92,value:121,n:2,total:0,hits:3,last:0,at:59500};
+    const c={now:60000,stats:{skills:{92:{training:2,current:121}}},memory:{cooldown:{},types:{},
+      encounters:{profiles:{"927/2":{enemy:23,strikes:{16:r}}}}}};
+    const study=weaponStudy(c,()=>w);
+    const receipt={guid:w.guid,wcid:w.wcid,magic:true,step:"restore",kind:"equip",mask:0x100000};
+    if(mode==="other")receipt.guid++;
+    if(mode==="wrong step")receipt.step="restore-secondary";
+    if(mode==="wrong kind")receipt.kind="cast";
+    if(mode==="interrupt")receipt.interrupted=true;
+    study.result(receipt,mode!=="failed");
+    if(mode==="old"){c.now+=21600001;r.at=c.now-2000;}
+    if(mode==="new copy")w.wcid++;
+    if(mode==="untrained")c.stats.skills[92].training=1;
+    if(mode==="old skill")w.skill=91;
+    if(mode==="wrong type")w.damageType=2;
+    if(mode==="requirement")w.requirements=[[1,92,130]];
+    const kit=[w,side],known=new Map(kit.map(w=>[w.guid,w]));
+    const next=study.choice({guid:41,wcid:927,level:23},kit,known,()=>mode==="cooldown");
+    assert.equal(!!next,mode==="valid",mode);
+    if(next) {
+      assert.equal(next.guid,side.guid);
+      study.sent(next);
+      w.equipMask=0;
+      study.result(next,false);
+      assert.equal(study.recover(kit,known).guid,w.guid);
+    }
+    assert.deepEqual(spareItems(kit,known,new Set([w.guid])),[]);
+  }
+});
+
+test("a stale combat reading can be refreshed by an actual measurement of the same level",()=>{
+  for(const mode of ["old","fresh","unknown","mage","unarmed","changing","different","no lock","late"]) {
+    const w=trialMelee(3),rows={14:{name:"Target",wcid:811,flags:20,distance:4}};
+    const {c,h,tick,combat,ids,memory:m}=scene(rows,mode==="unarmed"?[]:[w]);
+    const now=100000000;
+    m.types[811]={level:20,at:now-(mode==="fresh"?5000:86400000),variable:mode==="changing"};
+    if(mode==="unknown")delete m.types[811];
+    c.stats.skills={92:{training:2,current:121}};
+    h.TryGetObjectAppraisal=guid=>guid===w.guid?{guid,identifySuccess:true,
+      properties:{ints:{ValidLocations:0x100000}},
+      weaponProfile:{damage:20,damage_type:3,weapon_skill:92,damage_variance:0}}:null;
+    h.GetCurrentCombatMode=()=>mode==="mage"?8:2;
+    combat.locked=mode==="no lock"?0:14;
+    tick(now);
+    const before=ids.length;
+    tick(now+750);
+    if(mode==="old")assert.deepEqual(ids,[14]);
+    if(["mage","fresh","no lock","unarmed"].includes(mode))assert.equal(ids.length,before,mode);
+    if(mode==="late") {
+      assert.equal(c.weapons.start({estimate:20,wcid:811},2),undefined);
+      tick(now+1500);
+      assert.deepEqual(ids,[14]);
+      assert.equal(m.types[811].at,now-86400000);
+    } else if(mode!=="unknown"){
+      rows[14].level=mode==="different"?24:20;
+      tick(now+1500);
+      if(mode==="changing" || mode==="different")
+        assert.equal(c.weapons.start({level:20,wcid:811},2),undefined);
+      else if(!["mage","unarmed"].includes(mode)){
+        assert.equal(m.types[811].at,mode==="fresh"?now-5000:now+1500);
+        assert.equal(c.weapons.start({estimate:20,wcid:811},2)?.foe,20);
+      }
+    }
+    c.detach();
+  }
+});
+
+test("portable valuables compete with actual worn value, room, available burden and category diversity",async()=>{
+  const {ordinaryDrop,portableReserve}=await import("../rynth/cybernetic/player_policy.js");
+  const equipped={guid:31,wcid:92,itemType:0x8000,value:300,equipMask:0x2000000};
+  const make=(id,type=8,value=700,weight=7)=>({guid:id,wcid:20+id,itemType:type,value,weight,
+    stackSize:1,maxStackSize:1,equipMask:0,flags:0});
+  const loot=make(80), h={TryGetObjectWcid:id=>loot.wcid,TryGetObjectDescFlags:()=>0,
+    TryGetObjectIntProperty:(id,k)=>({1:loot.itemType,19:loot.value,11:loot.maxStackSize,
+      12:loot.stackSize,5:loot.weight,33:loot.bonded,114:loot.attuned})[k],
+    TryGetEncumbrance:()=>6000,TryGetBurden:()=>43,
+    TryGetObjectAppraisal:guid=>({guid,wcid:loot.wcid,identifySuccess:true,properties:{ints:{}}})};
+  const take=(kit=[equipped],free=33)=>ordinaryDrop(h,loot.guid,kit,new Map(kit.map(i=>[i.guid,i])),{},free);
+  assert.equal(take(),"pickup");
+  assert.equal(take([equipped],16),"skip");
+  assert.equal(take([]),"skip");
+  for(const change of [{value:360},{weight:101},{weight:undefined},{stackSize:2},{bonded:1},{attuned:1},{maxStackSize:30}]){
+    Object.assign(loot,change);
+    assert.equal(take(),"skip",JSON.stringify(change));
+    delete loot.bonded;delete loot.attuned;Object.assign(loot,make(80));
+  }
+  const a=make(70),b=make(71,8,500),d=make(72,0x800,380),kit=[equipped,a,b,d];
+  assert.equal(take([equipped,a]),"pickup");
+  assert.equal(take([equipped,a,b]),"skip");
+  assert.equal(take([equipped,{...a,wcid:loot.wcid}]),"skip");
+  const held=portableReserve(kit,new Map(kit.map(i=>[i.guid,i])));
+  assert.deepEqual([...held],[a.guid,d.guid]);
+  h.TryGetBurden=()=>89;assert.equal(take(),"skip");
+});
+
+test("a short pack can earn one ordinary container only after comparing capacity and confirming delivery",()=>{
+  for(const mode of ["buy","same kind","empty","spacious","full","protect slot","ordinary listing","cash","unsafe burden",
+      "unknown burden","unknown weight","unknown capacity","quoted","missing","wrong count","changed capacity","in pack",
+      "protected","busy","currency","impostor","stale","lost space","different cash","wrong slot","duplicate","wrong id"]) {
+    const held={guid:15,wcid:377,itemType:128,equipMask:0,stackSize:1,flags:0x10000};
+    const cash={guid:20,wcid:166,itemType:64,stackSize:600,value:mode==="cash"?30:600};
+    const f=scene({34:{wcid:816,distance:1,flags:516,itemType:16}},[held,cash]);
+    const {c,h,calls,ids,events,memory:m,step,inventory}=f;
+    const goods=[{itemGuid:77,wcid:811,itemType:512,value:10,stackSize:1,name:"First",packSlot:true},
+      {itemGuid:78,wcid:812,itemType:512,value:33,stackSize:1,name:"Another",packSlot:true}];
+    if(mode==="ordinary listing")for(const item of goods)item.packSlot=false;
+    const v={vendorGuid:34,alternateCurrencyWcid:mode==="currency"?11:0,sellMultiplier:1,items:goods};
+    const pack={guid:87,wcid:812,itemType:512,itemsCapacity:29,stackSize:1,requiresBackpackSlot:true,
+      equipMask:0,containerId:0};
+    if(mode==="same kind" || mode==="wrong id")inventory.push({...pack,guid:84});
+    let rooms=mode==="protect slot" || mode==="empty"?1:mode==="full"?0:3;
+    Object.assign(h,{GetPlayerId:()=>39,TryGetPackRoom:()=>({freeItemSlots:mode==="empty"?0:mode==="spacious"?17:10,
+        main:{free:5},containers:{free:rooms}}),TryGetVendorState:()=>v,TryGetVendorProfile:()=>null,
+      TryGetEncumbrance:()=>mode==="unknown burden"?undefined:5100,TryGetBurden:()=>mode==="unsafe burden"?90:38,
+      TryGetObjectAppraisal:guid=>{
+        if(guid===15)return {guid,identifySuccess:true,properties:{ints:{Structure:17},floats:{HealkitMod:1}}};
+        const i=goods.find(o=>o.itemGuid===guid);
+        if (!i || !ids.includes(guid) || mode==="busy") return null;
+        return {guid,wcid:i.wcid,name:mode==="impostor"?"Other":i.name,identifySuccess:true,properties:{ints:{
+          ItemType:512,Value:i.value,EncumbranceVal:mode==="unknown weight"?undefined:81,
+          Bonded:mode==="protected"?1:0,ItemsCapacity:mode==="unknown capacity"?undefined:guid===77?15:29}}};
+      },BuyFromVendor:(g,rows,currency)=>!!calls.push(["buy",g,rows,currency])});
+    step(100000);
+    assert.equal(m.pending?.kind,"shop",mode);
+    m.pending.opened=true;
+    step(100500);
+    for(let t=101000;t<=108000;t+=500) {
+      if(mode==="lost space")rooms=0;
+      if(mode==="stale")v.sellMultiplier+=.125;
+      step(t);
+      if(m.pending?.kind==="buy")break;
+    }
+    const purchased=["buy","same kind","empty","quoted","missing","wrong count","changed capacity","in pack",
+      "different cash","wrong slot","duplicate","wrong id"].includes(mode);
+    const buys=calls.filter(a=>a[0]==="buy");
+    assert.equal(buys.length,purchased?1:0,JSON.stringify({mode,buys,ids,seen:events.slice(-2)}));
+    if(purchased) {
+      assert.deepEqual(buys[0],["buy",34,[{itemGuid:78,amount:1}],0]);
+      assert.equal(m.pending.capacity,29);
+      if(mode==="different cash")cash.value-=30;
+      else if(mode!=="quoted")cash.value-=33;
+      if(mode==="wrong count")pack.stackSize=2;
+      if(mode==="changed capacity")pack.itemsCapacity=7;
+      if(mode==="in pack")pack.containerId=20;
+      if(mode==="wrong slot")pack.requiresBackpackSlot=false;
+      if(mode==="wrong id")inventory.at(-1).guid=98;
+      if(mode==="duplicate")inventory.push({...pack});
+      if(mode!=="missing")inventory.push(pack);
+      const now=c.now;
+      for(let t=now+500;t<=now+9000;t+=500)step(t);
+      assert.equal(m.metrics.purchases,["buy","same kind","empty"].includes(mode)?1:0,mode);
+      assert.equal(calls.filter(a=>a[0]==="buy").length,1);
+    }
+    assert.ok(!events.some(e=>e.type==="error"),mode);
+    c.detach();
+  }
+});
+
+test("a native pack inspection needs an actual stock merge and stable measurements",async()=>{
+  const {stockInspector}=await import("../rynth/cybernetic/player_policy.js");
+  for(const mode of ["ordinary","numeric","delayed","no request","no reply","already merged","denied",
+      "same label","different class","changed slot","changed capacity","changed weight","conflict","category",
+      "spells","unknown weight","pack storage","stack","attuned","unmatched"]) {
+    const item={itemGuid:77,wcid:61,name:"Satchel",itemType:512,packSlot:true,value:25,stackSize:1};
+    const raw={inspection:{guid:77,name:item.name,kind:"item"},wcid:item.wcid,name:item.name,spellBook:[],
+      properties:{ints:{Value:25,ItemType:512,ItemsCapacity:28,EncumbranceVal:50},bools:{}}};
+    const {ints:i,bools:b}=raw.properties;
+    const h={s:{liveInspection:(id,stock)=>{assert.equal(id,77);assert.equal(stock,true);return JSON.stringify(raw);}},
+      TryGetObjectAppraisal:()=>undefined};
+    const reader=stockInspector(h);
+    if(mode==="already merged") b.UnlimitedUse=false;
+    if(mode==="delayed") delete i.ItemsCapacity;
+    if(mode==="numeric") raw.properties.ints={1:512,5:50,6:28,19:25};
+    assert.equal(reader.readStorage(item,0),undefined);
+    if(mode!=="no request") reader.ask(item,id=>id===77 && mode!=="denied",true);
+    if(mode!=="no reply") b.UnlimitedUse=false;
+    if(mode==="delayed") i.ItemsCapacity=28;
+    if(mode==="same label") raw.inspection.guid++;
+    if(mode==="different class") raw.wcid++;
+    if(mode==="changed slot") item.packSlot=false;
+    if(mode==="changed capacity") i.ItemsCapacity++;
+    if(mode==="changed weight") i.EncumbranceVal++;
+    if(mode==="conflict") i[5]=1;
+    if(mode==="category") i.ItemType=8;
+    if(mode==="spells") raw.spellBook=[123];
+    if(mode==="unknown weight") delete i.EncumbranceVal;
+    if(mode==="pack storage") i.ContainersCapacity=1;
+    if(mode==="stack") i.MaxStackSize=25;
+    if(mode==="attuned") i.Attuned=1;
+    if(mode==="unmatched") raw.name+="?";
+    const ok=["ordinary","numeric","delayed"].includes(mode);
+    assert.deepEqual(reader.readStorage(item,1000),ok?{capacity:28,weight:50}:undefined,mode);
+  }
+});
+
+test("a verified spare can be sold without offering the portable reserve or trusting mismatched loot",async()=>{
+  const {spareItems,ordinaryDrop,portableReserve}=await import("../rynth/cybernetic/player_policy.js");
+  const worn={guid:23,wcid:81,itemType:1,value:120,equipMask:16};
+  const keep={guid:29,wcid:32,itemType:128,name:"Plain",value:200,stackSize:1,flags:0,inert:true,weight:5};
+  const spare={...keep,guid:31}, pack=[worn,spare,keep], known=new Map(pack.map(i=>[i.guid,i]));
+  assert.deepEqual([...portableReserve(pack,known)],[29]);
+  assert.deepEqual(spareItems(pack,known,new Set([31,29])),[spare]);
+  assert.deepEqual(spareItems(pack,known,new Set([29])),[]);
+  const h={TryGetObjectWcid:()=>32,TryGetObjectDescFlags:()=>0,TryGetEncumbrance:()=>2300,TryGetBurden:()=>41,
+    TryGetObjectIntProperty:(_,key)=>({1:8,5:5,19:200})[key]};
+  for (const props of [{Value:3},{19:2},{StackSize:2},{MaxStackSize:10},{RareId:52},
+      {ItemType:128},{EncumbranceVal:0},{wcid:83},{}]) {
+    h.TryGetObjectAppraisal=guid=>({guid,wcid:props.wcid ?? 32,identifySuccess:true,properties:{ints:props}});
+    assert.equal(ordinaryDrop(h,29,[worn],new Map(),{},22),Object.keys(props).length?"skip":"pickup",
+      JSON.stringify(props));
+  }
+});

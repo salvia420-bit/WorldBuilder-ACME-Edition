@@ -38,7 +38,7 @@ import { competitiveFight, economy, REVIEW_MS, walkingCost } from "./player_econ
 import { componentShelf, freshMarket, marketStudy, materialStock, merchantSearch, resupplyPlan } from "./player_supply.js";
 import { strategy } from "./player_strategy.js";
 import { investment } from "./player_returns.js";
-import { advance, balance, countSupply, engage, engagementRange, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
+import { advance, balance, countSupply, engage, engagementRange, extraStorage, fraction, healingSkill, hostile, needSupply, ordinaryDrop, packInspector, partialStack, portableReserve, receipt, roomForDrops, spareItems, stackPlan, stockInspector, supplyFlags, supplyStock, supplyTarget, trade, upgrade } from "./player_policy.js";
 
 const coord = ({objCellId,x,y,z})=>({objCellId,x,y,z});
 const objectKey=p=>p.kind+":"+p.wcid+":"+tile(p);
@@ -808,6 +808,10 @@ export function drivePlayer(c) {
               const variable=prev?.level>0;
               m.types[wcid]={level,at:c.now,variable};
               emit("measured-level",{wcid,level,variable});
+            } else if (!prev.variable && prev.level===level && c.now-prev.at>=60000) {
+              // An unchanged direct reading is still fresh evidence.
+              // Never refresh from an estimate or a different species.
+              prev.at=c.now;
             }
           }
         }
@@ -955,6 +959,14 @@ export function drivePlayer(c) {
     for (const p of live) if (p.kind==="portal" && p.distance<45 && needsQuest(m.places[objectKey(p)]?.outcome))
       social.portalHint(p.guid,objectKey(p));
     for (const row of unknown) request(row.guid,idKey(row));
+    // A stale reading cannot support a weapon comparison. Recheck
+    // a locked opponent early enough to observe subsequent contacts.
+    if (combat.locked && !escape && !shop && !m.pending && c.now>=assess &&
+        !practice.busy() && h.GetCurrentCombatMode?.()===2) {
+      const p=live.find(q=>q.guid===combat.locked && q.estimate);
+      if (p && c.now-m.types[p.wcid].at>=86400000 && due(p.guid,idKey(p),60000) &&
+          known.get(instrument()?.guid)?.itemType===1) request(p.guid,idKey(p));
+    }
     for (const [id,p] of seen) if (c.now-p.at>8000) seen.delete(id);
     for (const [id,at] of requested) if (c.now-at>=60000) requested.delete(id);
     items=h.TryGetPlayerInventory();
@@ -968,7 +980,7 @@ export function drivePlayer(c) {
     // the client's healer flag order requests, never certify a charge.
     let candidate, priority=0;
     for (const i of items) {
-      if (![1,2,4,32,128,0x100,0x2000,0x8000,0x400000].includes(i.itemType) &&
+      if (![1,2,4,8,32,128,0x100,0x800,0x2000,0x8000,0x80000,0x400000].includes(i.itemType) &&
           !(combining && partialStack(i)) && !(h.TryGetObjectDescFlags(i.guid)&supplyFlags) &&
           !m.kitTypes.includes(i.wcid) && !(shop?.delivery && shop.delivery.wcid===i.wcid)) continue;
       const row=inspectCarried(i);
@@ -1111,8 +1123,10 @@ export function drivePlayer(c) {
       const coins=balance(h,items,0);
       const sizes=study.sizeReport();
       const arms=weapons.summary(items,known);
+      const reserve=portableReserve(items,known);
       emit("survey",{...survey,appraised:known.size,carried:items.length,
         ...(arms && {arms}),
+        ...(reserve.size && {valuables:reserve.size}),
         ...(sizes && {sizes}),
         ...(outerChecks && {outerChecks}),
         ...(outerReadings && {outerReadings}),
@@ -2265,7 +2279,7 @@ export function drivePlayer(c) {
   // A nearby unidentified creature need not be the one attacking.
   // During an ordinary walk, two distinct visible opponents beyond
   // even the highest trial level can make waiting for a hit costly.
-  function overmatched(pose,cleared) {
+  function overmatched(pose,cleared,loss) {
     if (escape || fight || combat.locked || shop || m.pending || !(m.level>0) ||
         !isOutdoorCell(pose.objCellId) || pose.cellResolved===false ||
         !combat.underAttack()) return;
@@ -2275,6 +2289,15 @@ export function drivePlayer(c) {
     const fresh=cleared && (walk || !c.goal) && !returns.length;
     const pressed=fresh && hp()<.9;
     if (!walk && !fresh) return;
+    // A win can coincide with a large wound. If two more losses of
+    // that size would be lethal and a stronger bystander remains in
+    // view, begin moving while treating it. The bystander need not
+    // have caused the wound. Never disengage a live fight on this cue.
+    if (pressed && hp()>=.52 && hp()<=.7 && loss*2>=c.stats.vitals[1].current &&
+        !live.some(p=>p.guid!==cleared && nearbyFoe(p) && p.distance<=12) &&
+        live.some(p=>p.guid && p.guid!==cleared && p.wcid && p.at===c.now && p.resolvedNear &&
+          !p.uncertainPosition && p.distance>12 && levelOf(p)>1.2*m.level &&
+          !m.types[p.wcid]?.variable)) return {loss};
     const near=new Set(), measured=new Set(), high=new Set();
     let closing, first, direct, imminent;
     const limit=trialCeiling(m.level);
@@ -2712,6 +2735,8 @@ export function drivePlayer(c) {
           distance(pose,quietRest)>1.5) quietRest={...coord(pose),at:c.now,max,health};
       quietRest.last=c.now;
     }
+    const sudden=continuous && c.now>previousSurvey && c.now-previousSurvey<=1500 &&
+      viewMax===c.stats.vitals[1].max && viewHp<=viewMax && health<viewHp ? viewHp-health : 0;
     lastHealth=health;
     checkStep(pose,health,continuous);
     dry.observe(pose,pressured);
@@ -2869,7 +2894,7 @@ export function drivePlayer(c) {
       hp()<=.7 && !isEnvCellId(pose.objCellId) && depleted() && exposedWhileWeak(threat) &&
       study.hitAfter(c.now-3000);
     const caught=failedRest(pose,continuous);
-    const outmatched=overmatched(pose,cleared);
+    const outmatched=overmatched(pose,cleared,sudden);
     const areaRisk=outmatched || switchLoss;
     if (!escape && !stand && (risk || exposedCare || crowdedCare || unprotected || caught || areaRisk || ((hp()<.52 || stam()<.2) && (threat || combat.underAttack())) ||
         (threat && levelOf(threat)>1.2*m.level && !sameChallenge(fight,threat) &&
@@ -2885,6 +2910,7 @@ export function drivePlayer(c) {
       model.caution();
       pinned=undefined;
       escape={until:c.now+15000,from:coord(pose),foe:areaRisk?undefined:(fight || threat)?.guid,crowdedCare};
+      if (outmatched?.loss) escape.wound=outmatched.loss;
       if (isOutdoorCell(pose.objCellId) && pose.cellResolved!==false) {
         if (typeof h.s?.entityIsProjectile==="function")
           escape.launches={before:launchCount(h.s),active:recentFlights(h.s)?.length || 0,checks:0};
@@ -2943,6 +2969,7 @@ export function drivePlayer(c) {
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
         ...(outmatched==="closing" && {closing:true}),
         ...(outmatched?.converging && {converging:outmatched.converging}),
+        ...(escape.wound && {wound:escape.wound}),
         ...(switchLoss && {loss:switchLoss}),
         ...(crowdedCare && {crowdedCare:true}),
         ...(failed && {challenge:failed}),
@@ -3224,8 +3251,7 @@ export function drivePlayer(c) {
         const id=item.itemGuid;
         if (!id || !item.wcid || item.stackSize!==1 || !(item.value>0)) continue;
         singles++;
-        // A backpack-slot listing is examined only as equipment for
-        // spell preparation. Do not spend its request on a supply quote.
+        // Keep storage and spell preparation separate from supply quotes.
         if (item.packSlot) continue;
         if (item.itemType===0x2000) written++;
         if (item.itemType===0x1000 && !item.packSlot) components++;
@@ -3324,6 +3350,12 @@ export function drivePlayer(c) {
         if (offer?.waiting) return;
         order=offer?.order;
       }
+      if (!order && (spare || share && freeToAsk) && pack.free<=16 && !shop.delivery &&
+          stock.kitUses>=6 && !blocked("marketStorage")) {
+        const space=extraStorage(h,shop,v,items,money,c.now,due,request);
+        if (space?.waiting) return;
+        order=space?.order;
+      }
       if (share && !order) supplyEnquiry();
       if (spare && written && !order && !stats.orders && !blocked("marketLesson")) {
         const lesson=lessonOffer(h,v,items,known,c.stats,pack,money,shop,blocked,due,m.magic,c.now,scrolls);
@@ -3354,6 +3386,10 @@ export function drivePlayer(c) {
       } else if (order?.kind==="buy" && money-order.cost<shop.reserve) return;
       if (order && !blocked("trade:"+guid)) {
         if (order.lesson) m.cooldown.marketLesson=c.now+3600000;
+        if (order.capacity) {
+          shop.storageSent=true;
+          m.cooldown.marketStorage=c.now+1800000;
+        }
         if (order.parts || order.focusSpell) m.cooldown.marketMaterials=c.now+1800000;
         if (order.focusSpell) m.cooldown.focusTrial=c.now+21600000;
         if (order.parts && shop.focus) shop.focus.remaining=0;
@@ -3528,7 +3564,7 @@ export function drivePlayer(c) {
       const threading=uncertainCrowd && isFreeWalk(g) && fieldWalk(g);
       if (threading) g={...g,crowdCrossings:risk};
       if (risk && !escape) g={...g,exposed:true};
-      if (escape?.crowdedCare && !risk && crossings(pose,g,hard,48)) priority-=64;
+      if ((escape?.crowdedCare || escape?.wound) && !risk && crossings(pose,g,hard,48)) priority-=64;
       if (risk) {
         if (g.kind==="hunt" && !combat.underAttack()) return;
         priority-=80+(escape || threading ? 24*(risk-1) : 0);

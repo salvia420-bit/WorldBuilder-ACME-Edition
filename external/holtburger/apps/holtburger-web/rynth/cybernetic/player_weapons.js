@@ -23,8 +23,8 @@ export function meanDamage(row,stats) {
     row.damage*(1-row.variance/2) : 0;
 }
 
-function trialReady(row,stats) {
-  return row?.flags!=null && !row.protectedItem && !row.role && !row.lesson && !!mask(row.damageType) &&
+function trialReady(row,stats,restored=false) {
+  return row?.flags!=null && (!row.protectedItem || restored) && !row.role && !row.lesson && !!mask(row.damageType) &&
     integer(row.guid) && integer(row.wcid) && meanDamage(row,stats)>0 && meets(row.requirements,stats) &&
     integer(stats.skills[row.skill].current);
 }
@@ -76,6 +76,17 @@ export function weaponStudy(c,held) {
   const recent=new Map();
   let prepared, restore, lastView;
   let contacts=0, bouts=0, zeros=0;
+  let proven, filtered;
+  // Gear protected from ordinary replacement can still be a usable
+  // main hand. Only trust the exact piece re-equipped after practice
+  // in this session and recheck requirements. Never relax sale rules.
+  const restored=w=>!!(proven && proven.guid===w?.guid && proven.wcid===w.wcid &&
+    proven.skill===w.skill && proven.type===w.damageType && c.now>=proven.at && c.now-proven.at<life);
+  const usableNow=w=>trialReady(w,c.stats,restored(w));
+  function rejected(reason) {
+    filtered ??= {};
+    filtered[reason]=Math.min(65535,(filtered[reason] || 0)+1);
+  }
   // Count ordinary contacts in place. Send one compact summary per
   // survey when something changed, without recording every swing.
   function summary(items,known) {
@@ -84,17 +95,18 @@ export function weaponStudy(c,held) {
     for (const i of items) if (i.itemType===1) {
       carried++;
       const row=known.get(i.guid);
-      if (row?.wcid!==i.wcid || !trialReady(row,c.stats)) continue;
+      if (row?.wcid!==i.wcid || !usableNow(row)) continue;
       usable++;
       kinds|=row.damageType;
     }
     const view={carried,usable,kinds,...(w?.itemType===1 && {
       type:mask(w.damageType),skill:w.skill,mean:Math.round(10*meanDamage(w,c.stats))/10,
-      ready:trialReady(w,c.stats)})};
+      ready:usableNow(w),...(w.protectedItem && {protected:true}),...(restored(w) && {restored:true})})};
     const key=JSON.stringify(view);
-    if (!contacts && key===lastView) return;
+    if (!contacts && !filtered && key===lastView) return;
     lastView=key;
-    const report={...view,contacts,bouts,zeros};
+    const report={...view,contacts,bouts,zeros,...(filtered && {filtered})};
+    filtered=undefined;
     contacts=bouts=zeros=0;
     return report;
   }
@@ -121,10 +133,13 @@ export function weaponStudy(c,held) {
   }
   function hit(f,a) {
     const s=f.weapon;
-    if (!s || s.skip || a.mode!=="melee" || a.critical || !a.element || !Number.isSafeInteger(a.damage) ||
-        a.damage<0 || c.bot.combat.locked!==f.guid) return;
+    if (a.mode!=="melee" || a.critical || !Number.isSafeInteger(a.damage) || a.damage<0) return;
+    if (!s) return rejected("unread");
+    if (s.skip) return;
+    if (!a.element) return rejected("untyped");
+    if (c.bot.combat.locked!==f.guid) return rejected("unlocked");
     if (!(a.element&s.mask) || s.element && s.element!==a.element || !current(s)) {
-      s.skip=true; return;
+      s.skip=true; return rejected("changed");
     }
     if (s.hits>=12) return;
     s.element=a.element;
@@ -133,10 +148,11 @@ export function weaponStudy(c,held) {
   }
   function finish(f,result,row,base) {
     const s=f.weapon,now=c.now;
-    if (!s?.hits || s.skip || f.switched || f.split || f.openingGroup!==1 || f.group!==1 ||
+    if (!s?.hits || s.skip) return;
+    if (f.switched || f.split || f.openingGroup!==1 || f.group!==1 ||
         f.mode!==2 || (f.enemy || row.enemy || s.foe)!==s.foe || f.level!==c.stats?.level || !current(s) ||
         c.memory.types?.[f.wcid]?.variable || !(result==="wins" || result==="retreats") ||
-        recent.get(f.guid)>now-120000) return;
+        recent.get(f.guid)>now-120000) return rejected("mixed");
     if (recent.size>=64) recent.delete(recent.keys().next().value);
     recent.set(f.guid,now);
     const ratio=Math.min(400,Math.round(100*s.total/(s.mean*s.hits)));
@@ -154,7 +170,7 @@ export function weaponStudy(c,held) {
     if (!foe ||
         !db || blocked("wear:"+hand) || blocked("compare-weapon")) return;
     const row=db.profiles?.[p.wcid+"/2"], w=held();
-    if (!row?.strikes || row.enemy && row.enemy!==foe || !trialReady(w,stats) || w.equipMask!==hand ||
+    if (!row?.strikes || row.enemy && row.enemy!==foe || !usableNow(w) || w.equipMask!==hand ||
         !items.some(i=>i.guid===w.guid && i.wcid===w.wcid && i.equipMask===hand) ||
         items.some(i=>i.guid!==w.guid && (i.equipMask&hand || i.itemType===1 && i.equipMask))) return;
     const skill={id:w.skill,value:stats.skills[w.skill].current};
@@ -190,7 +206,7 @@ export function weaponStudy(c,held) {
       if (item.equipMask || item.itemType!==1 || blocked("equip:"+item.guid)) continue;
       const next=known.get(item.guid);
       if (next?.skill!==w.skill || next.wcid!==item.wcid || next.guid!==item.guid ||
-          next.equipMask || next.damageType===w.damageType || !trialReady(next,stats)) continue;
+          next.equipMask || next.damageType===w.damageType || !usableNow(next)) continue;
       const alt=estimate(next);
       // A promising first alternative gets a second independent
       // comparison even if ordinary upkeep re-equipped the old weapon.
@@ -214,6 +230,12 @@ export function weaponStudy(c,held) {
   // just because the new candidate is cooling down. One local attempt,
   // still requiring the original item in the pack and no new weapon.
   function result(p,ok) {
+    if (p.magic && p.kind==="equip" && p.step==="restore" && p.mask===hand) {
+      const w=held();
+      proven=ok && !p.interrupted && w?.guid===p.guid && w?.wcid===p.wcid &&
+        w?.equipMask===hand && trialReady(w,c.stats,true) ?
+        {guid:w.guid,wcid:w.wcid,skill:w.skill,type:w.damageType,at:c.now} : undefined;
+    }
     if (!p.comparison || p.guid!==prepared?.guid || ok) return;
     if (prepared.before && !p.interrupted) restore={...prepared.before,at:c.now};
     prepared=undefined;
@@ -225,7 +247,7 @@ export function weaponStudy(c,held) {
       restore=undefined; return;
     }
     const w=known.get(target.guid);
-    if (w?.wcid!==target.wcid || w.equipMask || !trialReady(w,c.stats) ||
+    if (w?.wcid!==target.wcid || w.equipMask || !usableNow(w) ||
         !items.some(i=>i.guid===target.guid && i.wcid===target.wcid && !i.equipMask)) return;
     restore=undefined;
     return {kind:"equip",key:"equip:"+w.guid,guid:w.guid,wcid:w.wcid,mask:hand,change:"restore"};

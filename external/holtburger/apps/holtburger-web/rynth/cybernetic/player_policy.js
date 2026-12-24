@@ -123,6 +123,9 @@ function stockView(h,item,pack=false) {
   } catch { return; }
 }
 const merged=a=>a?.properties.bools.UnlimitedUse ?? a?.properties.bools[63];
+// Numeric and named property keys can occur together after a merge.
+// A disagreement disqualifies a quote even if the preferred key fits.
+const agrees=(p,key,id,value)=>(p?.[key]==null || p[key]===value) && (p?.[id]==null || p[id]===value);
 // Never combine a stock reply with properties for an unrelated entity
 // or a different listing, even if they share a template or a label.
 export function stockInspector(h) {
@@ -134,7 +137,8 @@ export function stockInspector(h) {
     if (!request(id)) return false;
     const pending=!!before && merged(before)==null;
     if (pack || pending)
-      asked.set(id,{wcid:item.wcid,name:item.name,value:item.value,type:item.itemType,next:0,pack,pending});
+      asked.set(id,{wcid:item.wcid,name:item.name,value:item.value,type:item.itemType,next:0,pack,pending,
+        ...(pack && item.itemType===512 && before && {initial:before.properties.ints})});
     return true;
   }
   function read(item,now) {
@@ -150,7 +154,7 @@ export function stockInspector(h) {
   }
   // Backpack-slot stock is never a consumable or a written lesson.
   // Keep the public description inside the current appraisal only.
-  function readPack(item,now) {
+  function packDetails(item,now) {
     const guid=item.itemGuid, q=asked.get(guid);
     if (!q?.pack || now<q.next || item.packSlot!==true || item.stackSize!==1 ||
         item.wcid!==q.wcid || item.value!==q.value || item.name!==q.name || item.itemType!==q.type) return;
@@ -160,16 +164,35 @@ export function stockInspector(h) {
     const a=reply ?? (q.pending && stockView(h,item,true));
     if (!a || !reply && typeof merged(a)!=="boolean") {q.next=now+500;return;}
     const {ints:i,strings:s}=a.properties || {};
-    if (!s || !i || (i.ItemType ?? i[1] ?? item.itemType)!==item.itemType ||
+    if (!i || (i.ItemType ?? i[1] ?? item.itemType)!==item.itemType ||
         (i.Value ?? i[19])!==item.value || (i.StackSize ?? i[12] ?? 1)!==1) return;
     const row=itemProperties(reply?h:undefined,{...item,guid},a);
     if (reply && row.flags==null || row.protectedItem || row.role || row.special || row.lesson ||
         row.validLocations || row.armor || row.skill || row.charges) return;
+    return {s,i,row,initial:q.initial};
+  }
+  function readStorage(item,now) {
+    if (item.itemType!==512) return;
+    const details=packDetails(item,now);
+    if (!details || details.row.requirements.length || details.row.boost) return;
+    const {i,row}=details;
+    const capacity=i.ItemsCapacity ?? i[6], others=i.ContainersCapacity ?? i[7] ?? 0;
+    for (const p of [details.initial,i]) if (p && (!agrees(p,"ItemType",1,512) ||
+        !agrees(p,"Value",19,item.value) || !agrees(p,"StackSize",12,1) ||
+        !agrees(p,"ItemsCapacity",6,capacity) || !agrees(p,"ContainersCapacity",7,0) ||
+        !agrees(p,"EncumbranceVal",5,row.weight) || p.MaxStackSize>1 || p[11]>1)) return;
+    if (!(Number.isSafeInteger(capacity) && capacity>0 && capacity<=255 && others===0 &&
+          Number.isSafeInteger(row.weight) && row.weight>=0)) return;
+    return {capacity,weight:row.weight};
+  }
+  function readPack(item,now) {
+    const s=packDetails(item,now)?.s;
+    if (!s) return;
     const lines=[s.Use ?? s[14],s.ShortDesc ?? s[15],s.LongDesc ?? s[16]].filter(t=>t!=null);
     if (!lines.length || lines.some(t=>typeof t!=="string" || t.length>768)) return;
     return lines.join(" ");
   }
-  return {ask,read,readPack};
+  return {ask,read,readPack,readStorage};
 }
 
 // Some identify replies list the written lesson alongside item magic,
@@ -246,7 +269,8 @@ function itemProperties(h,item,a) {
     ...(lesson && {lesson,studyOnly:!restricted && !!a.spellBook?.length}),
     skill:weapon?.weapon_skill || prop(48,"WeaponSkill") || item.weaponSkill,
     ...(weapon && {damageType:weapon.damage_type || prop(45,"DamageType")}),
-    ...([1,2,4,128,512].includes(item.itemType) && {weight:prop(5,"EncumbranceVal")}),
+    ...((portableKinds.includes(item.itemType) || item.itemType===512) &&
+      {weight:prop(5,"EncumbranceVal"),...(restricted && {restricted:true})}),
     damage:weapon?.damage, variance:weapon?.damage_variance };
 }
 
@@ -312,12 +336,73 @@ export function needSupply(stock,row) {
     stock.staminaDoses<supplyTarget;
   return row.role==="health" && stock.healthDoses<4;
 }
+// Keep a small assortment of light valuables above the value of
+// equipment this character stands to lose. No death formula or promise
+// of protection. Use inventory value for comparisons, not a vendor bid.
+const portableKinds=[1,2,4,8,128,0x100,0x800,0x80000];
+function exposure(items) {
+  let highest=0, pieces=0;
+  for (const i of items) if (i.equipMask && !i.bonded && !i.attuned &&
+      Number.isSafeInteger(i.value) && i.value>0) {
+    highest=Math.max(highest,i.value);
+    pieces++;
+  }
+  return highest ? {highest,limit:Math.min(5,1+Math.ceil(Math.sqrt(pieces)))} : undefined;
+}
+const expensive=(value,plan)=>Number.isSafeInteger(value) && value<=0x7fffffff &&
+  !!plan && value>plan.highest*1.2;
+function portable(i,r,plan) {
+  return !!(r && r.guid===i.guid && r.wcid===i.wcid && i.guid && i.wcid && i.itemType===r.itemType &&
+    portableKinds.includes(i.itemType) && !i.equipMask && !i.bonded && !i.attuned &&
+    !i.requiresBackpackSlot && !i.itemsCapacity && !i.containersCapacity &&
+    i.stackSize===1 && !(i.maxStackSize>1) && r.flags!=null && !r.restricted && !r.special &&
+    (r.value==null || r.value===i.value) && (r.stackSize==null || r.stackSize===1) && !(r.maxStackSize>1) &&
+    !r.lesson && !r.role && !r.charges && !r.boost && Number.isSafeInteger(r.weight) &&
+    r.weight>=0 && expensive(i.value,plan));
+}
+export function portableReserve(items,known) {
+  const plan=exposure(items), keep=new Set(), types=new Set(), copies=new Set();
+  if (plan) {
+    const rows=items.filter(i=>portable(i,known.get(i.guid),plan));
+    rows.sort((a,b)=>b.value/(1+known.get(b.guid).weight)-a.value/(1+known.get(a.guid).weight) ||
+      b.value-a.value || a.guid-b.guid);
+    // Keep different kinds first. Retain no more than one equivalent
+    // copy when other ordinary goods could pay for supplies.
+    for (const unique of [true,false]) for (const i of rows) {
+      if (keep.size>=plan.limit) break;
+      if (unique && types.has(i.itemType) || copies.has(i.wcid)) continue;
+      keep.add(i.guid);
+      copies.add(i.wcid);
+      types.add(i.itemType);
+    }
+  }
+  return keep;
+}
+function portableFind(h,row,items,known,plan) {
+  if (!portable(row,row,plan) || !lightEnough(h,row.weight) ||
+      !(60*row.weight<=h.TryGetEncumbrance?.())) return false;
+  let held=0, same=0;
+  for (const i of items) {
+    // A previous purchase or pickup may still await appraisal. Reserve
+    // space for it now. Do not turn a delayed response into extra loot.
+    if (i.equipMask || !portableKinds.includes(i.itemType) || !expensive(i.value,plan) ||
+        i.bonded || i.attuned || i.stackSize!==1) continue;
+    const r=known.get(i.guid);
+    if (r && r.wcid===i.wcid && !portable(i,r,plan)) continue;
+    if (i.wcid===row.wcid || ++held>=plan.limit) return false;
+    if (i.itemType===row.itemType && ++same>1) return false;
+  }
+  return true;
+}
 export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSupply) {
   const type=h.TryGetObjectIntProperty(guid,1);
   const wcid=h.TryGetObjectWcid(guid);
   if (!roomForDrops(free) || !wcid || !(type>0)) return "skip";
   const flagged=h.TryGetObjectDescFlags(guid)&supplyFlags || kitTypes?.includes(wcid);
-  if (!flagged && ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
+  const plan=!flagged && free>16 && portableKinds.includes(type) && exposure(items);
+  const value=plan && h.TryGetObjectIntProperty(guid,19);
+  const valuable=expensive(value,plan);
+  if (!flagged && !valuable && ![1,2,4,32,64,128,0x400000].includes(type)) return "skip";
   const same=items.filter(i=>i.wcid===wcid);
   if (type===64) {
     const size=h.TryGetObjectIntProperty(guid,12);
@@ -325,13 +410,23 @@ export function ordinaryDrop(h,guid,items,known,stats,free,kitTypes,observeSuppl
   }
   const gear=[1,2,4].includes(type);
   if (gear && free<=12) return "skip";
-  if (type===128 && !flagged) {
+  if (type===128 && !flagged && !valuable) {
     // Novel miscellaneous items can establish a source. Stop taking
     // samples once there are two, or when pack space is at a premium.
     return free>48 && same.length<2?"pickup":"skip";
   }
-  const row=inspectItem(h,{guid,wcid,itemType:type,equipMask:0});
+  const reply=h.TryGetObjectAppraisal(guid);
+  const row=inspectItem(h,{guid,wcid,itemType:type,equipMask:0},reply);
   if (!row) return "pending";
+  if (valuable) {
+    const p=reply.properties?.ints;
+    if (reply.wcid!=null && reply.wcid!==wcid || !agrees(p,"ItemType",1,type) ||
+        !agrees(p,"Value",19,value) || !agrees(p,"StackSize",12,1) || p?.MaxStackSize>1 || p?.[11]>1 ||
+        !agrees(p,"EncumbranceVal",5,h.TryGetObjectIntProperty(guid,5) ?? row.weight)) return "skip";
+    const stackSize=h.TryGetObjectIntProperty(guid,12) ?? 1;
+    const maxStackSize=h.TryGetObjectIntProperty(guid,11) ?? 1;
+    if (portableFind(h,{...row,value,stackSize,maxStackSize},items,known,plan)) return "pickup";
+  }
   if (gear) {
     if (type===1 && free>16 && lightEnough(h,row.weight) && addsCoverage(row,items,known,stats))
       return "pickup";
@@ -363,12 +458,13 @@ export function balance(h, items, currency) {
 // spare. A remembered class, label, price or inventory position alone
 // is never sale authority. Keep the last copy and all usable supplies.
 export function spareItems(items,known,loot) {
+  const reserve=portableReserve(items,known);
   const keep=other=>other && !other.protectedItem && !other.special && !other.role && !other.lesson &&
     !other.attuned && !other.bonded && !other.requiresBackpackSlot && !other.itemsCapacity &&
     !other.containersCapacity && !(other.maxStackSize>1);
   return items.filter(item=>{
     const row=known.get(item.guid);
-    if (!loot.has(item.guid) || !keep(row) || row.flags==null || row.guid!==item.guid ||
+    if (!loot.has(item.guid) || reserve.has(item.guid) || !keep(row) || row.flags==null || row.guid!==item.guid ||
         row.wcid!==item.wcid || !item.wcid || item.equipMask || item.stackSize!==1 ||
         ![1,2,4,128].includes(item.itemType) || !(item.value>0)) return false;
     return items.some(i=>{
@@ -386,6 +482,68 @@ export function spareItems(items,known,loot) {
       return row.armor>0 && other.armor>=row.armor;
     });
   });
+}
+
+// A backpack slot can hold other things besides a container. Require
+// the actual listing to report ordinary inventory capacity and weight.
+// Compare only when short on ordinary space, after any essential trade.
+export function extraStorage(h,shop,v,items,money,now,due,request) {
+  if (shop.storageSent || !v.vendorGuid || v.vendorGuid!==shop.guid || v.alternateCurrencyWcid!==0 ||
+      !Number.isSafeInteger(money) || money<1 || !Number.isSafeInteger(shop.reserve) || shop.reserve<0 ||
+      !(v.sellMultiplier>0) || !Number.isFinite(v.sellMultiplier) || !shop.inspector?.readStorage ||
+      !v.items.some(i=>i.packSlot===true && i.itemType===512)) return;
+  const room=h.TryGetPackRoom?.(), free=room?.freeItemSlots, left=room?.containers?.free;
+  if (!(Number.isSafeInteger(free) && free>=0 && free<=16 &&
+      Number.isSafeInteger(left) && left>0 && (left>1 || free<=8))) return;
+  const quotes=shop.storage ??= new Map();
+  let next, best, waiting=false, throttled=false;
+  for (const i of v.items) {
+    const {itemGuid:id,wcid}=i;
+    if (!(Number.isSafeInteger(id) && id>0 && Number.isSafeInteger(wcid) && wcid>0 &&
+        i.packSlot===true && i.itemType===512 && i.name && i.stackSize===1 &&
+        !(i.maxStackSize>1) && Number.isSafeInteger(i.value) && i.value>0 &&
+        !items.some(x=>x.guid===id))) continue;
+    const cost=vendorPurchasePrice(i,v,1);
+    if (!(Number.isSafeInteger(cost) && cost>0 && cost<=money/5 && money-cost>=shop.reserve)) continue;
+    const q=quotes.get(id);
+    if (!q) {
+      if (quotes.size<4) {
+        if (!due(id)) throttled=true;
+        else if (!next || cost<next.cost) next={i,cost};
+      }
+      continue;
+    }
+    if (wcid!==q.wcid || cost!==q.cost || v.sellMultiplier!==q.multiplier || now<q.at ||
+        v.items.some(x=>x!==i && x.itemGuid===id)) continue;
+    const observed=h.TryGetObjectWcid?.(id);
+    if (observed && observed!==wcid) continue;
+    const size=shop.inspector.readStorage(i,now);
+    if (!size) {if (now-q.at<2500) waiting=true;continue;}
+    const {capacity,weight}=size;
+    if (q.size && (capacity!==q.size.capacity || weight!==q.size.weight)) continue;
+    q.size=size;
+    if (!lightEnough(h,weight)) continue;
+    const copies=items.filter(x=>x.wcid===wcid);
+    if (copies.some(x=>!actualPack(x,capacity)) || copies.length>32) continue;
+    if (!best || capacity>best.capacity || capacity===best.capacity && cost<best.cost)
+      best={kind:"buy",item:id,wcid,money,currency:0,cost,count:copies.length,capacity,
+        existing:copies.map(x=>x.guid)};
+  }
+  if (next && shop.until-now>2500 && shop.inspector.ask(next.i,request,true)) {
+    quotes.set(next.i.itemGuid,{at:now,cost:next.cost,wcid:next.i.wcid,multiplier:v.sellMultiplier});
+    shop.stats.requests++;
+    shop.stats.packRequests=(shop.stats.packRequests || 0)+1;
+    return {waiting:true};
+  }
+  if (throttled && quotes.size && now-shop.opened<5500 && shop.until-now>2500)
+    return {waiting:true};
+  if (waiting && shop.until-now>1500) return {waiting:true};
+  if (best && !waiting) return {order:best};
+}
+function actualPack(i,n) {
+  return Number.isSafeInteger(i.guid) && i.guid>0 && i.itemType===512 && i.stackSize===1 &&
+    i.requiresBackpackSlot===true && !i.equipMask && i.containerId===0 && i.itemsCapacity===n &&
+    !i.containersCapacity && !i.bonded && !i.attuned;
 }
 
 // Limit exposure to a single unit, keep a reserve and stop trading on a
@@ -518,6 +676,16 @@ export function receipt(order, items, known, stats, money) {
     case "buy":
     case "sell": {
       if (order.interrupted || order.refused || order.errorCode) return false;
+      if (order.capacity!=null) {
+        if (order.kind!=="buy" || order.currency!==0 || order.parts || order.focusSpell ||
+            !Array.isArray(order.existing) || order.count!==order.existing.length || order.count>32 ||
+            !Number.isSafeInteger(order.capacity) || order.capacity<1 || order.capacity>255 ||
+            !Number.isSafeInteger(order.cost) || !(order.cost>0 && money===order.money-order.cost)) return false;
+        const copies=items.filter(i=>i.wcid===order.wcid), ids=new Set(copies.map(i=>i.guid));
+        return copies.length===order.count+1 && copies.length===ids.size &&
+          new Set(order.existing).size===order.count && order.existing.every(id=>ids.has(id)) &&
+          copies.every(i=>actualPack(i,order.capacity));
+      }
       if (order.focusSpell) {
         if (order.kind!=="buy" || order.currency!==0 || order.count!==0 || order.parts ||
             !(order.cost>0 && money===order.money-order.cost)) return false;
