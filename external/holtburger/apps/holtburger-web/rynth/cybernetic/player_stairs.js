@@ -45,6 +45,98 @@ function surfaces(positions,placement) {
   return patches;
 }
 
+// Look for a short, straight flight built into a freestanding outdoor
+// platform. Keep only the measured approach and landing, never the mesh.
+// A body-wide strip must be covered all the way up, including across
+// triangles in a landing that has no rectangular diagonal.
+const BAND=2, EPS=.002;
+function covered(rows,start,end) {
+  const cuts=[...new Set(rows.flat().map(p=>p.u))].sort((a,b)=>a-b);
+  if (Math.abs(cuts[0]-start)>EPS || Math.abs(cuts.at(-1)-end)>EPS) return false;
+  for (let i=1;i<cuts.length;i++) {
+    const a=cuts[i-1], b=cuts[i];
+    if (b-a<EPS) continue;
+    const spans=[];
+    for (const tri of rows) {
+      const edges=[];
+      for (let j=0;j<3;j++) {
+        let p=tri[j], q=tri[(j+1)%3];
+        if (p.u>q.u) [p,q]=[q,p];
+        if (p.u>a || q.u<b) continue;
+        const slope=(q.v-p.v)/(q.u-p.u);
+        edges.push([p.v+(a-p.u)*slope,p.v+(b-p.u)*slope]);
+      }
+      if (edges.length===2) spans.push(edges.sort((p,q)=>p[0]+p[1]-q[0]-q[1]));
+    }
+    // Between consecutive vertex cuts each triangle has two linear
+    // edges. Require the same chain of overlapping spans at both ends.
+    let lo=-BAND, hi=-BAND;
+    for (const [p,q] of spans.sort(([p],[q])=>p[0]+p[1]-q[0]-q[1])) {
+      if (p[0]>lo+EPS || p[1]>hi+EPS || q[0]+q[1]<=lo+hi) continue;
+      [lo,hi]=q;
+    }
+    if (lo<BAND-EPS || hi<BAND-EPS) return false;
+  }
+  return true;
+}
+
+export function platformFlight(positions) {
+  if (!positions || positions.length<9*6 || positions.length>9*192 || positions.length%9) return;
+  const levels=new Map(), other=[];
+  for (let i=0;i<positions.length;i+=9) {
+    const tri=[];
+    for (let j=i;j<i+9;j+=3) {
+      const x=positions[j], y=positions[j+1], z=positions[j+2];
+      if (!Number.isFinite(x+y+z) || z<-.15 || z>6) return;
+      tri.push({x,y,z});
+    }
+    const [a,b,c]=tri;
+    if (a.z<=0 || a.z!==b.z || a.z!==c.z ||
+        (b.x-a.x)*(c.y-a.y)-(c.x-a.x)*(b.y-a.y)<=0) {
+      other.push(tri);
+      continue;
+    }
+    if (!levels.has(a.z)) levels.set(a.z,[]);
+    levels.get(a.z).push(tri);
+    if (levels.size>16) return;
+  }
+  const elevations=[...levels.keys()].sort((a,b)=>a-b);
+  if (elevations.length<3 || elevations.at(-1)<=1) return;
+  for (let i=0;i<elevations.length;i++) {
+    const rise=elevations[i]-(elevations[i-1] || 0);
+    if (!(rise>=.08 && rise<=STEP)) return;
+  }
+  const first=surfaces(positions,{x:0,y:0,z:0,q:[1,0,0,0]})
+    .find(p=>p.centre.z===elevations[0] && p.edges.length===2);
+  if (!first) return;
+  const [second]=levels.get(elevations[1]);
+  const entry=first.edges.find(e=>project(second[0],e.at,e)<0 &&
+    project(second[0],first.centre,e)<0);
+  if (!entry || entry.length<2*BAND) return;
+  const {x,y}=entry.at, dx=-entry.x,dy=-entry.y;
+  const local=({x:a,y:b,z})=>({u:dx*(a-x)+dy*(b-y),v:dx*(b-y)-dy*(a-x),z});
+  let end=0, deck;
+  const fronts=[];
+  for (const z of elevations) {
+    const rows=levels.get(z).map(t=>t.map(local));
+    const start=end;
+    end=Math.max(...rows.flat().map(p=>p.u));
+    if (end>32 || end-start<.26 || !covered(rows,start,end)) return;
+    fronts.push({u:start,z});
+    deck=start;
+  }
+  if (end-deck<3 || deck>12) return;
+  // Inside the strip, only the measured risers and the back face may
+  // extend above the ground. A railing across a stair closes the route.
+  for (const t of other) {
+    const points=t.map(local);
+    if (points.every(p=>p.z<=EPS) || points.every(p=>p.v>BAND) ||
+        points.every(p=>p.v<-BAND) || points.every(p=>p.u>=end-EPS)) continue;
+    if (!fronts.some(f=>points.every(p=>Math.abs(p.u-f.u)<=EPS && p.z<=f.z+EPS))) return;
+  }
+  return {x,y,dx,dy,width:entry.length,band:BAND,deck,end,height:elevations.at(-1)};
+}
+
 // Two treads must meet along a common, body-wide portion of an edge.
 // Allow the small seams and height quantisation in rendered meshes.
 function touches(a,b) {

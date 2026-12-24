@@ -34124,6 +34124,124 @@ test("only a current active outdoor observation on a quiet walk supplies a remem
   }
 });
 
+function stairBuilding({rise=.35,half=3,hole,bar,angle=0,x=96,y=92}={}) {
+  const positions=[];
+  function panel(a,b,c,d) {positions.push(...a,...b,...c,...a,...c,...d);}
+  for (let i=0;i<4;i++) {
+    const lo=i*.65, hi=i===3?12:(i+1)*.65, z=(i+1)*rise;
+    const a=[-half,lo,z], b=[half,lo,z], c=[half,hi,z], d=[-half,hi,z];
+    if (hole!==i) panel(a,b,c,d);
+    else positions.push(...a,...b,...c);
+    panel([-half,lo,i*rise],[half,lo,i*rise],b,a);
+    panel([half,lo,0],[half,hi,0],c,b);
+    panel([-half,hi,0],[-half,lo,0],a,d);
+    if (i===3) panel([half,hi,0],[-half,hi,0],d,c);
+  }
+  if (bar) panel([-2,1,0],[2,1,0],[2,1,2],[-2,1,2]);
+  const wasm={
+    fetch_landblock_objects:async ids=>ids[0]>>>16===0x3212?[{
+      isBuilding:true,modelId:9001,x,y,z:2,qx:0,qy:0,qz:Math.sin(angle/2),qw:Math.cos(angle/2),free(){}
+    }]:[],
+    fetchBuildingPlacement:async()=>({takePartMeshes:()=>[{positions,free(){}}],free(){}})
+  };
+  return {wasm,positions};
+}
+
+test("exterior stairs require a continuous supported strip with space to turn",async ()=>{
+  const {platformFlight}=await import("../rynth/cybernetic/player_stairs.js");
+  const {blockWalls,platformApproach,streetPlan}=await import("../rynth/cybernetic/streets.js");
+  const {rememberSeaBlock}=await import("../app/terrain_water.js");
+  const {wasm,positions}=stairBuilding();
+  const f=platformFlight(positions);
+  assert.equal(f.height,1.4);
+  assert.ok(Math.abs(f.deck-1.95)<1e-6);
+  for (const options of [{hole:1},{hole:3},{rise:.5},{half:1.85},{bar:true}])
+    assert.equal(platformFlight(stairBuilding(options).positions),undefined,JSON.stringify(options));
+  assert.equal(platformFlight([...positions,NaN,0,1,0,0,0,0,1,0]),undefined);
+  const pose={objCellId:0x32120025,x:107,y:99,z:2};
+  const target={lb:pose.objCellId,x:96,y:100,z:3.4};
+  const terrain=()=>2;
+  const walls=await blockWalls(wasm,0x3212);
+  assert.ok(walls[0].part.flight);
+  assert.ok(!streetPlan(walls,pose,target,terrain,[],false,{})?.length);
+  const route=platformApproach(walls,pose,target,terrain,{});
+  assert.ok(route?.length>=2);
+  const [foot,landing]=route.slice(-2);
+  assert.ok(foot.localStep && landing.localStep && landing.stair);
+  assert.deepEqual([foot.x,foot.y,foot.z],[96,88.5,2]);
+  assert.equal(landing.z,target.z);
+  assert.ok(landing.y>95 && landing.y<97);
+  const [x,y]=worldXY(target.lb,96,92);
+  const ocean={};
+  rememberSeaBlock(ocean,target.lb,Array(81).fill(16));
+  const blocked=[
+    [[...walls,[[x-2,y+1],[x+2,y+1]]],pose,target,terrain,{}],
+    [[...walls,[[x-2,y+6],[x+2,y+6]]],pose,target,terrain,{}],
+    [walls,pose,target,terrain,ocean],
+    [walls,pose,target,()=>NaN,{}],
+    [walls,pose,target,(u,v)=>v===y-2?3:2,{}],
+    [walls,pose,target,(u,v)=>v===y+4?4:2,{}],
+    [walls,{...pose,z:4},target,terrain,{}],
+    [walls,{...pose,cellResolved:false},target,terrain,{}],
+    [walls,pose,{...target,z:4},terrain,{}],
+    [walls,pose,{...target,y:93},terrain,{}],
+    [walls,pose,{...target,x:99},terrain,{}]
+  ];
+  for (const [i,args] of blocked.entries()) assert.equal(platformApproach(...args),undefined,String(i));
+  for (const angle of [Math.PI/2,-Math.PI/2,Math.PI,.65]) {
+    const shifted=await blockWalls(stairBuilding({angle,x:191}).wasm,0x3212);
+    const at=(u,v,z)=>worldToOutdoorCell(x+95+u*Math.cos(angle)-v*Math.sin(angle),
+      y+u*Math.sin(angle)+v*Math.cos(angle),z);
+    const start=at(0,-8,2), goal=at(0,8,3.4);
+    const over=platformApproach(shifted,{...start,objCellId:start.lb},goal,terrain,{});
+    assert.ok(over?.at(-1).stair,String(angle));
+    assert.equal(over.at(-1).lb>>>16,at(0,3.95,3.4).lb>>>16);
+  }
+});
+
+test("exterior stairs lead to a verified use only after a real climb and receipt",async t=>{
+  const before=globalThis.__hbSceneWasm;
+  t.after(()=>{globalThis.__hbSceneWasm=before;});
+  for (const mode of ["ready","below","busy","other","silent","broken"]) {
+    globalThis.__hbSceneWasm=stairBuilding(mode==="broken"?{hole:2}:{}).wasm;
+    const {rows,h,c,step,memory:m,calls,confirm}=stoneScene(14,{terrainHeightAt:()=>2});
+    const stone=rows[7];
+    delete rows[7];
+    const {pose}=h.snap, {router}=c.bot;
+    Object.assign(pose,{x:107,y:99,z:2,cellResolved:true,objCellId:0x32120025});
+    const target={...pose,x:96,y:100,z:3.4};
+    h.TryGetObjectPosition=g=>g===7?target:undefined;
+    step(800000);
+    await new Promise(setImmediate);
+    rows[7]=stone;
+    step(800500);
+    if (mode==="broken") {
+      assert.ok(!c.goal?.platform && !calls.length);
+      c.dispose();
+      continue;
+    }
+    const route=router.route;
+    assert.equal(c.goal.kind,"attune");
+    assert.ok(c.goal.platform && route.at(-2).stair && route.at(-3).localStep);
+    let ms=800500;
+    for (const [i,p] of route.entries()) {
+      router.leg=i;
+      const close=i===route.length-1;
+      Object.assign(pose,{x:p.x,y:p.y-(close?1.2:0),z:mode==="below"?2:p.z,objCellId:p.lb});
+      if (close && mode==="busy") h.CanUseObject=()=>false;
+      if (close && mode==="other") rows[7].wcid++;
+      step(ms+=500);
+      if (!close) assert.equal(calls.length,0,mode);
+      assert.equal(m.sanctuary,undefined,mode);
+    }
+    assert.deepEqual(calls,["ready","silent"].includes(mode)?[["use",7]]:[],mode);
+    if (mode!=="silent") confirm();
+    step(ms+=500);
+    assert.equal(!!m.sanctuary,mode==="ready",mode);
+    c.dispose();
+  }
+});
+
 function streetStone(d=72,low=72,half=44) {
   let x,y;
   const f=stoneScene(d,{terrainHeightAt(a,b) {
@@ -37115,6 +37233,66 @@ test("a returning outdoor sighting can finish its search within current sensor r
   }
 });
 
+test("a closing sighting can keep a completed free scout moving without a second combat action",()=>{
+  for (const mode of ["direct","estimated","just cleared","ordinary","expired","mixed","one gain",
+      "changed","gap","stepped closer","other floor","still","slow","far","failed","short","busy",
+      "under attack","companion","portal","stone","unresolved","lost","relief","supplies","entrance"]) {
+    const rows={};
+    const {h,memory:m,now,step,tick,c,combat,pose,events}=freeExplorer(3,rows);
+    const router=c.bot.router;
+    const row={wcid:8012,flags:20,level:0,distance:42};
+    if (mode==="direct") row.level=108;
+    else m.types[row.wcid]={level:mode==="ordinary"?48:108,at:now-(mode==="expired"?86400000:1800000),
+      variable:mode==="mixed"};
+    m.bearing=0;
+    step(now);
+    const initial=c.goal;
+    assert.equal(initial.kind,"scout");
+    assert.equal(router.state,"WALK");
+    Object.assign(pose,{x:initial.x-(mode==="short"?11:2),y:initial.y});
+    rows[94]=row;
+    const endX=pose.x;
+    h.TryGetObjectPosition=id=>({...pose,x:id===94?
+      (mode==="stepped closer"?endX+23:pose.x+row.distance):pose.x-19,
+      z:mode==="other floor"?pose.z+17:pose.z});
+    if (mode==="just cleared" || mode==="under attack") combat.attacker=12;
+    if (mode==="stepped closer") pose.x=endX-19;
+    if (mode!=="one gain") tick(now+(mode==="gap"?2700:5000));
+    row.distance=mode==="slow"?23.2:mode==="far"?35:32;
+    if (mode==="stepped closer") pose.x=endX-9;
+    tick(now+5500);
+    pose.x=endX;
+    if (mode==="just cleared") combat.attacker=0;
+    row.distance=mode==="still"?32:mode==="far"?26:23;
+    if (mode==="changed") row.wcid++;
+    if (mode==="lost") delete rows[94];
+    if (mode==="busy") h.GetBusyState=()=>true;
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="relief") initial.relief=true;
+    if (mode==="entrance") initial.frontier={entrance:"seen"};
+    if (mode==="supplies") initial.frontier={supplier:"seen"};
+    if (mode==="companion") rows[88]={flags:20,wcid:415,level:9,distance:19};
+    if (mode==="portal") rows[88]={flags:0x40000,itemType:65536,wcid:415,distance:19};
+    if (mode==="stone") rows[88]={flags:0x4004,itemType:0x10000000,wcid:415,distance:19};
+    router.state=mode==="failed"?"FAILED":"DONE";
+    step(now+6000);
+    const same=events.filter(e=>e.type==="scout-continuation");
+    const carry=["direct","estimated","just cleared"].includes(mode);
+    assert.equal(same.length,carry?1:0,mode);
+    if (carry) {
+      assert.equal(same[0].metres,23);
+      assert.equal(same[0].estimated,mode!=="direct");
+      assert.equal(events.filter(e=>e.type==="outcome" && e.outcome==="success").length,1);
+      assert.equal(events.filter(e=>e.type==="decision").length,2);
+      assert.equal(c.goal.kind,"scout");
+      assert.ok(c.goal.clearanceTurn?.after>=75,mode);
+      assert.equal(router.state,"WALK");
+      assert.ok(!combat.locked && !events.some(e=>e.type==="retreat" || e.type==="issue"),mode);
+    }
+    c.detach();
+  }
+});
+
 test("a rapidly closing extreme sighting needs two measured gains to change a distant free heading",()=>{
   for (const mode of ["direct","estimate","one","self","slower","gap","actor","pressure",
       "ordinary","expired","mixed","hidden","turning","floor","away","crossing","changed"]) {
@@ -37292,9 +37470,16 @@ test("an indoor hunt keeps routine scouts off occupied portal centres across sev
   const old=globalThis.__hbSceneWasm;
   t.after(()=>{if (old===undefined) delete globalThis.__hbSceneWasm;else globalThis.__hbSceneWasm=old;});
   for(const mode of ["paid","first","adjacent","only","beyond","dormant","unread","off centre","hidden",
-      "floor","moved","appears","different block","damaged","leave","alternate","partial"]) {
-    const {c,h,pose,now,rows,landing:a,memory:m,tick,step,events}=interior("measured");
+      "floor","moved","appears","different block","damaged","leave","alternate","partial",
+      "fresh","fresh risk","fresh stale","fresh late","fresh dormant","fresh other","fresh dry",
+      "fresh beyond","fresh moving","fresh alone","fresh recovering","fresh only exit"]) {
+    const fresh=mode.startsWith("fresh");
+    const {c,h,pose,now,rows,landing:a,memory:m,tick,step,events}=interior("measured",fresh?"New crossing":undefined);
     const b=a+1,d=a+2,e=a+3,f=a+4;
+    if (mode==="fresh recovering") {
+      h.TryGetVitae=()=>.96;
+      m.vitae=c.lastPenalty=4;
+    }
     pose.cellResolved=true;
     const cell=(id,x,y,links)=>{
       const [cellOriginX,cellOriginY]=worldXY(id,pose.x+x,pose.y+y);
@@ -37303,47 +37488,55 @@ test("an indoor hunt keeps routine scouts off occupied portal centres across sev
     };
     const fork=mode==="alternate";
     globalThis.__hbSceneWasm={fetchEnvCellsInLandblock:async()=>[
-      cell(a,0,0,[mode==="adjacent"?d:b,...(mode==="only"?[]:[f])]),
+      cell(a,0,0,[mode==="adjacent"?d:b,...(["only","fresh alone","fresh only exit"].includes(mode)?[]:[f])]),
       cell(b,4,0,[a,d]),cell(d,8,0,[mode==="adjacent"?a:b,e]),
       cell(e,11,0,[d,...(fork?[f]:[])]),cell(f,0,22,[a,...(fork?[e]:[])])
     ]};
     tick(now+5500);
-    const start=now+(mode==="leave"?130000:16000);
-    if (mode!=="first") c.award({pose:{...pose},wcid:854,creatureLevel:17,gain:780});
+    const start=now+(["leave","fresh dry","fresh only exit"].includes(mode)?130000:16000);
+    if (!fresh && mode!=="first") c.award({pose:{...pose},wcid:854,creatureLevel:17,gain:780});
     m.visits[b]=start-5000;
-    if (mode==="beyond" || fork) m.visits[d]=start-5000;
+    if (mode==="beyond" || mode==="fresh beyond" || fork) m.visits[d]=start-5000;
     if (fork) m.visits[f]=start-4500;
-    if (mode==="damaged") c.voyages.caution();
+    if (mode==="damaged" || mode==="fresh risk") c.voyages.caution();
     m.progress=start-2000;
     const gate={...pose,x:pose.x+8.08,objCellId:d};
     if (mode==="floor") gate.z+=7;
     if (mode==="off centre") gate.y+=6;
     if (mode==="different block") gate.objCellId+=65536;
-    if (mode==="partial") gate.cellResolved=false;
+    if (mode==="partial" || mode==="fresh stale") gate.cellResolved=false;
     rows[76]={wcid:933,flags:0x40000,itemType:65536,distance:8};
     h.TryGetObjectPosition=()=>gate;
-    h.TryGetObjectState=()=>mode==="dormant"?0x14:mode==="hidden"?0x2c:
-      mode==="unread" || mode==="appears"?undefined:0x0c;
+    h.TryGetObjectState=()=>mode==="dormant" || mode==="fresh dormant"?0x14:mode==="hidden"?0x2c:
+      mode==="unread" || mode==="appears" || mode==="fresh late"?undefined:0x0c;
+    if (mode==="fresh other") {
+      const read=h.TryGetObjectAppraisal;
+      h.TryGetObjectAppraisal=id=>({...read(id),wcid:555});
+    }
     step(start);
     await new Promise(resolve=>setImmediate(resolve));
     step(start+1100);
-    if (mode==="leave" || mode==="damaged") assert.equal(c.goal?.kind,"portal",mode);
-    else if (mode==="only") assert.notEqual(c.goal?.objCellId,d,mode);
+    if (["leave","damaged","fresh risk","fresh dry","fresh only exit"].includes(mode)) assert.equal(c.goal?.kind,"portal",mode);
+    else if (mode==="only" || mode==="fresh alone") assert.notEqual(c.goal?.objCellId,d,mode);
     else if (fork) {
       assert.equal(c.goal?.objCellId,e,mode);
       assert.ok(c.bot.router.route?.some(p=>p.lb===f),mode);
       assert.ok(!c.bot.router.route?.some(p=>p.lb===d));
     } else {
-      const skirt=["paid","adjacent","beyond","moved"].includes(mode);
+      const skirt=["paid","adjacent","beyond","moved","fresh","fresh beyond","fresh moving","fresh recovering"].includes(mode);
       assert.equal(c.goal?.objCellId,skirt?f:d,mode+" "+JSON.stringify(c.goal));
       assert.equal(c.goal.kind,"scout",mode);
-      assert.equal(!!m.visits[d],mode==="beyond",mode);
+      assert.equal(!!m.visits[d],mode==="beyond" || mode==="fresh beyond",mode);
     }
-    if (mode==="appears" || mode==="moved") {
-      if (mode==="moved") Object.assign(gate,{objCellId:f,x:pose.x,y:pose.y+22});
+    if (["appears","moved","fresh late","fresh moving"].includes(mode)) {
+      if (mode==="moved" || mode==="fresh moving") Object.assign(gate,{objCellId:f,x:pose.x,y:pose.y+22});
+      if (mode==="fresh moving") {
+        rows[77]={...rows[76]};
+        delete rows[76];
+      }
       h.TryGetObjectState=()=>0x0c;
       step(start+1800);
-      assert.equal(events.filter(e=>e.type==="outcome").at(-1).outcome,"interrupted");
+      assert.equal(events.filter(e=>e.type==="outcome").at(-1).outcome,"interrupted",mode);
     }
     assert.ok(!m.portals["portal:933:"+d]);
     c.detach();

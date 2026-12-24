@@ -16,7 +16,7 @@ import { playerPassage, requireDoorCrossings } from "./player_passage.js";
 import { clearDoorway, finishDoorTurn, nearTrigger, optionalWalk, roomCrossings, roomPath } from "./player_path.js";
 import { centre as roomCentre, shorterScout } from "./rooms.js";
 import { crossesWall, fieldRoutes } from "./terrain.js";
-import { courtWalk, entranceBend, resumeCourtTurn, ridgeStep, ridgeSurvey, streetPlan, streetRouter } from "./streets.js";
+import { courtWalk, entranceBend, platformApproach, resumeCourtTurn, ridgeStep, ridgeSurvey, streetPlan, streetRouter } from "./streets.js";
 import { doorCost, doorWalls } from "./doors.js";
 import { random, record, progress } from "./memory.js";
 import { interactions } from "./player_interactions.js";
@@ -3869,21 +3869,31 @@ export function drivePlayer(c) {
       firstRoomPath(pose,g,rooms,exclude) &&
       !live.some(p=>p.kind==="creature" && closesOn(g.x-pose.x,g.y-pose.y,p.x-pose.x,p.y-pose.y,12));
   }
-  // A room centre can be the trigger itself. During a paid visit
-  // reserve that cell for an explicit portal choice. Do not infer a
-  // destination, mark it visited or blacklist an edge after it moves.
+  // A room centre can be the trigger itself. Keep its cell for an
+  // explicit portal choice during a hunt or an appraised first look.
+  // Do not infer where it leads, credit a visit or save a blocked edge.
   function coversCentre(p,g) {
     if (p.objCellId!==g.objCellId || distance(p,g)>2.3 ||
         !markerVisible(p.guid,p.flags) || !reportsContact(h.TryGetObjectState?.(p.guid))) return false;
     const here=h.TryGetObjectPosition(p.guid);
     return here?.objCellId===p.objCellId && here.cellResolved!==false && distance(here,g)<=2.3;
   }
+  function protectCentre(pose) {
+    if (visits.huntingInside(pose)) return coversCentre;
+    if (visits.firstLook(pose)?.hub!==false) return;
+    return (p,g)=>{
+      if (!coversCentre(p,g) || p.at!==c.now) return false;
+      const key=objectKey(p), facts=m.portalFacts?.[key];
+      return facts?.advertised>0 && c.portalBook.contactEvidence(p,key,facts)===true;
+    };
+  }
   function scoutBarriers(rooms,pose,exclude) {
-    if (!rooms || !visits.huntingInside(pose)) return exclude;
+    const occupied=rooms && protectCentre(pose);
+    if (!occupied) return exclude;
     let gates;
     for (const p of live) {
       if (p.kind!=="portal" || p.objCellId===pose.objCellId || !rooms.has(p.objCellId) ||
-          !coversCentre(p,roomCentre(rooms,p.objCellId))) continue;
+          !occupied(p,roomCentre(rooms,p.objCellId))) continue;
       (gates ??= new Set()).add(p.objCellId);
     }
     if (!gates) return exclude;
@@ -5222,6 +5232,21 @@ export function drivePlayer(c) {
     }
     return false;
   }
+  // A completed leg normally yields until the next decision. While a
+  // single, much stronger actor is visibly closing, that pause can use
+  // up the remaining separation. Only carry a free outdoor scout over.
+  const continueScout=Symbol();
+  function urgentScout(pose,g) {
+    const foe=closingFoe, first=foe?.nearStart;
+    return foe?.at===c.now && foe.approaching && first && foe.distance<=24 &&
+      c.now-first.at>=1000 && first.metres-1-foe.distance>=8 &&
+      Math.abs(foe.z-pose.z)<=1+.5*foe.distance && !m.types[foe.wcid]?.variable &&
+      g.kind==="scout" && fieldWalk(g) && isFreeWalk(g) && !g.relief && !g.frontier?.entrance &&
+      !g.frontier?.supplier && !g.frontier?.fieldReturn && !g.frontier?.continuing &&
+      !shop && !loading && !preparing && !returns.length && !m.discovery.outing && !busyLoot() &&
+      !interested() && !social.seeking() && !social.lootTask() && !h.GetBusyState() && !h.snap.castBusy &&
+      !live.some(p=>p.kind==="attune" || p.kind==="portal" || p.kind==="creature" && p!==foe);
+  }
   function walk(pose) {
     if (c.goal && expired(c.goal,pose)) c.finish("timeout");
     if (escape?.finishWalk && escape.finishWalk!==c.goal) return;
@@ -5255,9 +5280,10 @@ export function drivePlayer(c) {
     // pursue it long after entry. Use the observed cell in both cases.
     if (g.gap) return c.finish("unsafe","unsupported floor");
     const scoutingRoom=g.kind==="scout" && isEnvCellId(g.objCellId);
-    if (g.kind==="scout" && !g.guid && !g.paidRoom && optionalWalk(g) && !escape &&
-        visits.huntingInside(pose) && live.some(p=>p.kind==="portal" && coversCentre(p,g)))
-      return c.finish("interrupted");
+    if (scoutingRoom && !g.guid && !g.paidRoom && optionalWalk(g) && !escape) {
+      const occupied=protectCentre(pose);
+      if (occupied && live.some(p=>p.kind==="portal" && occupied(p,g))) return c.finish("interrupted");
+    }
     if (g.firstRoom && pose.objCellId!==g.objCellId && (firstRoomReady(pose)?.hub!==false ||
         !firstRoomPath(pose,g,passage.view(graph,passage.observe(live)),crossingsSeen.excluded())))
       return c.finish("interrupted");
@@ -5382,7 +5408,8 @@ export function drivePlayer(c) {
             !stone(flags,h.TryGetObjectIntProperty(g.guid,1)) || !markerVisible(g.guid,flags) ||
             h.ObjectIsPlayer(g.guid) || h.TryGetObjectWcid(g.guid)!==g.wcid ||
             objectKey({...coord(q),kind:g.kind,wcid:g.wcid})!==g.key) return c.finish("lost","unverified stone");
-        if (!fieldRoutes([target],pose,terrain,wallsAt(pose),undefined,undefined,h.s).length)
+        if (g.platform && !(Math.abs(pose.z-q.z)<=.4) ||
+            !fieldRoutes([target],pose,terrain,wallsAt(pose),undefined,undefined,h.s).length)
           return c.finish("blocked","stone out of reach");
         if (h.GetCurrentCombatMode()!==1 || h.CanUseObject?.(g.guid)===false) {
           stop();
@@ -5597,6 +5624,8 @@ export function drivePlayer(c) {
         combat.underAttack() && !(g.detours>=2) &&
         (live.some(p=>p.kind==="creature" && p.distance<=12) || heldUnderFire());
       if (remaining.length && (!early || urgent && walkedMs>=1500)) {
+        // Never replace a measured platform approach with a blind offset.
+        if (g.platform) return c.finish("blocked","platform stalled");
         // If a close group has pinned two different walks at the
         // same feet, check the current escape leg before turning away.
         // Keep the original stall and retreat clocks throughout.
@@ -5739,7 +5768,10 @@ export function drivePlayer(c) {
       const arrived=g.kind==="leave" ? !isEnvCellId(pose.objCellId) :
         !g.guid && !g.contact && !g.returnPortal && !g.interaction && !scoutingRoom &&
         (g.kind!=="scout" || !isEnvCellId(pose.objCellId)) && distanceToGoal(pose,g)<5;
-      return c.finish(arrived?"success":"blocked");
+      const carry=arrived && router.state==="DONE" && urgentScout(pose,g);
+      c.finish(arrived?"success":"blocked");
+      if (carry) return continueScout;
+      return;
     }
     const cell=isEnvCellId(pose.objCellId)?pose.objCellId:g.objCellId;
     if (needGeometry(cell)) return;
@@ -5834,8 +5866,11 @@ export function drivePlayer(c) {
       const walls=wallsAt(pose);
       if (!fieldRoutes([target],pose,terrain,walls,undefined,undefined,h.s).length) {
         via=streetPlan(walls,pose,first,terrain,doors,false,h.s);
+        if (!via?.length && legs.length===1 && !escape)
+          via=platformApproach(walls,pose,first,terrain,h.s);
         if (!via?.length) return c.finish("blocked","stone terrain");
-        emit("street-route",{kind:g.kind,legs:via.length});
+        if (via.at(-1).stair) g.platform=true;
+        emit("street-route",{kind:g.kind,legs:via.length,...(g.platform && {platform:true})});
       }
     } else if (g.kind==="portal" && first.portal && legs.length===1 && !escape && !g.enter &&
         !g.departure && !g.fieldSurvey && !c.lastPenalty && (g.untried || g.repeatVisit) &&
@@ -6142,7 +6177,15 @@ export function drivePlayer(c) {
         return issue(order,()=>h.RecallToLifestone());
       }
     }
-    if (c.now>=nextMove) walk(pose);
+    if (c.now>=nextMove && walk(pose)===continueScout) {
+      // Rank once with the completed walk recorded. Only another scout
+      // may start here, with every ordinary route check still in place.
+      choose(pose);
+      if (c.goal && urgentScout(pose,c.goal)) {
+        emit("scout-continuation",{metres:Math.ceil(closingFoe.distance),estimated:!closingFoe.level});
+        walk(pose);
+      }
+    }
   }
   const slot={name:"Progression",rank:()=>binding() || escape || practice.busy()?"beforeCombatPinned":"beforeIdle",enabled:()=>true,
     wants:ctx=>binding() || !!escape || practice.busy() || !ctx.lootPinned && !ctx.buffPinned,

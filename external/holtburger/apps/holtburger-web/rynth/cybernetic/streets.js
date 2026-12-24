@@ -4,6 +4,7 @@
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { steepTerrain, crossesWall } from "./terrain.js";
 import { doorWalls } from "./doors.js";
+import { platformFlight } from "./player_stairs.js";
 import { MinHeap } from "../indoor_router.js";
 import { STREET_AIM_M } from "../router.js";
 import { openSea, crossesSea } from "../../app/terrain_water.js";
@@ -34,8 +35,10 @@ async function modelWalls(wasm, modelId) {
   try {
     for (const [partIndex,mesh] of meshes.entries()) {
       const segments = [];
-      slice(mesh.positions, segments);
-      for (const line of segments) walls.push({ line, partIndex });
+      const vertices=mesh.positions;
+      slice(vertices, segments);
+      const flight=meshes.length===1 && segments.length && platformFlight(vertices);
+      for (const line of segments) walls.push({ line, partIndex, flight });
     }
   } finally {
     for (const mesh of meshes) mesh.free();
@@ -58,10 +61,17 @@ export async function blockWalls(wasm, block) {
   for (const { id, x, y, z, cos, sin } of buildings) {
     if (!models.has(id)) models.set(id, await modelWalls(wasm, id));
     const parts = new Map();
-    for (const { line, partIndex } of models.get(id)) {
+    for (const { line, partIndex, flight } of models.get(id)) {
       const segment = line.map(([a, b]) => [x + a * cos - b * sin, y + b * cos + a * sin]);
-      if (!parts.has(partIndex)) parts.set(partIndex, {
-        landblockId: base, modelId: id, originX: x, originY: y, z, partIndex });
+      if (!parts.has(partIndex)) {
+        const part={landblockId:base,modelId:id,originX:x,originY:y,z,partIndex};
+        if (flight && Math.abs(cos*cos+sin*sin-1)<.001) {
+          const {x:a,y:b,dx,dy}=flight;
+          part.flight={...flight,x:x+a*cos-b*sin,y:y+b*cos+a*sin,
+            dx:dx*cos-dy*sin,dy:dx*sin+dy*cos};
+        }
+        parts.set(partIndex,part);
+      }
       segment.part = parts.get(partIndex);
       walls.push(segment);
     }
@@ -169,6 +179,59 @@ function clearDeparture(a,b,near,radius=.5) {
       return false;
   }
   return true;
+}
+
+// A horizontal cut can close the front of a raised platform through
+// the middle of its steps. Reach the foot by ordinary streets. Only a
+// measured stair and its supported landing can cross that part's cut.
+export function platformApproach(walls,pose,target,terrain,session) {
+  if (!terrain || !pose?.objCellId || pose.cellResolved===false || !target?.lb ||
+      isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return;
+  const {x,y,tx,ty}=bounds(pose,target);
+  if (!(Math.hypot(tx-x,ty-y)<=96 && Math.abs(terrain(x,y)-pose.z)<.5)) return;
+  const checked=new Set();
+  for (const {part} of walls) {
+    const f=part?.flight;
+    if (!f || checked.has(part)) continue;
+    checked.add(part);
+    const top=part.z+f.height;
+    const along=(a,b)=>(a-f.x)*f.dx+(b-f.y)*f.dy;
+    const across=(a,b)=>(b-f.y)*f.dx-(a-f.x)*f.dy;
+    const at=(d,v=0)=>[f.x+d*f.dx-v*f.dy,f.y+d*f.dy+v*f.dx];
+    const depth=along(tx,ty);
+    if (!(Math.abs(top-target.z)<=.15 && Math.abs(across(tx,ty))<=1.2 &&
+        depth>=f.deck+3 && depth<=f.end-1 && Math.abs(terrain(tx,ty)-part.z)<.15)) continue;
+    // Allow for the client's stopping distance and the player's radius.
+    // A different part crossing the walking strip still blocks the path.
+    if (walls.some(w=>w.part!==part && !w.every(p=>along(...p)<-5.4) &&
+        !w.every(p=>along(...p)>depth+1) && !w.every(p=>across(...p)>f.band) &&
+        !w.every(p=>across(...p)<-f.band))) continue;
+    const [a,b]=at(-3.5);
+    if (crossesSea(session,a,b,tx,ty)) continue;
+    let clear=true;
+    for (let i=-10;i<=2*(depth+1);i++) for (const v of [-f.band,0,f.band]) {
+      const h=terrain(...at(i/2,v));
+      if (!(Number.isFinite(h) && (i>0 ? h<=part.z+.1 : Math.abs(h-part.z)<.1))) clear=false;
+    }
+    if (!clear) continue;
+    // Include the lower treads below torso height in the approach.
+    const side=f.width/2, left=at(0,-side), right=at(0,side);
+    const closed=[...walls,[left,right],[left,at(f.deck,-side)],[right,at(f.deck,side)]];
+    const foot={...worldToOutdoorCell(a,b,part.z),arriveM:1.3,localStep:true};
+    const route=streetPlan(closed,pose,foot,terrain,[],false,session);
+    if (!route || route.length>6) continue;
+    let u=x,v=y,walk=0;
+    const grade=terrainGrade(terrain,steepTerrain(terrain));
+    for (const step of [...route,foot]) {
+      const i=worldX(step.lb,step.x), j=worldY(step.lb,step.y);
+      walk+=Math.hypot(i-u,j-v);
+      if (walk>144 || !grade(u,v,i,j) || !clearDeparture([u,v],[i,j],closed)) clear=false;
+      u=i;v=j;
+    }
+    if (!clear) continue;
+    const landing={...worldToOutdoorCell(...at(f.deck+2),top),arriveM:1.3,localStep:true,stair:true};
+    return [...route,foot,landing];
+  }
 }
 
 const STREET_ARRIVAL_M=1.2;
