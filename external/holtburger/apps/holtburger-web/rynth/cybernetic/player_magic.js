@@ -358,7 +358,7 @@ function repeatProbe(r,prior,p,target,now) {
 // Curiosity about personally known beneficial, finite effects only.
 // Never infer usefulness from a spell ID, title, target name or school.
 // Keep coverage, cost and sampling frequency comparable across builds.
-export function practiceChoice(book,h,items,known,stats,db,now,missing,review) {
+export function practiceChoice(book,h,items,known,stats,db,now,missing,review,short) {
   const mana=stats?.vitals?.[5], me=h.GetPlayerId?.();
   if (!me || !(mana?.current>0 && mana.current>=.8*mana.max)) return;
   let best,high=-Infinity;
@@ -368,13 +368,13 @@ export function practiceChoice(book,h,items,known,stats,db,now,missing,review) {
     if (s.kind!==1 || !s.beneficial || !(s.seconds>0 && s.seconds<=86400) ||
         !Number.isSafeInteger(s.listed) || s.listed<0 || s.listed>mana.current) continue;
     const r=db.spells[s.id];
-    if (r?.next>now) continue;
+    if (r?.next>now || short?.has(s.id)) continue;
     const targets=s.self?[{self:true,guid:me}]:equipped.filter(i=>i.itemType&s.targets).map(pin);
     for (const t of targets) {
       const form=t.type || 0;
       if (waitingOnItem(s,r,t,now)) continue;
       const g=groups.get(family(s));
-      const ready=other=>other && other.listed<=mana.current &&
+      const ready=other=>other && !short?.has(other.id) && other.listed<=mana.current &&
         !(db.spells[other.id]?.next>now) && !waitingOnItem(other,db.spells[other.id],t,now);
       const preferred=ready(g?.next)?g.next:ready(g?.proven)?g.proven:undefined;
       // A different item enchantment may be absent from the registry.
@@ -489,7 +489,7 @@ export function practiceNeeds(db,book,stats,now) {
   return weights;
 }
 
-export function magicPractice(c,book,issue,request) {
+export function magicPractice(c,book,issue,request,materials) {
   const {memory:m,emit}=c, {host:h}=c.bot;
   const db=m.magic ??= {spells:{},effects:{},tools:{},next:0};
   const travel=travelSpells(c,book,db);
@@ -568,7 +568,7 @@ export function magicPractice(c,book,issue,request) {
         check={spell,target,until};
     }
     const choice=recalling ? travel.recall() : care || travel.link() ||
-      practiceChoice(book,h,items,known,c.stats,db,c.now,missing,consider);
+      practiceChoice(book,h,items,known,c.stats,db,c.now,missing,consider,materials?.stillShort(c.now,items));
     if (!choice && check) refresh(check);
     if (!choice) return !recalling && block("no-ready-effect");
     if (choice.renew && !rested) return false;

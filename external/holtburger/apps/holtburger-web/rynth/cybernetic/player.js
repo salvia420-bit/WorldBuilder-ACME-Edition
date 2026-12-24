@@ -129,7 +129,7 @@ export function drivePlayer(c) {
   const scrolls=studyWaits(c);
   let inspectStacksUntil=0;
   let nextRidge=0;
-  const practice=c.practice=magicPractice(c,book,issue,request);
+  const practice=c.practice=magicPractice(c,book,issue,request,materials);
   const armor=armorTrial(c,issue);
   const passage=playerPassage(c);
   const crossingsSeen=roomCrossings(c);

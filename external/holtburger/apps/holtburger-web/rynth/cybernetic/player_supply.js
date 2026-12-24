@@ -78,15 +78,32 @@ export function merchantSearch(c) {
     if (target) c.emit("material-search-end",{reason,ms:c.now-target.start});
     target=undefined;
   }
-  function fit(key,q,need) {
+  function fit(key,q,need,shared=false) {
     const v=m.vendors[key], hits=materialStock(v,need,c.now);
     const shelf=!hits && componentShelf(v,need,c.now);
     if (!validSeller(q) || !freshMarket(q,c.now) || key!=="shop:"+q.wcid+":"+tile(q) ||
         !outdoor(q.view) || !isOutdoorCell(q.view.objCellId) || distance(q,q.view)>60 ||
         blocked(m,key,c.now) || blocked(m,tile(q),c.now) || blocked(m,tile(q.view),c.now) ||
         v && (!hits && !shelf || !(distance(v,q)<2) || v.objCellId!==q.objCellId) ||
-        !v && (c.now-q.at>3600000 || m.places?.[key]?.streak)) return;
+        !v && (!shared && c.now-q.at>3600000 || m.places?.[key]?.streak)) return;
     return {hits,shelf};
+  }
+  // A single old sighting says little. After repeated refusals, a
+  // short walk to one observed view of several untested sellers can
+  // still be worth trying. No stock or access is inferred from it.
+  function sharedView(key,q,need,started) {
+    if (!need.refused || !need.repeated) return;
+    const untested=(k,p)=>validSeller(p) && !m.vendors[k] && !m.places?.[k] && p.surveyed===started &&
+      c.now-p.at>3600000 && fit(k,p,need,true);
+    if (!untested(key,q)) return;
+    const group=[q], types=new Set([q.wcid]);
+    for (const [k,p] of Object.entries(m.discovery.sellers)) {
+      if (!untested(k,p) || types.has(p.wcid) || Math.abs(q.at-p.at)>30000 ||
+          distance(q.view,p.view)>24 || distance(q.view,p)>60) continue;
+      group.push(p);
+      types.add(p.wcid);
+    }
+    if (group.length>=3 && group.some(p=>tile(p)!==tile(q))) return group;
   }
   function validTime() {
     return !!target && c.now>=target.at && c.now-target.at<60000 &&
@@ -94,7 +111,10 @@ export function merchantSearch(c) {
       m.cooldown.materialWalk===target.start+REVIEW_MS;
   }
   function matches(need) {
-    const row=fit(target.key,m.discovery.sellers?.[target.key],need);
+    const q=m.discovery.sellers?.[target.key];
+    const shared=target.choices && q && c.now-q.at>3600000 &&
+      sharedView(target.key,q,need,target.start);
+    const row=fit(target.key,q,need,!!shared);
     return row && (!target.hits || row.hits) && (!target.shelf || row.hits || row.shelf);
   }
   // A short interruption after making progress need not erase the errand.
@@ -172,22 +192,31 @@ export function merchantSearch(c) {
     if (!target) {
       const walk=walkingCost(track,now), gap=now-(m.economy?.productive ?? m.metrics.lastXpMs ?? now);
       if (!(walk>0 && gap>=90000)) return;
-      let high=0;
-      for (const [key,q] of Object.entries(sellers)) {
-        const row=fit(key,q,need);
-        if (!row || !row.hits && !row.shelf && !need.refused && gap<180000) continue;
+      let high=0,selected;
+      const ask=(key,q,row,group)=>{
+        if (!row || !row.hits && !row.shelf && !need.refused && gap<180000) return;
         const d=distance(pose,q.view), cost=d*walk+12000;
         const budget=REVIEW_MS/(row.hits?4:row.shelf?6:need.refused?8:12);
         const score=(row.shelf?1.5:1+Math.min(3,row.hits))*(1-cost/budget);
-        if (!(d>60 && cost>0 && score>high)) continue;
+        if (!(d>60 && cost>0 && score>high)) return;
         high=score;
         target={key,start:now,at:now,best:d,initial:d,walk,view:q.view,hits:row.hits,shelf:row.shelf,
+          ...(group && {choices:group.length}),
           budget:Math.min(budget,Math.ceil(1.5*cost)+30000)};
+        selected=group;
+      };
+      const entries=Object.entries(sellers);
+      for (const [key,q] of entries) ask(key,q,fit(key,q,need));
+      if (!target && need.repeated && need.refused) for (const [key,q] of entries) {
+        if (!validSeller(q) || !outdoor(q.view) || distance(pose,q.view)*walk+12000>=REVIEW_MS/8) continue;
+        const group=sharedView(key,q,need);
+        if (group) ask(key,q,{hits:0},group);
       }
       if (!target) return;
+      if (selected) for (const q of selected) q.surveyed=now;
       m.cooldown.materialWalk=now+REVIEW_MS;
       c.emit("material-search",{distance:Math.round(target.best),matches:target.hits,budget:target.budget,
-        ...(target.shelf && {shelf:true})});
+        ...(target.shelf && {shelf:true}),...(target.choices && {choices:target.choices})});
     }
     if (!matches(need)) return cancel("unavailable");
     const d=distance(pose,target.view);

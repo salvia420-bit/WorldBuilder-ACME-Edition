@@ -24029,6 +24029,70 @@ async function materialScene(t) {
   return {client,h,r,id,now,m,refusal,items,study,events,queries,log,book};
 }
 
+test("a second component refusal leaves the shopping list active without repeating the cast",async t=>{
+  for(const mode of ["waiting","alternative","stock","first","expired","changed delay","unknown"]) {
+    const {id,now,r,items}=await materialScene(t);
+    const {c,h,step,memory:m,calls,events,inventory}=quietCare();
+    inventory.push(...items);
+    c.stats.vitals[3].current=100;
+    const next=now, shortage={at:now-1200000,n:2,until:next};
+    if(mode==="first") shortage.n=1;
+    if(mode==="expired") shortage.at=now-7200000;
+    const row={shortage,next,attempts:0,success:0};
+    if(mode==="changed delay") row.next--;
+    m.magic.spells={[id]:row};
+    const ids=mode==="alternative"?[id,id+1]:[id];
+    Object.assign(h,{TryGetSelfEnchantments:()=>[],TryGetKnownSpells:()=>ids,
+      TryGetSpellRecord:k=>({...r,id:k,isBeneficial:true,isSelfTargeted:true,category:k+1,
+        components:mode==="unknown"?[]:r.components,metaSpellType:1,duration:500,baseMana:7})});
+    if(mode==="stock") inventory[5].stackSize=2;
+    for (const ms of [now,now+500,now+1000]) step(ms);
+    if(mode==="waiting") {
+      assert.deepEqual(calls,[]);
+      assert.ok(!m.practice && !events.some(e=>e.type==="practice-start"));
+      assert.equal(events.find(e=>e.type==="spell-materials").spells[0].missing[0].held,1);
+      assert.equal(row.attempts,0);
+      assert.equal(row.next,next);
+      assert.equal(row.shortage.at,now-1200000);
+      inventory[5].stackSize=2;
+      for(const dt of [10500,11000,11500]) step(now+dt);
+      assert.deepEqual(calls,[["cast",9,id]]);
+    } else assert.deepEqual(calls,[["cast",9,mode==="alternative"?id+1:id]],mode);
+    c.detach();
+  }
+});
+
+test("a repeated component shortage needs two matching observations of the current personal formula",async t=>{
+  for (const mode of ["same","full","missing book","single","changed","different count","future",
+      "no prior card","ambiguous","unreadable","error","personal","prior stock","expired"]) {
+    const {id,now,h,r,items,refusal,study,client,m,events}=await materialScene(t);
+    const at=refusal.next;
+    if(mode==="prior stock")items[2].stackSize=2;
+    if(mode!=="no prior card")study.observe(now,items);
+    if(mode==="prior stock")items[2].stackSize=1;
+    if(mode==="full")items[2].stackSize=2;
+    if(mode==="missing book")h.TryGetKnownSpells=()=>[];
+    if(mode==="single")refusal.shortage.n=1;
+    if(mode==="changed")r.components[1]=299;
+    if(mode==="different count")r.components.push(218);
+    if(mode==="future")refusal.shortage.at=at+5;
+    if(mode==="ambiguous")items.push({...items[2],wcid:19,guid:20});
+    if(mode==="unreadable")client.getSpellComponentRecord=()=>undefined;
+    if(mode==="error")client.getSpellComponentRecord=()=>{throw Error("offline");};
+    if(mode==="personal")r.formulaVersion=2;
+    const snap=structuredClone(m),before=events.length;
+    const short=study.stillShort(mode==="expired"?refusal.shortage.at+7200000:at,items);
+    assert.deepEqual([...(short || [])],mode==="same"?[id]:[],mode);
+    assert.deepEqual(m,snap,mode);
+    assert.equal(events.length,before,mode);
+    if(short) {
+      h.BuyFromVendor=()=>assert.fail();
+      const need=study.need(at,items,{kitUses:15,free:12,main:5});
+      assert.ok(need?.refused && need.parts.has(218));
+    }
+  }
+});
+
 test("the character can read a refused spell's own displayed materials and see complete stock",async t=>{
   const {id,now,items,m,refusal,study,events,queries,log}=await materialScene(t);
   study.observe(now,items);
@@ -29827,6 +29891,90 @@ test("a new focus changes an observed spell card without inventing a cast or a m
   study.observe(now+32000,items,true);
   assert.ok(events.filter(e=>e.type==="spell-review").at(-1).short>0);
   assert.deepEqual(history,{magic:{spells:{}}});
+});
+
+test("a repeated material need can revisit a shared view of several untested shelves once",async t=>{
+  const {merchantSearch}=await import("../rynth/cybernetic/player_supply.js");
+  for (const mode of ["group","pair","one room","one type","too far","different view","unrelated",
+      "late","future","already checked","failed","unsafe","changed","gone","cooling","stock",
+      "first","card","tired","recent","slow","fresh","one walk","later sight","resolved","ordinary"]) {
+    const {h,study,items,now,refusal}=await materialScene(t),events=[];
+    h.BuyFromVendor=()=>assert.fail();
+    const m=freshMemory(1);
+    Object.assign(m,{discovery:{},vendors:{},danger:{},economy:{productive:now-150000}});
+    const c={now:now-7200000,memory:m,emit:(name,d)=>events.push({name,...d})};
+    const search=merchantSearch(c);
+    const here={objCellId:0x34340011,x:75,y:50,z:7};
+    const view={...here,objCellId:0x34360011};
+    const keys=[];
+    for(let i=0;i<3;i++) {
+      const seller={kind:"shop",objCellId:0x34360101+i,x:90+3*i,y:55,z:7,wcid:491+i,guid:19+i};
+      const seen={...view,x:75+3*i};
+      if(mode==="too far" && !i)seller.x=19;
+      if(mode==="one type")seller.wcid=491;
+      if(mode==="one room")seller.objCellId=0x34360101;
+      if(i===2) {
+        if(mode==="pair")break;
+        if(mode==="different view")seen.x=126;
+        if(mode==="too far"){seller.x=149;seen.x=96;}
+        if(mode==="unrelated")c.now+=33000;
+      }
+      const k="shop:"+seller.wcid+":"+tile(seller);
+      search.sight(seen,seller);
+      keys.push(k);
+      c.now+=500;
+    }
+    const sellers=m.discovery.sellers;
+    const last=keys.at(-1);
+    if(mode==="late")sellers[last].at=now-21600000;
+    if(mode==="future")sellers[last].at=now+1;
+    if(mode==="already checked")m.vendors[last]={...sellers[last]};
+    if(mode==="failed")(m.places ??= {})[last]={streak:1};
+    if(mode==="unsafe")m.danger[tile(sellers[last])]=now+1;
+    if(mode==="cooling")m.cooldown.materialWalk=now+5000;
+    if(mode==="stock")items[2].stackSize++;
+    if(mode==="first")refusal.shortage.n=1;
+    if(mode==="recent")m.economy.productive=now-89999;
+    if(mode==="ordinary") {
+      c.now=now-20000;
+      search.sight({...view,x:135},{...view,x:139,wcid:1945,kind:"shop",guid:73});
+    }
+    c.now=now;
+    study.observe(now,items);
+    const pack={free:12,main:3,kitUses:mode==="tired"?2:14};
+    const need=()=>{const row=study.need(c.now,items,pack);if(row&&mode==="card")row.refused=false;return row;};
+    const direction=()=>search.direction(here,[0,1,2].map(i=>({at:c.now-(2-i)*10000,
+      xy:[i*(mode==="slow"?4:54),0]})),need);
+    const bearing=direction();
+    const ok=["group","changed","gone","fresh","one walk","later sight","resolved","ordinary"].includes(mode);
+    assert.equal(!!bearing,ok,mode);
+    if(!ok){assert.equal(events.length,0,mode);continue;}
+    assert.ok(bearing.materials && !bearing.guid);
+    assert.equal(events[0].matches,0);
+    if(mode==="ordinary") {
+      assert.equal(events[0].choices,undefined);
+      assert.deepEqual([bearing.x,bearing.y],worldXY(view.objCellId,135,view.y));
+      continue;
+    }
+    assert.equal(events[0].choices,3);
+    assert.equal(events[0].budget<=1290000/8,true);
+    assert.equal(m.cooldown.materialWalk,now+1290000);
+    assert.deepEqual([bearing.x,bearing.y],worldXY(view.objCellId,view.x,view.y));
+    assert.ok(search.active(keys[0]));
+    if(mode==="changed")m.danger[tile(sellers[last])]=now+1000;
+    if(mode==="gone")delete sellers[last];
+    if(mode==="resolved")items[2].stackSize++;
+    if(mode==="fresh")sellers[keys[0]].at=now;
+    assert.equal(!!direction(),!["changed","gone","resolved"].includes(mode),mode);
+    search.cancel("pressure");
+    if(mode==="one walk"||mode==="later sight"){
+      c.now+=1290001;
+      if(mode==="later sight")search.sight(view,{...sellers[keys[0]],wcid:491,kind:"shop",guid:92});
+      assert.equal(!!direction(),mode==="later sight",mode);
+    }
+    assert.ok(!Object.values(sellers).some(s=>s.guid));
+    assert.deepEqual(m.vendors,{});
+  }
 });
 
 test("ingredient walks need a personal street sighting or a matched listing and spend only one review allowance",async t=>{

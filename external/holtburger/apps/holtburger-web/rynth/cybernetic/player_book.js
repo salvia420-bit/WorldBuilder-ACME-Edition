@@ -535,6 +535,23 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
     if (sig!==shown && summary.length) emit("spell-materials",{spells:summary});
     shown=sig;
   }
+  // A second unpaid refusal and a still missing ingredient can save
+  // an equipment change. Read the current pack and effective formula
+  // again. Never move the retry clock or delay a care or travel spell.
+  function stillShort(now,items) {
+    let rows,short;
+    for (const old of cards.values()) {
+      const r=m.magic?.spells?.[old.id], s=r?.shortage;
+      if (!s || old.at!==s.at || !(s.n>=2 && s.at>=0 && s.at<s.until && s.until<=now &&
+          now-s.at<7200000 && r.next===s.until) || !old.missing.length) continue;
+      rows ??= read(now,items) || [];
+      const card=rows.find(x=>x.id===old.id && x.at===s.at);
+      if (card && card.formula===old.formula && card.focus===old.focus &&
+          card.missing.some(a=>old.missing.some(b=>a.key===b.key && a.name===b.name)))
+        (short ??= new Set()).add(old.id);
+    }
+    return short;
+  }
   // Only a component actually visible in the existing personal search.
   // Check the formula, pack and answer again on the pickup callback.
   function drop(now,guid,items,free) {
@@ -574,7 +591,8 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
       h.TryMatchSkillLabel && h.TryGetPackRoom?.()?.containers?.free;
     if (rows?.length) return {parts:new Set(rows.flatMap(x=>x.missing.map(a=>a.key))),
       schools:new Set(Number.isSafeInteger(space) && space>0 ? rows.filter(wantsFocus).map(x=>x.school) : []),
-      refused:rows.some(x=>x.at!=null)};
+      refused:rows.some(x=>x.at!=null),
+      repeated:rows.some(x=>x.at!=null && m.magic.spells[x.id].shortage.n>=2)};
   }
   // A complete order must leave space in the main pack. Compare
   // the smallest practical shortfall on the current cards, counting
@@ -718,7 +736,7 @@ export function componentStudy(h,book,m,emit,sheet=()=>undefined) {
     if (!ready) return {waiting:true};
     return {order:{kind:"buy",currency:0,money,cost,materialSpell:id,parts,units}};
   }
-  return {observe,read,drop,offer,interested,listings,need,acquired,needsMainSlot};
+  return {observe,read,drop,offer,interested,listings,need,acquired,needsMainSlot,stillShort};
 }
 
 // Match a complete missing list against public stock. A name by itself
