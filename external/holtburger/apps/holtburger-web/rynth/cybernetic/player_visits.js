@@ -1390,6 +1390,35 @@ export function portalVisits(c) {
       lead.opening===m.discovery.openings?.[lead.key] && lead.appraised===m.portalFacts?.[lead.key]?.at &&
       !lead.checks && !m.portals[lead.key] && distance(pose,point)>144);
   }
+  // A long outward walk can pass close to a recently paid hunt.
+  // Reprice it only between quiet steps, while most of the first walk
+  // is still ahead. No switch between returns or away from an observed
+  // connection. Require twice the pay even after the return discount.
+  function passingHunt(pose,track,r) {
+    const a=lead.reading;
+    if (!lead.opening || lead.repeat || lead.inspect || lead.fieldSurvey || lead.similar || r.similar ||
+        lead.turnPenalty || lead.retreatPoint || lead.sighted || lead.checks || c.goal || m.pending ||
+        c.lastPenalty!==0 || m.vitae!==0 || pose.cellResolved!==true ||
+        !(lead.closest>lead.initial/2 && lead.closest>384 && lead.initial-lead.closest>=192 &&
+          c.now-lead.start>=120000 && c.now-lead.at<=30000 && c.now-(lead.interrupted ?? lead.start)>=12000 &&
+          c.now-m.metrics.lastXpMs>=120000 && a?.at===c.now && a.quiet &&
+          a.hp>=.95 && a.stamina>=.8 && stocked())) return;
+    let best;
+    for (const key in m.expeditions) {
+      const s=m.expeditions[key],rec=m.portals[key],v=rec?.visit;
+      if (!v || v.reason!=="returned" || !v.paid || v.risk!==false || rec.life!==m.metrics.deaths ||
+          v.level!==m.level || s.stopped || s.deaths || s.withdrawals || s.at!==v.at ||
+          !(v.at<=lead.start && c.now-v.at<=REVIEW_MS && v.lowHp>=90 && outdoors(rec.from))) continue;
+      const d=distance(pose,rec.from);
+      if (!(d>72 && d<=192 && d*4<lead.closest)) continue;
+      const offer=bearing(key,pose,track);
+      if (!offer?.repeat || offer.transfer || offer.secondLook || !(offer.walk>0 && offer.value>0)) continue;
+      const field=Math.max(60*baseline(),60*v.baseline,displacedRate(key,offer.walk));
+      if (field>0 && offer.value>2*field && offer.value>(best?.offer.value || 0)) best={offer,field};
+    }
+    return best;
+  }
+
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false,committedField=false) {
@@ -1454,6 +1483,12 @@ export function portalVisits(c) {
       // Once in sighting range ordinary local choices handle the last
       // few metres. Never turn the old position into a contact leg.
       if (r.d<=48) return;
+      const hunt=!committedField && passingHunt(pose,track,r);
+      if (hunt) {
+        const {offer,field}=hunt;
+        endSearch("opportunity",undefined,{distance:Math.round(offer.d),field:Math.round(field),value:offer.value});
+        return beginSearch(offer,offer.key);
+      }
       // One clear side step can break an observed out-and-back on a
       // distant untried approach. Preserve the original stall clock,
       // inspection, price and budget even if the new leg goes nowhere.
@@ -1607,6 +1642,10 @@ export function portalVisits(c) {
     }
     if (!best && !committedField) best=differentApproach(pose,track,eligible);
     if (!best) return;
+    return beginSearch(best,prior,options,score,slow);
+  }
+  function beginSearch(best,prior,options,score,slow) {
+    const db=m.discovery;
     interrupted=undefined;
     const shared=!best.resumed && commonWalk(options,best,score);
     if (shared) best=shared.r;

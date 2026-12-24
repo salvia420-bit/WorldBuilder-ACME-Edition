@@ -2,7 +2,7 @@
 // Every actionable GUID is rediscovered in this session.
 import { isEnvCellId, worldX, worldY, worldToOutdoorCell } from "../nav_frame.js";
 import { treatments } from "./player_treatment.js";
-import { edgeKey, isDropEdge } from "../indoor_router.js";
+import { edgeKey, isDropEdge, walkableExitDoor } from "../indoor_router.js";
 import { playerGraph } from "./player_stairs.js";
 import { exposure, lossStudy } from "./player_reserve.js";
 import { portalSpaceActive } from "../portal_gate.js";
@@ -85,6 +85,26 @@ function nextRoomOpen(rooms,exclude,a,b) {
   const x=rooms?.get(a),y=rooms?.get(b);
   return x?.neighbors?.includes(b) && y?.neighbors?.includes(a) && !exclude?.has(edgeKey(a,b)) &&
     !isDropEdge(x,y) && !isDropEdge(y,x) && doorCost(rooms,a,b)===0 && doorCost(rooms,b,a)===0;
+}
+
+// A side wall can have its own cell and bounding box. Do not aim
+// a routine scout at the wall if both adjoining floors already open
+// directly onto each other. Keep all routes and live goals intact.
+function sideWall(rooms,id,exclude) {
+  const r=rooms.get(id);
+  if (!r?.wallOnly || r.stairs || r.exits?.length || r.neighbors.length!==2 ||
+      r.doors?.length!==2 || !r.doors.every(walkableExitDoor)) return false;
+  const [a,b]=r.neighbors;
+  if (a===b || !r.doors.some(d=>d.other===a) || !r.doors.some(d=>d.other===b) ||
+      !nextRoomOpen(rooms,exclude,a,b)) return false;
+  const connects=(from,to)=>{
+    const n=rooms.get(from);
+    return Math.abs(n.floorZMin-r.pos.z)<.12 && Math.abs(n.floorZMax-r.pos.z)<.12 &&
+      n.neighbors.includes(id) && n.doors?.some(d=>d.other===to && walkableExitDoor(d));
+  };
+  if (!connects(a,b) || !connects(b,a)) return false;
+  return r.doors.some(({at,normal:n})=>Math.abs(Math.hypot(n.x,n.y)-1)<.05 &&
+    Math.abs((at.x-r.pos.x)*n.x+(at.y-r.pos.y)*n.y)<.4);
 }
 
 export function drivePlayer(c) {
@@ -803,6 +823,15 @@ export function drivePlayer(c) {
   // cannot manufacture an approaching actor. Test actual separation
   // independently for any two-second prediction.
   function readClosing(pose,row,prior,gap,continuous,pressed) {
+    // A player walking into a group also loses separation. While
+    // under pressure, compare the measured range with the start of
+    // this uninterrupted sighting. This never identifies an attacker.
+    const first=row.nearStart;
+    if (pressed && first && prior.pressureAt===prior.at && gap>=200 &&
+        row.distance<=30 && c.now-first.at>=1500 && first.metres-1-row.distance>=12 &&
+        prior.distance-row.distance>=.5 && prior.distance-row.distance<=.04*gap &&
+        distance(prior,row)<=.02*gap && Math.abs(row.z-pose.z)<=1+.5*row.distance)
+      row.lostSpace=levelOf(prior);
     const gain=distance(pose,prior)-row.distance;
     if (!(gap>=200 && gain>=.5 && gain<=.02*gap && row.distance-4000*gain/gap<12)) return;
     const level=levelOf(prior);
@@ -2448,7 +2477,7 @@ export function drivePlayer(c) {
           !p.uncertainPosition && p.distance>12 && levelOf(p)>1.2*m.level &&
           !m.types[p.wcid]?.variable)) return {loss};
     const near=new Set(), measured=new Set(), high=new Set();
-    let closing, first, direct, imminent;
+    let closing, first, direct, imminent, shrinking;
     const limit=trialCeiling(m.level);
     for (const p of live) {
       if (!nearbyFoe(p) || !p.guid || p.guid===cleared || p.at!==c.now || !isOutdoorCell(p.objCellId)) continue;
@@ -2462,6 +2491,15 @@ export function drivePlayer(c) {
       }
       if (p.level>limit) measured.add(p.guid);
       if (walk && near.size && measured.size>=2) return "measured";
+      // Two distinct, independently learned types can corroborate a
+      // rapidly shrinking gap even when neither has been reappraised.
+      // Only act between fights, on a walk or just after a known kill.
+      if (p.lostSpace>limit && p.lostSpace===levelOf(p) && beyondTrials(p,limit) &&
+          p.resolvedNear && !p.uncertainPosition && !m.types[p.wcid]?.variable) {
+        shrinking ??=p;
+        if (shrinking.guid!==p.guid && shrinking.wcid!==p.wcid)
+          return {lostSpace:Math.ceil(shrinking.distance)};
+      }
       // Don't wait for two opponents to enter melee range together.
       // Require two independent tracks, one repeated direct reading
       // and one projection to within six metres in two seconds.
@@ -2941,7 +2979,7 @@ export function drivePlayer(c) {
         distance(pose,pinned)>1.5 || !combat.underAttack())) pinned=undefined;
     const before=m.discovery.blocks?.count;
     survey(pose,continuous);
-    losses.view(items,wall,!!shop,continuous);
+    losses.view(items,wall,!!shop,continuous,known);
     observePass(pose,continuous);
     viewWall=wall;
     viewHp=health;
@@ -3139,6 +3177,7 @@ export function drivePlayer(c) {
         ...(outmatched && {overmatched:true,...(outmatched==="after win" && {afterWin:true})}),
         ...(outmatched==="closing" && {closing:true}),
         ...(outmatched?.converging && {converging:outmatched.converging}),
+        ...(outmatched?.lostSpace && {lostSpace:outmatched.lostSpace}),
         ...(escape.wound && {wound:escape.wound}),
         ...(switchLoss && {loss:switchLoss}),
         ...(crowdedCare && {crowdedCare:true}),
@@ -4060,7 +4099,8 @@ export function drivePlayer(c) {
         const barriers=raisedBarriers(rooms,scoutBarriers(rooms,pose,exclude || undefined));
         const walkable=barriers.size ? reachableRooms(rooms,pose.objCellId,barriers) : reachable;
         for (const id of walkable) {
-          if (id!==pose.objCellId && !m.visits[id]) add(point(roomCentre(graph,id),"scout"),28);
+          if (id!==pose.objCellId && !m.visits[id] && !sideWall(rooms,id,barriers))
+            add(point(roomCentre(graph,id),"scout"),28);
         }
         // If every new objective shares the same jammed approach, step
         // back to a recently occupied clear room on another branch.
@@ -5459,12 +5499,13 @@ export function drivePlayer(c) {
     } else if (g.kind==="portal" && first.portal && legs.length===1 && !escape && !g.enter &&
         !g.departure && !g.fieldSurvey && !c.lastPenalty && (g.untried || g.repeatVisit) &&
         distance(g,target)<1 && isOutdoorCell(pose.objCellId) && isOutdoorCell(first.lb)) {
-      const bend=entranceBend(pose,first,h.s,wallsAt);
+      const reason={};
+      const bend=entranceBend(pose,first,h.s,wallsAt,reason);
       if (bend?.length && [...bend,first].every((leg,i)=>clearBend(i?
           {...bend[i-1],objCellId:bend[i-1].lb}:pose,leg,g))) {
         via=bend;
         g.bent=true;
-        emit("street-route",{kind:g.kind,legs:via.length,slope:true});
+        emit("street-route",{kind:g.kind,legs:via.length,...reason});
       }
     } else if (!escape && !isEnvCellId(pose.objCellId) && !isEnvCellId(first.lb) &&
         !first.portal && g.distance>=12 && g.distance<=150) {

@@ -414,10 +414,10 @@ export function courtWalk(walls,pose,target,inward,terrain,session) {
   return via;
 }
 
-// A portal can be in sight below a cliff. Only propose a short walk
-// around a measured steep span. The caller retains the exact trigger,
-// its contact checks and the original deadline.
-export function entranceBend(pose,target,session,wallsAt) {
+// A portal can be visible beyond a cliff or on the far side of a
+// building. A straight walk through the front door would put us in
+// the wrong room. Keep the exact trigger and the original deadline.
+export function entranceBend(pose,target,session,wallsAt,report) {
   if (!session?.terrainHeightAt || !pose?.objCellId || pose.cellResolved===false ||
       !target?.lb || !target.portal || isEnvCellId(pose.objCellId) || isEnvCellId(target.lb)) return;
   const area=bounds(pose,target), {x,y,tx,ty}=area;
@@ -431,8 +431,9 @@ export function entranceBend(pose,target,session,wallsAt) {
   for (let d=2;d<length;d+=2) {
     if (steep(x+(tx-x)*d/length,y+(ty-y)*d/length)) {ridge=true;break;}
   }
-  if (!ridge) return;
   const walls=wallsAt(pose);
+  const wall=crossesWall(x,y,tx-x,ty-y,walls);
+  if (!ridge && !wall) return;
   // Use only the coarse bounded search. No door activation, endpoint
   // relocation, fine-grid retry or intermediate contact leg.
   const grade=terrainGrade(height,steep);
@@ -444,6 +445,10 @@ export function entranceBend(pose,target,session,wallsAt) {
     walk+=Math.hypot(dx,dy);
     if (!(walk<=Math.min(120,1.8*length)) || crossesWall(u,v,dx,dy,walls)) return;
     u=a;v=b;
+  }
+  if (report) {
+    if (ridge) report.slope=true;
+    if (wall) report.wall=true;
   }
   return via;
 }

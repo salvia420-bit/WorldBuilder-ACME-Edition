@@ -1147,8 +1147,8 @@ function floorRamp(positions, first, second, origin, q) {
 
 // Scan a cell's own Environment mesh (already fetched for the bbox anchor —
 // this is additive, no extra wasm call) for walkable-slope triangles and
-// return the WORLD-frame Z range they cover, or null if none (a pure-wall
-// shaft/void — see isDropEdge's 2026-07-20 refinement doc comment).
+// return the WORLD-frame Z range they cover. Distinguish a mesh made
+// entirely of steep faces from missing floor data for the scout.
 // positions/normals are flat non-indexed triangle lists, 3 verts * 3 floats,
 // SAME per-vertex ordering (apps/holtburger-web/src/lib.rs pack_model_mesh)
 // and in CELL-LOCAL coordinates — normals need the same world rotation as
@@ -1159,6 +1159,7 @@ function scanWalkableFloorSpan(mesh, origin, qw, qx, qy, qz) {
   const positions = mesh.positions, normals = mesh.normals;
   if (!positions || !normals || positions.length !== normals.length || positions.length < 9) return null;
   const triCount = (positions.length / 9) | 0;
+  let wallOnly = positions.length === 9 * triCount;
   let zMin = Infinity, zMax = -Infinity;
   for (let t = 0; t < triCount; t++) {
     const o = t * 9;
@@ -1168,8 +1169,9 @@ function scanWalkableFloorSpan(mesh, origin, qw, qx, qy, qz) {
       ny += normals[o + v * 3 + 1];
       nz += normals[o + v * 3 + 2];
     }
-    const len = Math.hypot(nx, ny, nz) || 1;
+    const length = Math.hypot(nx, ny, nz), len = length || 1;
     const [, , wnz] = rotateByQuat(nx / len, ny / len, nz / len, qw, qx, qy, qz);
+    if (!(length > 0 && Number.isFinite(length) && Math.abs(wnz) < FLOOR_Z)) wallOnly = false;
     if (!(wnz >= FLOOR_Z)) continue; // wall, ceiling or missing slope
     if (++count===1) first=o;
     else if (count===2) second=o;
@@ -1183,7 +1185,7 @@ function scanWalkableFloorSpan(mesh, origin, qw, qx, qy, qz) {
       if (worldZ > zMax) zMax = worldZ;
     }
   }
-  if (!(zMin<=zMax)) return null;
+  if (!(zMin<=zMax)) return wallOnly && positions.every(Number.isFinite) ? {wallOnly:true} : null;
   const ramp=count===2 && zMax-zMin>=.5 ?
     floorRamp(positions,first,second,origin,[qw,qx,qy,qz]) : undefined;
   return {zMin,zMax,ramp};
@@ -1208,7 +1210,7 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
       let pos = { x: p.cellOriginX, y: p.cellOriginY, z: p.cellOriginZ };
       if (typeof pos.x !== "number" || typeof pos.y !== "number" || typeof pos.z !== "number")
         continue;
-      let floorZMin, floorZMax, ramp;
+      let floorZMin, floorZMax, ramp, wallOnly;
       // Per-cell anchor (soak-13): BUILDING interiors put every EnvCell on
       // the shared building frame — identical origins for all cells — which
       // collapsed path legs to a single point and wedged exit walks into
@@ -1235,6 +1237,7 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
             // stacked (SHAFT_HORIZ_M) isn't pruned as an un-jumpable drop.
             const span = scanWalkableFloorSpan(mesh, p, qw, qx, qy, qz);
             if (span) {
+              wallOnly = span.wallOnly;
               floorZMin = span.zMin;
               floorZMax = span.zMax;
               ramp = span.ramp;
@@ -1261,6 +1264,7 @@ async function collectLandblockIntoGraph(fetchEnvCells, lbWord, graph) {
         }
       }
       const node = { pos, neighbors, exits };
+      if (wallOnly) node.wallOnly = true;
       // rynth-macro-nav-5: the real doorway polygons, when the pkg exports
       // them (a stale pkg has no getter -> no node.doors -> legacy legs).
       if (typeof p.takePortalDoorways === "function") {

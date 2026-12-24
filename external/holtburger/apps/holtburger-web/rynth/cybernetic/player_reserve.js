@@ -155,12 +155,13 @@ const same=(a,b)=>a && b && a.wcid===b.wcid && a.value===b.value &&
   a.itemType===b.itemType && a.stackSize===b.stackSize && a.equipMask===b.equipMask &&
   a.bonded===b.bonded && a.attuned===b.attuned && a.containerId===b.containerId;
 
-function evidence(i,r) {
+function evidence(i,r,multiuse=false) {
   return number(i.value) && number(i.wcid) && number(i.itemType) && i.stackSize===1 &&
     !(i.maxStackSize>1) && !i.attuned && !i.bonded && !i.requiresBackpackSlot &&
     !i.itemsCapacity && !i.containersCapacity && (portableKinds.includes(i.itemType) || i.equipMask) &&
     r?.guid===i.guid && r.wcid===i.wcid && r.itemType===i.itemType && r.flags!=null &&
-    (r.value==null || r.value===i.value) && ordinary(r) && !r.charges && !r.boost && !r.role && !r.lesson;
+    (r.value==null || r.value===i.value) && ordinary(r) && !r.boost && !r.role && !r.lesson &&
+    (multiuse ? !i.equipMask && !r.targetedKit && number(r.charges) && r.charges>1 : !r.charges);
 }
 const changing=p=>p && ["buy","sell","give","merge","take","pickup","drop","study","shop"].includes(p.kind);
 
@@ -217,8 +218,11 @@ export function lossStudy(c) {
     const saved=portableReserve(items,known,policy);
     const rows=[];
     for (const i of items) {
-      if (!same(prior.get(i.guid),i) || !evidence(i,known.get(i.guid))) continue;
-      rows.push({guid:i.guid,value:i.value,worn:!!i.equipMask,saved:saved.has(i.guid)});
+      if (!same(prior.get(i.guid),i)) continue;
+      const r=known.get(i.guid),previous=a.counts?.get(i.guid),current=b.counts?.get(i.guid);
+      const multiuse=!!(previous || current || r?.charges);
+      if (!evidence(i,r,multiuse) || multiuse && (previous!==r.charges || current!==r.charges)) continue;
+      rows.push({guid:i.guid,value:i.value,worn:!!i.equipMask,saved:saved.has(i.guid),multiuse});
     }
     if (rows.length<2) return close("unmeasured");
     pending={wall,owner:b.owner,before,rows,at:c.now};
@@ -266,25 +270,37 @@ export function lossStudy(c) {
     }
     v.last=c.now;
     if (++v.count<3 || c.now-v.at<2500) return;
-    const row=observeLoss(p.rows,missing,c.now);
+    // A surviving charged item could have other protections. Learn
+    // only from a complete disappearance, never from a charge spent.
+    const peers=p.rows.filter(r=>!r.multiuse || missing.has(r.guid));
+    const row=observeLoss(peers,missing,c.now);
     if (!row) return close("no comparison");
+    const multiuse=peers.filter(r=>r.multiuse).length;
     m.lossStudy=[...(Array.isArray(m.lossStudy)?m.lossStudy:[]).slice(1-horizon),row];
     preference=reservePreference(m.lossStudy);
     policy={...preference,used,measure};
     c.emit("loss-review",{reason:"observed",lost:row.lost,worn:row.gear,valuables:row.reserved,
+      ...(multiuse && {multiuse}),
       ...(row.margin!=null && {gapBps:row.margin}),samples:preference.samples,
       comparisons:preference.comparisons,marginBps:preference.margin,target:preference.limit});
     pending=undefined;
   }
-  function view(items,wall=Date.now(),busy=false,continuous=true) {
+  function view(items,wall=Date.now(),busy=false,continuous=true,known) {
     if (pending) compare(items,wall,busy);
+    // Reuse the two regular inventory readings. No extra inspection
+    // and no change to the policy for collecting or selling devices.
+    let counts;
     if (Array.isArray(items) && items.length<=512) for (const i of items) {
+      if (i && !i.equipMask && known) {
+        const r=known.get(i.guid);
+        if (r?.charges>1 && evidence(i,r,true)) (counts ??= new Map()).set(i.guid,r.charges);
+      }
       if (!i?.equipMask || !number(i.wcid) || !number(i.guid) || used.get(i.guid)===i.wcid) continue;
       if (used.size>=32) used.delete(used.keys().next().value);
       used.set(i.guid,i.wcid);
     }
     earlier=continuous ? last : undefined;
-    last={items,wall,owner:owner(),busy:!!(busy || changing(m.pending))};
+    last={items,wall,owner:owner(),busy:!!(busy || changing(m.pending)),counts};
   }
   return {died,arrived,view,screening,preference:()=>preference,policy:()=>policy};
 }
