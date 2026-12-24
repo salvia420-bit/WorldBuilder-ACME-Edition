@@ -35552,3 +35552,192 @@ test("an appraised reserve can diversify once with more value at no greater weig
     assert.equal(portableFind(h,make(9,128,900,2),items,known,plan),false,mode+" bounded");
   }
 });
+
+test("a blocked side trip can preserve a distant discovery bearing without reopening portal use",()=>{
+  for (const mode of ["clear","spent","busy","linked","touched","issued","contact","unproven","near","new","hold",
+      "unsafe","interrupted","expired","wounded","tired","reappraised","same","indoor","unresolved","penalty",
+      "other","portal","no progress","overdue","fresh","withdrawn","use","no observation","held","touched earlier",
+      "pressure","missing","zero","moving","clock"]) {
+    const {step,c,now,pose,key,record,calls,memory:m,events}=searchField(0,800);
+    pose.cellResolved=true;
+    step(now);
+    const v=c.voyages;
+    const aim=p=>v.direction(p,[],c.interactions.model.eligibleOpening);
+    assert.equal(c.goal?.frontier?.entrance,key,mode);
+    const here={...testOpeningOffset(pose,mode==="no progress"?60:mode==="near"?680:264),cellResolved:true};
+    c.now=now+48000;
+    v.observe(here,1,1,true);
+    c.finish("success");
+    const p=testOpeningOffset(here,-33),other="portal:884:"+tile(p);
+    const start=now+55000, until=m.cooldown.untriedPortal=start+60000;
+    const g=c.goal={...p,kind:"portal",guid:82,wcid:884,key:mode==="same"?key:other,
+      untried:mode!=="linked",repeatVisit:mode==="linked",start,xp:m.lastXp,moving:true,detours:mode==="unproven"?1:2};
+    if (mode==="touched") g.contactAt=start+2000;
+    if (mode==="touched earlier") g.contactReported=true;
+    if (mode==="zero") g.guid=0;
+    if (mode==="moving") g.moving=false;
+    if (mode==="clock") g.start=c.now+100000;
+    if (mode==="contact") g.approached=true;
+    if (mode==="issued") g.issued=true;
+    if (mode==="indoor") g.enter=true;
+    if (mode==="other") g.kind="scout";
+    if (mode==="new") g.start=now-500;
+    if (mode==="spent") m.cooldown.untriedPortal=until-1;
+    c.now=start+18000;
+    if (mode==="use") m.pending={kind:"portal"};
+    c.finish(mode==="unsafe"?"unsafe":mode==="interrupted"?"interrupted":"blocked",
+      mode==="withdrawn"?"no-contact":undefined);
+    delete m.pending;
+    if (mode==="reappraised") m.portalFacts[key].at++;
+    if (mode==="hold") m.cooldown.untriedPortal=until+10000;
+    if (mode==="portal") m.cooldown.portal=until;
+    if (mode==="busy") m.pending={kind:"cast"};
+    if (mode==="penalty") c.lastPenalty=m.vitae=3;
+    if (mode==="unresolved") here.cellResolved=false;
+    if (mode==="fresh") m.discovery.openings[key]={...record};
+    if (mode==="held") m.cooldown[key]=until+600000;
+    if (mode==="missing") delete record.objCellId;
+    if (mode==="overdue") c.now=now+139000;
+    if (mode==="expired") c.now=now+1280000;
+    const end=m.cooldown.untriedPortal;
+    if (mode!=="no observation")
+      v.observe(here,mode==="wounded"?.94:1,mode==="tired"?.79:1,mode!=="pressure");
+    const target=aim(here);
+    assert.equal(!!target,mode==="clear",mode);
+    if (target) {
+      assert.equal(target.key,key);
+      assert.equal(target.continuing,true);
+      assert.equal(c.interactions.model.canTryPortal({...record,distance:20},key),false);
+      assert.equal(m.cooldown[other],start+78000);
+      assert.equal(aim(testOpeningOffset(pose,705)),undefined);
+      c.now=now+139000;
+      v.observe(here,1,1,true);
+      assert.equal(aim(here),undefined,"the original stall clock still runs");
+      assert.equal(events.filter(e=>e.type==="entrance-search").length,1);
+      assert.equal(events.find(e=>e.type==="entrance-search-end")?.reason,"stalled");
+    }
+    assert.equal(m.cooldown.untriedPortal,end);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("resuming a distant search after a blocked diversion still selects a free step",()=>{
+  for (const control of [false,true]) {
+    const {step,c,now,pose,key,calls,memory:m,visible,rows}=searchField(0,890);
+    pose.cellResolved=true;
+    step(now);
+    assert.equal(c.goal?.frontier?.entrance,key);
+    for (let i=1;i<=6;i++) {
+      c.finish("success");
+      Object.assign(pose,testOpeningOffset(pose,36));
+      if (i===6) {
+        visible(34);
+        rows[81].wcid=934;
+      }
+      step(now+i*6500);
+      if (i<6) assert.equal(c.goal?.frontier?.entrance,key);
+    }
+    const side=c.goal;
+    assert.equal(side?.kind,"portal");
+    assert.equal(side?.untried,true);
+    assert.notEqual(side.key,key);
+    assert.equal(m.cooldown.untriedPortal,side.start+60000);
+    assert.ok(side.moving);
+    side.detours=2;
+    c.now+=18000;
+    c.finish("blocked",control?"no-contact":undefined);
+    const end=m.cooldown.untriedPortal;
+    step(c.now+500);
+    assert.equal(c.goal?.kind,"scout");
+    assert.equal(c.goal?.frontier?.entrance===key,!control);
+    if (!control) assert.ok(c.goal.frontier.continuing && c.goal.frontier.gain>0);
+    assert.equal(m.cooldown.untriedPortal,end);
+    assert.deepEqual(calls,[]);
+    c.detach();
+  }
+});
+
+test("a short observed portal walk may leave quiet weaker neighbours behind at the same separation",()=>{
+  for (const mode of ["away","parallel","several","group","near","closer","crossing","moving","closer later","shift","unresolved",
+      "no search","unknown","high","estimate","unpaid estimate","variable","disagreement","lost","unseen","stale","thin",
+      "no trigger","penalty","sore","late","failed","second portal","danger","interrupted","replacement","active","pressed",
+      "another","switched","slow","further","fatigue","unsettled","signal","direct"]) {
+    const {step,tick,c,h,combat,now,record,key,rows,visible,pose,calls,memory:m}=searchField();
+    pose.cellResolved=true;
+    if (mode!=="no search") {
+      step(now);
+      assert.equal(c.goal?.frontier?.entrance,key,mode);
+      c.finish("success");
+    }
+    Object.assign(pose,testOpeningOffset(record,mode==="further"?-31:-18));
+    const actor=(dx,dy)=>({...pose,x:pose.x+dx,y:pose.y+dy});
+    const estimate=mode==="estimate" || mode==="unpaid estimate" || mode==="stale";
+    const enemy=mode==="high"?25:10;
+    const wcid=mode==="unpaid estimate"?610:318;
+    let blocker=mode==="near"?actor(9,0):mode==="crossing"?actor(-8,12):
+      mode==="closer"?actor(-14,16):actor(mode==="parallel"?0:12,16);
+    const points={81:record,22:blocker};
+    const pos=h.TryGetObjectPosition;
+    h.TryGetObjectPosition=id=>points[id] || pos(id);
+    h.TryGetObjectState=()=>mode==="no trigger"?undefined:0x0c;
+    visible(18);
+    rows[22]={wcid,flags:20,level:estimate?0:enemy,distance:20};
+    m.types[wcid]={level:enemy,at:now-(mode==="stale"?3800000:0),variable:mode==="variable"};
+    if (mode==="lost" || mode==="disagreement") {
+      const r=m.encounters.profiles[wcid+"/2"];
+      if (mode==="lost") r.v[4]++;
+      else r.enemy++;
+    }
+    if (mode==="unresolved") pose.cellResolved=false;
+    if (mode==="thin") c.pack=()=>({kitUses:10,free:12});
+    if (mode==="penalty") h.TryGetVitae=()=>.97;
+    if (mode==="sore") c.stats.vitals[1].current=96;
+    if (mode==="failed") m.places[key]={failures:1,outcome:"blocked",at:now-2220000};
+    if (mode==="danger") m.danger[tile(pose)]=now+60000;
+    if (mode==="active") combat.attacker="recent";
+    if (mode==="unknown") rows[22]={wcid:999,flags:20,level:0,distance:20};
+    if (mode==="second portal") {
+      points[37]=actor(-9,0);
+      rows[37]={wcid:451,flags:0x40000,itemType:65536,distance:9};
+    }
+    if (mode==="several" || mode==="group") for(let i=0;i<(mode==="several"?2:3);i++) {
+      rows[30+i]={...rows[22]};
+      points[30+i]=actor(8+i*4,-15-i*3);
+    }
+    for (let t=500;t<=8000;t+=500) {
+      if (mode==="interrupted" && t===7500) combat.attacker="recent";
+      if (mode==="interrupted" && t===8000) combat.attacker=null;
+      if (mode==="unseen" && t===8000) delete points[22];
+      if (mode==="moving") points[22]=actor(12,16+t/1000);
+      if (mode==="unsettled" && t===7500) points[22]=actor(10,16);
+      tick(now+t);
+    }
+    if (mode==="unseen") points[22]=blocker;
+    step(now+8500);
+    const offered=["away","parallel","several","estimate","closer later","shift","late","pressed","replacement",
+      "another","switched","slow","fatigue","signal","direct"].includes(mode);
+    assert.equal(!!c.goal?.quietPath,offered,mode+" "+JSON.stringify(c.goal));
+    if (offered) {
+      assert.equal(c.goal?.kind,"portal");
+      assert.equal(c.goal?.key,key);
+      assert.equal(c.bot.router.route.length,1);
+      assert.equal(c.bot.router.route[0].portal,true);
+      if (mode==="closer later") Object.assign(pose,{x:pose.x+3});
+      if (mode==="shift") points[22]=actor(-4,10);
+      if (mode==="pressed") combat.attacker="fresh";
+      if (mode==="replacement") rows[22].wcid=1200;
+      if (mode==="another") {rows[23]={...rows[22]};points[23]=actor(23,1);}
+      if (mode==="switched") rows[22].level=45;
+      if (mode==="slow") c.goal.detours=1;
+      if (mode==="fatigue") c.stats.vitals[3].current=81;
+      if (mode==="signal") h.TryGetObjectState=()=>undefined;
+      if (mode==="direct") Object.assign(pose,testOpeningOffset(record,-12));
+      step(now+(mode==="late"?19000:9000));
+      assert.equal(c.goal?.kind==="portal",["away","parallel","several","estimate","direct"].includes(mode),mode);
+    }
+    assert.deepEqual(calls,[],mode);
+    assert.ok(!m.portals[key],mode);
+    c.detach();
+  }
+});

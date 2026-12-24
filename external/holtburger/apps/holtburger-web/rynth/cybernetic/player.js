@@ -300,6 +300,7 @@ export function drivePlayer(c) {
         otherShop={key:g.key,guid:g.guid,until:m.cooldown.market,material:m.cooldown.materialWalk};
     }
     if (g.kind==="scout" && outcome!=="success") delete m.bearing;
+    if (g.kind==="portal" && outcome==="blocked" && !reason) visits.blockedDetour(g);
     const afterHop=g.hop && h.snap.pose?.objCellId && !isEnvCellId(h.snap.pose.objCellId) ?
       distance(g.hop,h.snap.pose) : undefined;
     emit("outcome",{kind:g.kind,key:g.key,outcome,duration,...(reason && {reason}),
@@ -778,6 +779,7 @@ export function drivePlayer(c) {
     const survey={visible:nearby.length,creatures:0,unknown:0,unsafe:0};
     const pressed=combat.underAttack();
     viewPressed=!!pressed;
+    const entrance=!pressed && !combat.locked && !escape && visits.searchKey();
     for (const guid of nearby) {
       const flags=h.TryGetObjectDescFlags(guid);
       if (!guid || flags==null || flags&8 || h.ObjectIsPlayer(guid)) continue;
@@ -869,7 +871,20 @@ export function drivePlayer(c) {
             }
           }
         }
-        seen.set(guid,{...row,askedAt,label:h.TryGetObjectName?.(guid)?.toLowerCase()});
+        const current={...row,askedAt,label:h.TryGetObjectName?.(guid)?.toLowerCase()};
+        // Remember separation only during one uninterrupted sighting on
+        // the current walk. Keep this out of the persistent type record.
+        if (entrance && wcid && !row.uncertainPosition && isOutdoorCell(p.objCellId) && row.distance<=60) {
+          const old=prior?.aside;
+          if (old?.key===entrance && prior.wcid===wcid && prior.at===previousSurvey &&
+              c.now>prior.at && c.now-prior.at<=1500 && distance(row,old)<.5 && distance(row,prior)<.25) {
+            // A deviation during the final walk cannot keep moving
+            // its own clearance limit towards the creature.
+            if (!c.goal?.quietPath) old.nearest=Math.min(old.nearest,row.distance);
+            current.aside=old;
+          } else current.aside={...coord(row),key:entrance,since:c.now,nearest:row.distance};
+        }
+        seen.set(guid,current);
         study.see(row,seen.get(guid).label);
       }
       live.push(row);
@@ -1354,7 +1369,40 @@ export function drivePlayer(c) {
   const safeViewLeg=(pose,leg)=>leg?.lb && !(leg.lb!==pose.objCellId && m.danger[leg.lb]>c.now) &&
     !live.some(p=>p.objCellId===leg.lb && (p.kind==="creature" || p.kind==="portal") &&
       distance({...leg,objCellId:leg.lb},p)<(p.kind==="creature"?12:3));
-  function entranceDelay(p,key,continuing=false) {
+  // A creature beside the last few steps need not block the entire
+  // entrance. Do not walk closer than a separation already witnessed
+  // without pressure. Keep the normal line and contact checks.
+  function besideEntrance(p,key,g) {
+    const pose=h.snap.pose;
+    if (!(visits.searchKey()===key && !m.portals[key] && !m.discovery.outing && !m.portalDenials?.[key] &&
+        !m.places[key]?.failures && !m.places[key]?.deaths && !visits.fieldTrial(key) &&
+        p.at===c.now && p.distance<=24 && isOutdoorCell(p.objCellId) &&
+        pose.cellResolved===true && isOutdoorCell(pose.objCellId) && !(m.danger[tile(pose)]>c.now) &&
+        (!g || g.quietPath && g.guid===p.guid && g.wcid===p.wcid && distance(g,p)<1 &&
+          !g.detours && c.now>=g.start && c.now-g.start<10000) &&
+        !strongSight && !m.vitae && c.lastPenalty===0 && hp()>=.98 && stam()>=.85 && c.pack().kitUses>=12 &&
+        c.now-stableSince>=6000 && !study.hitAfter(c.now-10000,10000) && readPenalty()===0 &&
+        markerVisible(p.guid,p.flags,true) && c.portalBook.contactEvidence(p,key,m.portalFacts?.[key])===true))
+      return false;
+    const [x,y]=xy(pose), [u,v]=xy(p);
+    let count=0;
+    for (const q of live) {
+      if (q.kind==="portal" && q.guid!==p.guid && isOutdoorCell(q.objCellId) &&
+          crossesOpening(pose,p,[portalDisk(q)])) return false;
+      if (q.kind!=="creature" || q.distance>=30 && distance(q,p)>=24) continue;
+      const s=seen.get(q.guid)?.aside, level=levelOf(q), known=m.types[q.wcid];
+      if (++count>3 || !s || s.key!==key || s.since>(g?g.start:c.now)-1500 || q.at!==c.now ||
+          q.uncertainPosition || q.approaching || q.avoid || q.costly || q.pressureAt!=null ||
+          !(level>0 && level<.7*m.level && known?.level===level && !known.variable &&
+            known.at<=c.now && c.now-known.at<3600000 && study.passingMargin(q) &&
+            (q.level || study.cheapWins(q.wcid,level,c.now-3600000)))) return false;
+      const [a,b]=xy(q);
+      const gap=Math.min(Math.hypot(a-x,b-y),projectedGap(u-x,v-y,a-x,b-y));
+      if (!(gap>=12 && gap>=s.nearest-.5)) return false;
+    }
+    return count>0;
+  }
+  function entranceDelay(p,key,continuing=false,offer) {
     if (p?.kind!=="portal" || objectKey(p)!==key) return "identity";
     if (!ready() || !travelReady() || escape || rest || combat.locked) return "readiness";
     if (returns.length || social.lootTask() || interested() || practice.busy() || m.pending) return "busy";
@@ -1381,7 +1429,10 @@ export function drivePlayer(c) {
           m.lossAt!=null || blocked(key) || c.lastPenalty!==g.entryPenalty ||
           m.recentDeaths?.some(at=>c.now-at<600000)) return "eligibility";
     } else if (!model.canTryPortal(p,key,continuing)) return "eligibility";
-    if (live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24))) return "company";
+    if (live.some(t=>t.kind==="creature" && (t.distance<30 || distance(t,p)<24))) {
+      if (!(offer || g?.quietPath) || !besideEntrance(p,key,g)) return "company";
+      if (offer) offer.quietPath=true;
+    }
     if (exposed(h.snap.pose,p,live)) return "crossing";
   }
   // Report which end of this walk is occupied. No identity or
@@ -1399,8 +1450,8 @@ export function drivePlayer(c) {
     }
     return {here,there,high,...(there && {metres:Math.ceil(nearest)})};
   }
-  function openForTrial(p,key) {
-    const reason=entranceDelay(p,key);
+  function openForTrial(p,key,offer) {
+    const reason=entranceDelay(p,key,false,offer);
     const traffic=reason==="company" && visits.searchKey()===key ? entranceTraffic(p) : undefined;
     visits.checkOpening(p,key,reason,traffic);
     return !reason;
@@ -3776,7 +3827,8 @@ export function drivePlayer(c) {
           // only the quest delay, leaving any later safety cooldown intact.
           if (recheck && denial && m.cooldown[key]===denial.at+questBackoff)
             delete m.cooldown[key];
-          if (!recheck && openForTrial(p,key)) add({...p,key,untried:true,
+          const offer={};
+          if (!recheck && openForTrial(p,key,offer)) add({...p,key,untried:true,...offer,
             ...(model.newApproach(p,key) && {newApproach:true}),
             ...(visits.fieldTrial(key) && {fieldSurvey:true,entryPenalty:c.lastPenalty})},88);
           // Once outdoor surveys are available, a dry spell must not
@@ -5065,6 +5117,7 @@ export function drivePlayer(c) {
           remaining=remaining.slice(index);
         }
         const attempt=g.detours || 0;
+        if (g.quietPath) return c.finish("blocked");
         const align=!escape && isEnvCellId(pose.objCellId) &&
           !combat.underAttack() && !combat.locked &&
           crossingsSeen.stall(passage.view(graph,doors),pose,remaining,attempt);
@@ -5245,6 +5298,10 @@ export function drivePlayer(c) {
     if (via===null && isEnvCellId(pose.objCellId)) return c.finish("unsafe","unsupported floor");
     const disks=avoidOpenings(g);
     via ??= approach(h.s,pose,first,{portals:disks});
+    if (g.quietPath && (via?.length || legs.length!==1 || !first.portal)) {
+      g.deferred=true;
+      return c.finish("unsafe","indirect approach");
+    }
     if (disks && via?.length && crossesOpening(pose,first,disks))
       emit("portal-detour",{kind:g.kind,steps:via.length});
     const course=via?.length?[...via,...legs]:legs;

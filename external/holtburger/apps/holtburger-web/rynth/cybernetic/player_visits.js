@@ -1281,6 +1281,25 @@ export function portalVisits(c) {
     }
     if (picked && picked.r!==best) return picked;
   }
+  // A failed walk to a different live entrance starts a shared wait.
+  // Preserve only the bearing of a distant search already making headway.
+  // The player must still wait before trying any actual entrance.
+  function blockedDetour(g) {
+    if (!lead?.opening || lead.detourUntil || lead.similar || lead.inspect || lead.delay || lead.checks ||
+        lead.key===g.key || !g.untried || g.repeatVisit || g.enter || !g.guid || !g.moving ||
+        !outdoors(g) || g.detours!==2 || g.approached || g.issued || g.contactAt!=null || g.contactReported ||
+        m.pending || c.lastPenalty || m.vitae || staleLead() || lead.start>g.start || g.start>=c.now ||
+        g.start+60000!==m.cooldown.untriedPortal || !(lead.initial-lead.closest>=144 && lead.closest>144)) return;
+    lead.detourUntil=m.cooldown.untriedPortal;
+  }
+  function duringWait(pose) {
+    const r=lead?.reading, point=portalView(lead?.opening);
+    return !!(point && lead.detourUntil===m.cooldown.untriedPortal && !staleLead() &&
+      outdoors(pose) && pose.cellResolved===true && !m.pending && !c.lastPenalty && !m.vitae &&
+      r?.at===c.now && r.quiet && r.hp>=.95 && r.stamina>=.8 &&
+      lead.opening===m.discovery.openings?.[lead.key] && lead.appraised===m.portalFacts?.[lead.key]?.at &&
+      !lead.checks && !m.portals[lead.key] && distance(pose,point)>144);
+  }
   // A remembered appraisal supplies a bearing, never a portal action.
   // Reacquire the actual object under a fresh appraisal to attempt use.
   function direction(pose,track,eligible,continueOnly=false,committedField=false) {
@@ -1293,7 +1312,11 @@ export function portalVisits(c) {
       if (!surveyAllowance(lead.key,lead.inspect)) return endSearch("unavailable",undefined,{stop:"recovery"});
     }
     if (continueOnly && !lead || !travelWindow(c.lastPenalty>=15 && surveyAllowance(lead?.key,lead?.inspect)) ||
-        m.cooldown.portal>c.now || m.cooldown.untriedPortal>c.now) return;
+        m.cooldown.portal>c.now) return;
+    if (m.cooldown.untriedPortal>c.now) {
+      if (!duringWait(pose)) return;
+      continueOnly=true;
+    }
     const db=m.discovery;
     if (lead) {
       // A late reading cannot restore a lapsed price by reporting
@@ -1753,7 +1776,7 @@ export function portalVisits(c) {
     return true;
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
-    deferStreet,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
+    deferStreet,blockedDetour,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
     firstLook,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),
