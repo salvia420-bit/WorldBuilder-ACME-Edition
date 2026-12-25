@@ -442,16 +442,16 @@ export function interruptedApproaches() {
         pose.cellResolved===false || isEnvCellId(pose.objCellId)) return;
     return shortSteps(now,pose,first,refine,36);
   }
-  // A distant approach can repeatedly bounce off a group that has
-  // just left view. Two different interrupted steps on this search
-  // may justify looking for a way around the observed positions.
-  function skirt(now,pose,lead,since) {
+  // Keep a short route around an obstruction for this approach only.
+  // A previous closest point prevents a route back to the same ridge
+  // from counting as progress. Stop within sight, outside contact range.
+  function skirt(now,pose,lead,since,avoid=[]) {
     if (!lead?.key || !(lead.skirtSince>=0 && since>=lead.skirtSince && since<=now) ||
         !pose?.objCellId || pose.cellResolved!==true || isEnvCellId(pose.objCellId)) return;
     const {x:u,y:v,key}=lead,[x,y]=position(pose);
     const d=Math.hypot(u-x,v-y);
-    if (!(d>216 && Number.isFinite(d))) return;
-    const points=[];
+    if (!(d>48 && Number.isFinite(d))) return;
+    const points=avoid.slice();
     let first=now,last=-Infinity;
     for(const r of recent.values()) {
       if (r.entrance!==key || r.at<since || !(now>r.seen && now-r.at<30000) ||
@@ -461,14 +461,17 @@ export function interruptedApproaches() {
       points.push([r.x,r.y]);
     }
     const blocked=(a,b,i,j)=>points.some(([p,q])=>closesOn(i-a,j-b,p-a,q-b,48));
-    // A small reduction in remaining range is not enough. Require a
-    // clear next stride as well, and do not claim the landing.
-    const remaining=(a,b)=>Math.max(0,Math.hypot(u-a,v-b)-(d-72));
+    const best=Math.min(d,lead.closest ?? d);
+    const aim=Math.max(36,best-72);
+    const remaining=(a,b)=>Math.max(0,Math.hypot(u-a,v-b)-aim);
     const past=(a,b)=>{
       const gap=Math.hypot(u-a,v-b);
-      return gap<=d-36 && gap>=54 && !blocked(a,b,a+54*(u-a)/gap,b+54*(v-b)/gap);
+      if (!(gap>=24 && gap<=Math.max(46,best-30))) return false;
+      const next=Math.min(54,Math.max(0,gap-36))/gap;
+      return !blocked(a,b,a+next*(u-a),b+next*(v-b));
     };
-    return {key,blocked,remaining,past,ready:last-first>=5000 && now-last<=12000 &&
+    return {key,blocked,remaining,past,ready:lead.sinceAdvance>=12000 ||
+      last-first>=5000 && now-last<=12000 &&
       blocked(x,y,x+72*(u-x)/d,y+72*(v-y)/d)};
   }
 
@@ -1390,7 +1393,7 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
     }
     return point;
   }
-  const onTrail=(u,v)=>track.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20);
+  const onTrail=(u,v)=>track?.some(p=>p.at<=now && now-p.at<90000 && Math.hypot(u-p.xy[0],v-p.xy[1])<20);
   const course=!lead && !glance && !retry && passingReturn(m,x,y,context);
   let forward,advance=0;
   for (const g of options) {
@@ -1458,13 +1461,19 @@ export function frontierChoice(first,options,m,pose,now,clear,lead,siteLevel,thr
       ...(crossing && {crossing:true}),changed:g!==first};
     best=score+closer-cost;
   }
-  // Only a lost bearing or a short turn back onto the recent trail
-  // can start this detour. Every step still has to pass normal checks.
-  if (context.skirt && !bend && !line && lead?.skirtSince>=0 && !detail?.crossing &&
-      first.kind==="scout" && !first.relief && !first.emptySearch && !first.departure &&
-      !first.streetStep && !threats.length && pose.cellResolved===true) {
-    const stalled=!choice || detail.gain<=0 || detail.gain<12 && onTrail(...position(choice));
-    const route=context.skirt(avoid,stalled);
+  // Crossing a block boundary can still be part of a loop. Reaching
+  // the observation band or breaking new ground toward the entrance
+  // beats a detour, even halfway through a planned series of turns.
+  if (context.skirt && !bend && !line && lead?.skirtSince>=0 &&
+      first.kind==="scout" && !first.relief && !first.emptySearch?.toward && !first.departure &&
+      !first.streetStep && pose.cellResolved===true) {
+    const after=choice ? gap(...position(choice)) : Infinity;
+    // When every ordinary step failed the terrain screen, its apparent
+    // gain cannot veto a path on a measured floor.
+    const stalled=context.terrainFallback || !choice || detail.gain<12 ||
+      after>=lead.closest-12 && onTrail(...position(choice));
+    const advance=!context.terrainFallback && (after<=48 || after<=lead.closest-18);
+    const route=!advance && context.skirt(avoid,stalled || lead.sinceAdvance>=24000);
     const step=route?.step;
     const point=step && !step.relief && !step.emptySearch &&
       !step.departure && !step.streetStep && !step.frontier && permitted(step);

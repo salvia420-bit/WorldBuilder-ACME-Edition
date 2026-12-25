@@ -1,5 +1,5 @@
 import { isEnvCellId, worldXY } from "../nav_frame.js";
-import { portalView } from "./player_portals.js";
+import { portalView, supportsFollowUp } from "./player_portals.js";
 import { transferBook } from "./player_transfers.js";
 import { familiarBudget, surveyBudget } from "./player_strategy.js";
 import { distance, tile } from "./planner.js";
@@ -357,6 +357,7 @@ export function portalVisits(c) {
     const result={reason,at:c.now,level:t.level,paid:t.paid,xp:t.xp,inside,duration,travel:t.entered-t.start,
       recovery:t.exit?c.now-t.exit.at:0,lowHp:Math.floor(t.low*100),risk:t.risk,
       baseline:t.baseline,rate:pace(t.xp,duration),...(t.browsing && {browseMs:t.browsing})};
+    if (t.explored) result.roomsSeen=t.explored.size;
     if (t.checks>0) {
       result.roomChecks=t.checks;
       result.roomsRepaid=t.repaid || 0;
@@ -476,6 +477,16 @@ export function portalVisits(c) {
     if (!trip.exit) {
       if (sameInterior(trip.cell,pose)) {
         trip.seen=true;
+        // Only newly occupied rooms can extend the initial search.
+        // Reversals, views through walls and repeated ticks do not.
+        if (quiet && !withdrawing && pose.cellResolved===true && hp>=.9 && stamina>=.65 &&
+            !trip.risk && !trip.hub && !trip.loops && !m.pending) {
+          const explored=trip.explored ??= new Set();
+          if (explored.size<64 && !explored.has(pose.objCellId)) {
+            explored.add(pose.objCellId);
+            trip.newRoom=c.now;
+          }
+        }
         if (trip.recheck) reconsider(pose,hp,stamina,quiet);
         if (trip.continued && !reserveForHunt()) delete trip.continued;
         return;
@@ -493,8 +504,8 @@ export function portalVisits(c) {
     else if (quiet && hp>=.9 && stamina>=.75) finish("returned");
   }
   // Leave the danger mark and withdrawal in the expedition record.
-  // Only a single timed-out exchange on a paying visit can earn
-  // another local search after actually escaping to a different room.
+  // A cheap timeout or a failed defensive reply can justify one
+  // different branch after actually escaping to a safe room.
   function reserveForHunt() {
     return trip.low>=.75 && c.lastPenalty===0 && trip.penalty===0 && m.vitae===0 && m.lossAt==null &&
       !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && c.pack?.().kitUses>=12;
@@ -504,11 +515,12 @@ export function portalVisits(c) {
   }
   function reconsider(pose,hp,stamina,quiet) {
     const r=trip.recheck;
-    if (c.now<r.at || c.now-r.at>=45000 || !stillPaying()) {
+    if (c.now<r.at || c.now-r.at>=45000 ||
+        !(r.reply ? reserveForHunt() && trip.low>=.9 && c.now-trip.last<120000 : stillPaying())) {
       delete trip.recheck;
       return;
     }
-    if (!quiet || hp<.95 || stamina<.75 || pose.cellResolved===false ||
+    if (!quiet || hp<.95 || stamina<.75 || pose.cellResolved!==true ||
         pose.objCellId===r.room || m.danger[pose.objCellId]>c.now || m.pending || c.goal) {
       delete r.clear;
       return;
@@ -521,9 +533,10 @@ export function portalVisits(c) {
     delete trip.recheck;
     trip.continued=true;
     c.emit("interior-recovered",{ms:c.now-r.at,paid:trip.paid,spent:Math.round(1000*r.cost),
-      rate:pace(trip.xp,c.now-trip.start),comparison:Math.round(trip.comparison)});
+      ...(r.reply && {reply:true}),rate:pace(trip.xp,c.now-trip.start),
+      ...(trip.comparison!=null && {comparison:Math.round(trip.comparison)})});
   }
-  function caution(death=false,foe,cost) {
+  function caution(death=false,foe,cost,reply=false) {
     if (!death && landing?.level && landing.point && landing.fled==null) landing.fled=c.now;
     if (death && landing) {
       nearLanding(c.bot.host.snap?.pose,true);
@@ -538,6 +551,10 @@ export function portalVisits(c) {
       delete trip.recheck;
       delete trip.continued;
       const pose=c.bot.host.snap?.pose;
+      if (reply && !death && !trip.risk && trip.seen && !trip.exit && !trip.hub &&
+          cost>=0 && cost<=.08 && trip.low>=.9 && reserveForHunt() &&
+          foe?.at===c.now && sameInterior(trip.cell,foe) && sameInterior(trip.cell,pose) &&
+          pose.cellResolved===true) trip.recheck={room:pose.objCellId,at:c.now,cost,reply:true};
       if (!death && !trip.risk && trip.seen && !trip.exit && trip.paid>=8 &&
           c.now-trip.entered>=180000 && Number.isFinite(cost) && cost>=0 && cost<=.25 &&
           foe?.kind==="creature" && foe.at===c.now && foe.level>0 && foe.level<=m.level &&
@@ -711,15 +728,22 @@ export function portalVisits(c) {
     // Keep the lower estimate for ranking and for every check en route.
     if (!q || q.canRetry || q.blocked || q.concern || q.n!==1 || !supplied(rec.visit)) return q;
     const s=m.expeditions[key],v=rec.visit;
-    if (s.stopped || s.deaths || s.returns!==1 ||
-        v.reason!=="returned" || v.risk!==false ||
-        !(v.inside>=120000 && v.paid>=3 && v.lowHp>=90 && v.baseline>0 &&
-          v.at<=c.now && c.now-v.at<=7200000)) return q;
-    const current=walk>0 && c.lastPenalty===0 && m.vitae===0 &&
+    if (s.deaths || s.returns!==1 || v.reason!=="returned" || v.risk!==false ||
+        !(v.inside>=120000 && v.paid>=3 && v.lowHp>=90 && v.baseline>=0 &&
+          v.at<=c.now && c.now-v.at<86400000)) return q;
+    const recent=!s.stopped && v.baseline>0 && c.now-v.at<=7200000;
+    const current=recent && walk>0 && c.lastPenalty===0 && m.vitae===0 &&
       rec.life===m.metrics.deaths && v.level===m.level;
-    if (!current && !closerHome(key,rec,pose)) return q;
+    // A long, dry approach can erase the preceding five-minute rate.
+    // Keep the full travel bill and compare a discounted sample with
+    // current outdoor opportunities all the way to the live door.
+    const follow=supportsFollowUp(s,m.level) && c.lastPenalty===0 && m.vitae===0 &&
+      !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && (!s.stopped || c.now-s.stopped.at>=3*REVIEW_MS) &&
+      v.rate>1.15*v.baseline && (v.baseline>0 || alternative(key)>0 || outdoorRate()>0) &&
+      v.at===rec.at+v.inside+v.recovery && !m.portalDenials?.[key] && !m.transfers?.[key];
+    if (!current && !(recent && closerHome(key,rec,pose)) && !follow) return q;
     const value=Math.min(q.value,q.estimate-q.noise)*(1-c.lastPenalty/100);
-    return value>0 ? {...q,value,sampleReturn:true} : q;
+    return value>0 ? {...q,value,sampleReturn:true,...(follow && {outside:outdoorRate()})} : q;
   }
   // A safe, well sampled interior need not lose its value forever
   // because the outdoor run five minutes before it happened to pay well.
@@ -907,7 +931,7 @@ export function portalVisits(c) {
       return false;
     const previous=c.lastPenalty>5 ? m.economy.last.rate : quote.sampleReturn ? 60*v.baseline : 0;
     if (c.lastPenalty>5 && (m.expeditions[key]?.deaths!==0 || m.expeditions[key]?.streak>1)) return false;
-    const field=Math.max(previous,60*comparison,displacedRate(key,walk));
+    const field=Math.max(previous,60*comparison,60*(quote.outside || 0),displacedRate(key,walk));
     const value=returnValue(quote), required=requiredReturn(key,rec.from,field);
     // Explain the failing comparison before closing this walk adds
     // its cost to the ledger. The report never supplies a new quote.
@@ -1128,6 +1152,15 @@ export function portalVisits(c) {
     const grace=lead.regained && lead.regained.at===lead.at ? lead.regained.ms : 0;
     return c.now<lead.start || c.now-lead.start>=lead.budget ||
       c.now-lead.at-lead.defending>=90000+grace;
+  }
+  // A building crossed on a long outdoor approach is not the interior
+  // we set out to sample. Keep the same search clock while finding the
+  // street. A doorway at the actual destination retains local control.
+  function passingBuilding(pose) {
+    if (!lead || trip || staleLead() || lead.checks || lead.sighted ||
+        lead.closest<=96 || !isEnvCellId(pose.objCellId)) return false;
+    const p=portalView(m.portals[lead.key]?.from || m.discovery.openings?.[lead.key]);
+    return !!p && distance(pose,p)>96;
   }
   // The object survey can reach a little farther than the ordinary
   // contact check. The same outdoor object must have come back into
@@ -1654,16 +1687,21 @@ export function portalVisits(c) {
       // distant untried approach. Preserve the original stall clock,
       // inspection, price and budget even if the new leg goes nowhere.
       const sample=lead.reading;
-      // The search itself must have made progress. Brief local
-      // screening around recent obstructions never adds time to it.
-      if (lead.opening && lead.opening===db.openings?.[r.key] && !m.portals[r.key] &&
-          !lead.repeat && !lead.transfer && !lead.similar && !lead.inspect && !lead.checks &&
-          !lead.sighted && !r.allowance && lead.closest>216 && lead.initial-lead.closest>=144 &&
-          lead.appraised===m.portalFacts[r.key].at && sample?.at===c.now && sample.quiet &&
-          sample.hp>=.95 && sample.stamina>=.8 && !m.pending &&
-          c.lastPenalty<=5 && c.lastPenalty===m.vitae &&
-          c.now-lead.at-lead.defending<=85000 && c.now-lead.start+5000<lead.budget)
+      // Compare a detour with the closest point actually reached, even
+      // if the first hill stopped us before we made any progress.
+      // A renewed sighting hands control back to live entrance checks.
+      const rec=m.portals[lead.key];
+      if (!lead.transfer && !lead.inspect && !lead.fieldSurvey && !lead.checks &&
+          !lead.sighted && !r.allowance && lead.closest>48 && r.d>48 &&
+          (lead.repeat ? rec?.cell===lead.cell && rec?.visit?.at===lead.visit :
+            !rec && db.openings?.[r.key]?.inactiveAt==null) &&
+          sample?.at===c.now && sample.quiet && sample.hp>=.95 && sample.stamina>=.8 &&
+          !m.pending && c.lastPenalty<=5 && c.lastPenalty===m.vitae &&
+          c.now-lead.at-lead.defending<=85000 && c.now-lead.start+5000<lead.budget) {
         r.skirtSince=lead.start;
+        r.closest=lead.closest;
+        r.sinceAdvance=c.now-lead.at-lead.defending;
+      }
 
       const stop=earlierOpeningStop(pose,sample);
       if (stop) r.approachStop=stop;
@@ -1685,7 +1723,6 @@ export function portalVisits(c) {
       // Only a continuing search in good standing can price a circuit.
       // Include an already productive return, with the same trip and
       // receipt, only after real progress. A transfer cannot qualify.
-      const rec=m.portals[lead.key];
       const returning=advancingReturn(rec) && r.d<lead.initial-18;
       const since=Math.max(lead.at,lead.interrupted ?? lead.at);
       // A short search can keep circling just outside the range at which
@@ -1895,23 +1932,47 @@ export function portalVisits(c) {
         pose.cellResolved===false || c.now<trip.entered || leave()) return;
     return {ms:c.now-trip.entered,hub:!!trip.hub};
   }
+  function interior(pose) {
+    return !!(trip?.seen && !trip.exit && !trip.hub && !trip.loops &&
+      sameInterior(trip.cell,pose) && pose.cellResolved===true);
+  }
+  function sampling(pose) {
+    return interior(pose) && !trip.risk && !leave();
+  }
+  function settling() {
+    const clear=trip?.recheck?.clear;
+    return !!clear && c.now>=clear.at && c.now-clear.at<1000;
+  }
   function leave() {
     if (!trip && local?.paid) {
       if (local.risk) return "costly interior";
       if (c.now-local.last>=120000) return "dry interior";
     }
     if (!trip?.seen || trip.exit) return;
-    if (trip.risk && !trip.continued) return "costly interior";
+    if (trip.risk && !trip.continued && !settling()) return "costly interior";
     if (transfers.ready(trip)) return "connections";
     const time=c.now-trip.entered, gap=c.now-trip.last;
+    // Spend more time only while actually opening up new ground.
+    // Keep quiet hubs on their own clock and bound even a long chain
+    // of empty rooms. A paid hunt must keep beating the field.
+    if (gap>=120000 && trip.explored?.size>=3 && c.now-trip.newRoom<30000 &&
+        !trip.risk && !trip.hub && trip.low>=.85 && c.lastPenalty<=5 &&
+        c.pack?.().kitUses>=6 && (trip.paid ? gap<180000 && earning() : time<240000)) return;
     if (gap>=120000) return "dry interior";
     if (time>=240000 && gap>=45000 && pace(trip.xp,time)<.65*trip.baseline) return "slow interior";
   }
-  // A short pause after a productive run is an opportunity to check
-  // an earlier room. No extension to the ordinary dry departure clock.
+  // A few payments spread across rooms can justify a short circuit.
+  // Drop the largest payment and price a further walk against the
+  // field. The full approach still counts for any later expedition.
+  function localPace() {
+    return trip.paid>=3 && trip.low>=.9 && trip.comparison>=0 && c.lastPenalty===0 &&
+      m.vitae===0 && m.lossAt==null && c.pack?.().kitUses>=6 &&
+      pace(trip.xp-trip.largest,c.now-trip.entered+15000)>1.15*trip.comparison;
+  }
   function betweenFights(goal) {
-    return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=(goal?.priorRoom?3:6) &&
-      c.now-trip.last>=30000 && sameInterior(trip.cell,c.bot.host.snap?.pose));
+    return !!(trip?.seen && !trip.exit && !trip.risk && trip.low>=.8 && trip.paid>=3 &&
+      c.now-trip.last>=30000 && sameInterior(trip.cell,c.bot.host.snap?.pose) &&
+      (goal?.priorRoom || trip.paid>=6 || localPace()));
   }
   function earning() {
     return trip?.comparison>=0 && pace(trip.xp,c.now-trip.start)>1.15*trip.comparison;
@@ -2001,19 +2062,22 @@ export function portalVisits(c) {
       !m.recentDeaths?.some(t=>c.now-t<REVIEW_MS) && stocked());
   }
   function paidRoom(pose,clear,connected) {
-    if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000 ||
-        trip.paid-(trip.checked || 0)<3) return;
-    const brief=!earning() || !roomReady();
+    if (!betweenFights() || leave() || !trip.rooms || c.now-trip.last>=90000) return;
+    const circuit=localPace() && (trip.checked==null || trip.repaid>0 && trip.checks===trip.repaid);
+    if (trip.paid-(trip.checked || 0)<(circuit?1:3)) return;
+    const brief=(!earning() && !circuit) || !roomReady();
     if (brief && !shortCheck()) return;
     let best, high=0;
     const nearby=[];
     for (const [id,r] of trip.rooms) {
-      if (!r.paid || r.paid<3 && !connected || id===pose.objCellId || c.now-r.at<90000 ||
-          c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=90000) ||
+      const delay=circuit?45000:90000;
+      if (!r.paid || r.paid<3 && !connected || id===pose.objCellId || c.now-r.at<delay ||
+          c.now-r.at>600000 || !(m.visits[id]>=trip.entered && c.now-m.visits[id]>=delay) ||
           m.danger[id]>c.now || !clear(r.point)) continue;
       const d=distance(pose,r.point);
       if (!(d>5 && d<=(brief?45:60))) continue;
-      if (r.paid<3) {
+      const close=circuit && d<=36 && (r.paid>=2 || trip.rooms.size>=3);
+      if (r.paid<3 && !close) {
         if (r.first<=r.at && c.now-r.first<=600000) nearby.push(r);
         continue;
       }
@@ -2094,7 +2158,8 @@ export function portalVisits(c) {
   }
   return {paid,arrived,priceDoorway,observe,caution,profitable,repeatable,paidSight,surveyReady,direction,returning,inTransit,recoveringDirection,deferTransfer,leave,sight,view,backtrack,
     deferStreet,blockedDetour,approachRecovery,approached,sighting,searchKey:()=>lead && !staleLead() ? lead.key : undefined,
-    firstLook,quietRoom,betweenFights,paidRoom,priorRoom,checkedRoom,stocked,roomReady,resumeHunt,rested,browsing,browsed,
+    passingBuilding,firstLook,interior,sampling,settling,quietRoom,betweenFights,paidRoom,priorRoom,checkedRoom,
+    stocked,roomReady,resumeHunt,rested,browsing,browsed,
     huntingInside:pose=>!!(trip?.seen && !trip.exit && trip.paid && !trip.risk &&
       sameInterior(trip.cell,pose) && !leave()),
     transfer,surveyAllowance,fieldTrial,inspecting,recovered,resemblance,holdOpening,checkOpening,obstruct,shopped:transfers.shopped,

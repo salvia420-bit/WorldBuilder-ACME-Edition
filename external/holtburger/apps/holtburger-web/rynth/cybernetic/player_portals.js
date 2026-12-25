@@ -51,6 +51,14 @@ export function supportsReturn(s,level) {
     Math.abs(level-s.paidLevel)<=Math.max(1,s.paidLevel*.2);
 }
 
+// Keep a clean first sample long enough to price one follow-up.
+// This does not qualify the visit for the ordinary repeat rate.
+export function supportsFollowUp(s,level) {
+  return s.history?.n===1 && s.returns===1 && s.paidReturns>=3 && s.paidInside>=120000 &&
+    s.lastPaid===s.at && s.paidLevel>0 && level>=s.paidLevel &&
+    level-s.paidLevel<=Math.max(1,.1*s.paidLevel) && !s.withdrawals && !s.dry && !s.deaths;
+}
+
 export function portalAppraisals(c) {
   const h=c.bot.host, m=c.memory;
   // When one crowded landblock would erase the only local sighting
@@ -120,7 +128,8 @@ export function portalAppraisals(c) {
     // appraisal. An outdoor sighting is unnecessary for this return.
     if (rows!==m.discovery?.openings) {
       const hunts=Object.entries(m.expeditions || {}).filter(([key,s])=>{
-        if (!fresh(s.lastPaid) || !supportsReturn(s,m.level) || m.portalDenials?.[key]) return false;
+        if (!fresh(s.lastPaid) || m.portalDenials?.[key] ||
+            !(supportsReturn(s,m.level) || supportsFollowUp(s,m.level))) return false;
         const r=m.portals?.[key], a=m.portalFacts?.[key];
         return r && a && a.wcid===s.wcid && fresh(a.at) && r.wcid===s.wcid && fresh(r.at) &&
           r.cell===s.cell && r.visit?.at===s.at && fresh(s.at) &&

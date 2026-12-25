@@ -1049,6 +1049,35 @@ export function encounters(c,onAttack) {
     if (fight?.lastDamage>=start && fight.lastDamage<=c.now && c.now-fight.lastDamage<5000)
       return lockCost(actor,start);
   }
+  // The incoming message can precede the first lock and its combat
+  // mode. It describes our exposure only. Never assign that evade to
+  // the new target or enter it in its history a second time.
+  function defendedOpening() {
+    const last=recent.at(-1);
+    return !!(last && last.at<=c.now && c.now-last.at<=1500 && last.outcome==="evade" &&
+      !(lastDrop && c.now-lastDrop.at<=6000) &&
+      recent.every(p=>c.now-p.at>6000 || (p.mode==="physical" || p.mode==="melee") &&
+        !p.damage && (p.outcome==="evade" || p.outcome==="miss")));
+  }
+  // Limit the reply to a single uninterrupted close exchange. Account
+  // for damage and skill use even if a message lacked an actor name.
+  function replyStop(actor,start) {
+    const f=fight, age=c.now-start;
+    if (!f || f.guid!==actor.guid || f.wcid!==actor.wcid || f.at!==start || f.last!==c.now ||
+        f.switched || f.group!==1 || age<0 || !(max>0 && f.max===max)) return "lock";
+    if (recent.some(p=>p.at>=start && (p.mode==="magic" || p.mode==="missile" || p.critical ||
+        p.at>start && p.locked===false))) return "pressure";
+    const spent=Math.max(f.incoming || 0,f.spent || 0,f.drop || 0,f.hp-hp)/max;
+    if (!(spent<.12)) return "damage";
+    const v=f.v, landed=v[index.landed];
+    const failed=v[index.evaded]+v[index.missed]+v[index.resisted]+v[index.terrain]+v[index.fizzles];
+    if (failed>=3 && failed>landed) return "contact";
+    if (age<7000) return;
+    if (!f.mode || !landed || !v[index.damage] || !(f.lastDamage>=start && c.now-f.lastDamage<5000))
+      return "progress";
+    if (age>=35000 || age>=16000 && !(landed>=4 && landed>=2*failed && spent<=.08 &&
+        v[index.dodged]+v[index.missesAgainst]>=2)) return "duration";
+  }
   function inexpensiveDefence(actor,start) {
     if (!(trialCost(actor,start)<=.05)) return false;
     const v=fight.v;
@@ -1126,7 +1155,7 @@ export function encounters(c,onAttack) {
   }
   return {begin,see,track,kill,award,finish,reset,event,score,compare,harmlessTimeout,silentAttempts,exchange,lastExchange,levelChange,escaped,
     checking,secondLook,measuredSize,sizeReport,exchangeStop,steadyDefence,cleanDefence,onlyRetreats,retreatCost,lockCost,trialCost,
-    finishReserve,inexpensiveDefence,cheapWins,passingMargin,paidPeer,repeatThreat,rapidLoss,
+    finishReserve,inexpensiveDefence,defendedOpening,replyStop,cheapWins,passingMargin,paidPeer,repeatThreat,rapidLoss,
     hitAfter:(at,age=3000)=>impact>at && c.now>=impact && c.now-impact<age,
     searchTiming:visit=>recordSearch(db,visit)};
 }

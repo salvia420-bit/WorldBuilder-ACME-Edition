@@ -105,6 +105,7 @@ export function fieldRoutes(options, pose, height, walls = [], shorter, skipped,
   // Even a solitary stone must pass the physical reachability check.
   // The scout fallback below concerns ordinary exploratory movement.
   if (!count) {
+    if (skipped) skipped.terrainFallback=true;
     if (!options.some(g=>g.kind==="attune")) return options;
     const clear = new Set(passable);
     return options.filter(g=>g.kind!=="attune" || clear.has(g));

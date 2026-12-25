@@ -412,7 +412,7 @@ function terrainGrade(height,steep,margin=0) {
 // sectors from the centre to the edges. A sector lies on one floor
 // plane in either split. Its neighbours are the two sides and the
 // matching sector across its edge. No corner contacts are needed.
-function ridgePath(x,y,session,steep,unseen,avoid,skirt) {
+function ridgePath(x,y,session,steep,unseen,avoid,skirt,barriers) {
   const i=Math.floor(x/192),j=Math.floor(y/192),targets=[];
   if (!skirt) for(let a=i-1;a<=i+1;a++) for(let b=j-1;b<=j+1;b++) {
     if (a>=0 && a<255 && b>=0 && b<255 && unseen(a*256+b) &&
@@ -428,7 +428,11 @@ function ridgePath(x,y,session,steep,unseen,avoid,skirt) {
     const tx=u+8*dx[k],ty=v+8*dy[k],key=(49152*u+v)*4+k;
     const cost=prev ? prev.cost+Math.hypot(tx-prev.x,ty-prev.y) : Math.hypot(tx-x,ty-y);
     if (cost>(skirt?240:768) || cost>=(costs.get(key) ?? Infinity)) return;
-    if (skirt && skirt.blocked(prev?.x ?? x,prev?.y ?? y,tx,ty)) return;
+    if (skirt) {
+      const fromX=prev?.x ?? x, fromY=prev?.y ?? y;
+      if (skirt.blocked(fromX,fromY,tx,ty) ||
+          crossesWall(fromX,fromY,tx-fromX,ty-fromY,barriers)) return;
+    }
     if (openSea(session,tx,ty) || steep(tx,ty) ||
         avoid.some(([p,q])=>(tx-p)**2+(ty-q)**2<48**2)) {costs.set(key,-1);return;}
     let gap=skirt ? skirt.remaining(tx,ty) : Infinity;
@@ -478,8 +482,8 @@ export function ridgeSurvey() {
         typeof session?.terrainHeightAt!=="function" || !(since>=0 && since<=now)) return;
     const x=worldX(pose.objCellId,pose.x),y=worldY(pose.objCellId,pose.y);
     if (!(x>=0 && y>=0 && x<255*192 && y<255*192)) return;
-    if (trial && (trial.start<since || trial.at>now || now-trial.at>15000 ||
-        now-trial.start>=(skirt?30000:120000) || trial.skirt?.key!==skirt?.key ||
+    if (trial && (!trial.path.length || trial.start<since || trial.at>now || now-trial.at>15000 ||
+        now-trial.start>=(skirt?45000:120000) || trial.skirt?.key!==skirt?.key ||
         !skirt && !unseen(trial.block))) trial=undefined;
     if (!trial && (now<next || !stuck || avoid.length>16)) return;
     const height=(u,v)=>{
@@ -489,8 +493,19 @@ export function ridgeSurvey() {
     const steep=steepTerrain(height,true);
     if (!(Math.abs(height(x,y)-pose.z)<=1) || steep(x,y)) return;
     if (!trial) {
-      next=now+60000;
-      const route=ridgePath(x,y,session,steep,unseen,avoid,skirt);
+      // A route through a wall can monopolize the whole stall window.
+      // Include nearby faces in the search and bound the work in dense
+      // scenes. Every proposed stride still checks the entire live slice.
+      next=now+(skirt?15000:60000);
+      const barriers=[];
+      if (skirt) for (const wall of walls) {
+        const [[a,b],[c,d]]=wall;
+        if (Math.max(a,c)<x-96 || Math.min(a,c)>x+96 ||
+            Math.max(b,d)<y-96 || Math.min(b,d)>y+96) continue;
+        barriers.push(wall);
+        if (barriers.length>=256) break;
+      }
+      const route=ridgePath(x,y,session,steep,unseen,avoid,skirt,barriers);
       if (!route) return;
       trial={...route,start:now,at:now,skirt};
     }
@@ -502,7 +517,7 @@ export function ridgeSurvey() {
     if (trial.aim && gap(trial.aim)>4) {trial=undefined;return;}
     for(let i=Math.min(10,path.length-1);i>=0;i--) {
       const [u,v]=path[i],d=gap(path[i]);
-      if (!(d>=6 && d<=48) || trial.skirt?.blocked(x,y,u,v) || crossesSea(session,x,y,u,v) ||
+      if (!(d>=6 && d<=48) || skirt?.blocked(x,y,u,v) || crossesSea(session,x,y,u,v) ||
           !grade(x,y,u,v) || crossesWall(x,y,u-x,v-y,walls)) continue;
       const {lb:objCellId,...point}=worldToOutdoorCell(u,v,height(u,v));
       trial.at=now;
